@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
-import pytest
+import json
+from unittest.mock import MagicMock
 
+import pytest
+from click.testing import CliRunner
+
+from ramp_cli.main import cli
 from ramp_cli.tools.commands import _extract_pagination
+from ramp_cli.tools.registry import reload
 
 
 class TestExtractPagination:
@@ -72,3 +78,22 @@ class TestExtractPagination:
         assert _extract_pagination(data, cursor_param="start") == {
             "next_cursor": "entity/2"
         }
+
+
+def test_users_list_exposes_next_page_in_agent_envelope(monkeypatch):
+    reload("production")
+    monkeypatch.setattr("ramp_cli.main.maybe_sync", lambda env: None)
+    monkeypatch.setattr("ramp_cli.tools.commands.maybe_sync", lambda env: None)
+    monkeypatch.setattr(
+        "ramp_cli.client.api.RampClient.post",
+        MagicMock(return_value=b'{"users":[{"id":"u1"}],"next_page":"users-2"}'),
+    )
+
+    result = CliRunner().invoke(
+        cli, ["--agent", "users", "list", "--rationale", "Look up users"]
+    )
+
+    assert result.exit_code == 0
+    envelope = json.loads(result.output)
+    assert envelope["data"][0]["next_page"] == "users-2"
+    assert envelope["pagination"] == {"next_cursor": "users-2"}

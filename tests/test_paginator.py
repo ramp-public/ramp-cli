@@ -1,6 +1,7 @@
 """Tests for the interactive paginator — logic only, no raw terminal mode."""
 
 import io
+import json
 import os
 import sys
 from unittest.mock import MagicMock
@@ -15,6 +16,7 @@ from ramp_cli.tools.commands import (
     _try_interactive_table,
 )
 from ramp_cli.tools.parser import ParamType, ToolDef, ToolParam
+from ramp_cli.tools.registry import get_tool
 
 
 class TestExtractListField:
@@ -154,6 +156,36 @@ def test_interactive_pagination_reuses_prepared_request(monkeypatch):
         {"page_size": "2", "cursor": "next-token"},
         headers={"X-Ramp-Agent-Mode": "agent"},
     )
+
+
+def test_interactive_users_pagination_follows_next_page(monkeypatch):
+    tool = get_tool("list-users", env="production")
+    assert tool is not None
+    body = {"page_size": 1, "rationale": "Look up users"}
+    request = _prepare_request(tool, {}, body, mode="human")
+    client = MagicMock()
+    client.post.side_effect = [
+        b'{"users":[{"id":"u2"}],"next_page":"users-3"}',
+        b'{"users":[{"id":"u3"}],"next_page":null}',
+    ]
+    paginator = MagicMock()
+    paginator.return_value.run.return_value = None
+    monkeypatch.setattr("ramp_cli.tools.commands.ToolPaginator", paginator)
+
+    assert _try_interactive_table(
+        tool, {"users": [{"id": "u1"}], "next_page": "users-2"}, request, client
+    )
+    cursor = paginator.call_args.kwargs["next_cursor"]
+    fetch_next = paginator.call_args.kwargs["fetch_next_page"]
+    assert cursor == "users-2"
+    _, cursor = fetch_next(cursor)
+    assert cursor == "users-3"
+    _, cursor = fetch_next(cursor)
+    assert cursor is None
+    assert [json.loads(call.args[1]) for call in client.post.call_args_list] == [
+        {**body, "page_cursor": "users-2"},
+        {**body, "page_cursor": "users-3"},
+    ]
 
 
 def test_interactive_pagination_preserves_headers_for_absolute_url(monkeypatch):
