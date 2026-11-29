@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, quote, urlparse
 from uuid import uuid4
 
 import click
+import httpx
 
 from ramp_cli.client.api import RampClient
 from ramp_cli.client.session import get_session_id
@@ -27,7 +28,13 @@ from ramp_cli.client.vault import vault_proxy_headers, vault_proxy_target
 from ramp_cli.config.constants import api_url, append_query_params
 from ramp_cli.config.profiles import AGENT_PROFILE, resolve_profile
 from ramp_cli.config.settings import resolve_environment
-from ramp_cli.errors import ApiError
+from ramp_cli.errors import (
+    EXIT_RUNTIME,
+    ApiError,
+    AuthRequiredError,
+    RampCLIError,
+    UnsafeRequestUrlError,
+)
 from ramp_cli.onboarding import maybe_show_category_tip
 from ramp_cli.output.formatter import (
     extract_headers,
@@ -321,6 +328,23 @@ def build_tool_command(
             help="Print request without sending",
         )
     )
+    if tool.pagination is not None:
+        params.append(
+            click.Option(
+                ["--max-pages"],
+                type=click.IntRange(min=1),
+                default=None,
+                help="Collect up to N complete pages, including the first (JSON only).",
+            )
+        )
+        if tool.pagination.strategy == "url":
+            params.append(
+                click.Option(
+                    ["--resume-url"],
+                    default=None,
+                    help="Resume from pagination.next_url; requires --max-pages.",
+                )
+            )
     if _supports_application_progress_wait(tool):
         params.extend(_build_application_progress_wait_options())
 
@@ -587,6 +611,29 @@ def _execute_tool(ctx: click.Context, tool: ToolDef, kwargs: dict[str, Any]) -> 
     config_format: str = ctx.obj["config_format"]
     json_body_raw: str | None = kwargs.get("json_body")
     dry_run: bool = kwargs.get("dry_run", False)
+    max_pages = kwargs.get("max_pages")
+    resume_url = kwargs.get("resume_url")
+    if max_pages is not None:
+        if resolve_format(fmt, config_format) != "json":
+            raise click.UsageError("--max-pages requires JSON output (-o json)")
+        if dry_run:
+            raise click.UsageError("--max-pages cannot be used with --dry_run")
+        if tool.pagination is None:
+            raise click.UsageError("This tool does not support --max-pages")
+    if resume_url is not None:
+        if max_pages is None:
+            raise click.UsageError("--resume-url requires --max-pages")
+        if not tool.pagination or tool.pagination.strategy != "url":
+            raise click.UsageError("This tool does not support --resume-url")
+        if json_body_raw is not None or any(
+            p.location == "query"
+            and ctx.get_parameter_source(p.flag.replace("-", "_"))
+            not in {None, click.core.ParameterSource.DEFAULT}
+            for p in tool.params
+        ):
+            raise click.UsageError(
+                "--resume-url cannot be combined with query flags or --json"
+            )
     wait_config = _application_progress_wait_config(tool, kwargs)
     synced_for_json_validation = False
     is_agent_mode = ctx.obj.get("agent_mode", False)
@@ -609,6 +656,10 @@ def _execute_tool(ctx: click.Context, tool: ToolDef, kwargs: dict[str, Any]) -> 
             )
         if not dry_run:
             tool = _sync_tool_for_json_validation(env, tool)
+            if max_pages is not None and tool.pagination is None:
+                raise click.UsageError(
+                    "The refreshed tool does not support --max-pages"
+                )
             synced_for_json_validation = True
         values = _build_body(tool, kwargs, allow_missing=True)
         validation_values = {
@@ -704,6 +755,18 @@ def _execute_tool(ctx: click.Context, tool: ToolDef, kwargs: dict[str, Any]) -> 
     profile = ctx.obj.get("profile")
     client = RampClient(env, profile=profile) if profile else RampClient(env)
     try:
+        if max_pages is not None:
+            pages, pagination, error, exit_code = _collect_json_pages(
+                tool,
+                request,
+                client,
+                max_pages,
+                resume_url=resume_url,
+            )
+            print_agent_json(pages, pagination=pagination, error=error)
+            if exit_code:
+                raise SystemExit(exit_code)
+            return
         if wait_config is None:
             resp_bytes = _execute_prepared_request(
                 client,
@@ -765,6 +828,108 @@ def _execute_tool(ctx: click.Context, tool: ToolDef, kwargs: dict[str, Any]) -> 
                 return
 
         _render_human(data, wide=wide, category=tool.category)
+
+
+def _collection_continuation(tool: ToolDef, data: Any) -> str | int | None:
+    spec = tool.pagination
+    assert spec is not None
+    value = data
+    for key in spec.response_path:
+        if not isinstance(value, dict):
+            raise RampCLIError("Invalid pagination response: expected an object")
+        value = value.get(key)
+        if value is None:
+            return None
+    if value == "":
+        return None
+    expected = str if spec.strategy == "url" or spec.cursor_type == "string" else int
+    if type(value) is not expected:
+        raise RampCLIError("Invalid pagination continuation type")
+    if spec.strategy == "url":
+        try:
+            parsed = urlparse(value)
+            valid = parsed.scheme in {"https", "http"} and parsed.hostname
+        except ValueError:
+            valid = False
+        if not valid:
+            raise RampCLIError("Invalid next-page URL")
+    return value
+
+
+def _collect_json_pages(
+    tool: ToolDef,
+    request: PreparedRequest,
+    client: RampClient,
+    max_pages: int,
+    *,
+    resume_url: str | None = None,
+) -> tuple[list[Any], dict | None, dict | None, int]:
+    """Collect whole responses without probing beyond the requested limit."""
+    spec = tool.pagination
+    assert spec is not None
+    pages: list[Any] = []
+    pagination = None
+    initial_cursor = getattr(request, spec.cursor_location).get(spec.cursor_param)
+    seed = resume_url if spec.strategy == "url" else initial_cursor
+    seen = (
+        {(type(seed), seed)} if isinstance(seed, (str, int)) and seed != "" else set()
+    )
+    next_request = request
+    next_url = resume_url
+    try:
+        while len(pages) < max_pages:
+            if next_url is not None:
+                raw = client.get_url(next_url, headers=request.headers)
+            else:
+                raw = _execute_prepared_request(client, next_request)
+            data = json.loads(raw)
+            pages.append(data)
+            pagination = None
+            continuation = _collection_continuation(tool, data)
+            if continuation is None:
+                return pages, None, None, 0
+            pagination = {"next_cursor": continuation}
+            if spec.strategy == "url":
+                pagination = {
+                    "next_cursor": _agent_cursor_value(
+                        continuation, cursor_param=spec.cursor_param
+                    ),
+                    "next_url": continuation,
+                }
+            key = (type(continuation), continuation)
+            if key in seen:
+                raise RampCLIError(
+                    "Repeated pagination continuation; collection stopped"
+                )
+            seen.add(key)
+            if len(pages) == max_pages:
+                break
+            if spec.strategy == "url":
+                next_url = continuation
+            else:
+                next_request = _with_request_value(
+                    tool, request, spec.cursor_param, continuation
+                )
+    except (RampCLIError, httpx.RequestError, ValueError) as error:
+        if not pages:
+            raise
+        code = EXIT_RUNTIME
+        exit_code = EXIT_RUNTIME
+        if isinstance(error, ApiError):
+            code = error.status_code
+            message = str(error)
+        elif isinstance(error, UnsafeRequestUrlError):
+            message = "Refusing to follow an untrusted next-page URL"
+        elif isinstance(error, RampCLIError):
+            exit_code = error.code
+            code = 401 if isinstance(error, AuthRequiredError) else error.code
+            message = str(error)
+        elif isinstance(error, httpx.RequestError):
+            message = "Request failed while fetching the next page"
+        else:
+            message = "Invalid JSON response while fetching the next page"
+        return pages, pagination, {"code": code, "message": message}, exit_code
+    return pages, pagination, None, 0
 
 
 def _availability_error_hint(

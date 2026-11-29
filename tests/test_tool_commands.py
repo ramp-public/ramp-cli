@@ -2,6 +2,7 @@
 
 import json
 import sys
+from dataclasses import replace
 from unittest.mock import MagicMock
 
 import click
@@ -9,12 +10,14 @@ import pytest
 from click.testing import CliRunner
 
 from ramp_cli.auth import store
-from ramp_cli.main import ToolGroup, cli, main
+from ramp_cli.main import _LEGACY_TOOL_ALIASES, ToolGroup, cli, main
 from ramp_cli.specs import AGENT_TOOL_SPEC
 from ramp_cli.tools.commands import (
     GeneratedToolGroup,
     _build_body,
     build_tool_command,
+    resolve_cli_tool_groups,
+    resolve_tool_command_names,
 )
 from ramp_cli.tools.parser import (
     JsonSchema,
@@ -3357,3 +3360,126 @@ class TestVaultProxyRouting:
 
         assert result.exit_code == 0, result.output
         assert "--card-type" not in result.output
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--max-pages", "0"],
+        ["--max-pages", "-1"],
+        ["--max-pages", "1.5"],
+        ["--max-pages", "two"],
+        ["--max-pages", "2", "-o", "table"],
+        ["--max-pages", "2", "--dry_run"],
+    ],
+)
+def test_collection_rejects_invalid_options(monkeypatch, args):
+    _use_bundled_spec(monkeypatch)
+    request = MagicMock()
+    monkeypatch.setattr("ramp_cli.client.api.RampClient.post", request)
+    result = CliRunner().invoke(cli, ["users", "list", *args])
+    assert result.exit_code == 2, result.output
+    request.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        [],
+        ["--max-pages", "2", "--start", "x"],
+        ["--max-pages", "2", "--limit", "3"],
+        ["--max-pages", "2", "--json", "{}"],
+    ],
+)
+def test_url_resume_rejects_conflicts(monkeypatch, extra):
+    _use_bundled_spec(monkeypatch)
+    request = MagicMock()
+    monkeypatch.setattr("ramp_cli.client.api.RampClient.get_url", request)
+    result = CliRunner().invoke(
+        cli,
+        [
+            "--agent",
+            "applications",
+            "documents",
+            "--resume-url",
+            "https://api.ramp.com/documents?start=x",
+            *extra,
+        ],
+    )
+    assert result.exit_code == 2, result.output
+    request.assert_not_called()
+
+
+def test_collection_rechecks_refreshed_spec(monkeypatch):
+    _use_bundled_spec(monkeypatch)
+    tool = get_tool("list-users")
+    monkeypatch.setattr(
+        "ramp_cli.tools.commands._sync_tool_for_json_validation",
+        lambda *a: replace(tool, pagination=None),
+    )
+    request = MagicMock()
+    monkeypatch.setattr("ramp_cli.client.api.RampClient.post", request)
+    result = CliRunner().invoke(
+        cli,
+        [
+            "--agent",
+            "users",
+            "list",
+            "--max-pages",
+            "2",
+            "--json",
+            '{"rationale":"Lookup"}',
+        ],
+    )
+    assert result.exit_code == 2
+    assert "refreshed" in result.output
+    request.assert_not_called()
+
+
+def test_collection_flags_on_all_existing_routes(monkeypatch):
+    _use_bundled_spec(monkeypatch)
+    monkeypatch.setattr("ramp_cli.main.cached_availability", lambda *a, **kw: None)
+    monkeypatch.setattr("ramp_cli.main.get_known_granted_scopes", lambda *a, **kw: None)
+    monkeypatch.setattr("ramp_cli.tools.commands.maybe_sync", lambda *a, **kw: None)
+    tools = list_tool_defs("production")
+    root_ctx = click.Context(cli)
+    found = set()
+    for group_name, group_tools in resolve_cli_tool_groups(tools).items():
+        group = cli.get_command(root_ctx, group_name)
+        group_ctx = click.Context(group, parent=root_ctx)
+        for alias, tool in resolve_tool_command_names(group_name, group_tools):
+            if tool.pagination is None:
+                continue
+            routes = [
+                group.get_command(group_ctx, name)
+                for name in {
+                    alias,
+                    tool.name,
+                    *_LEGACY_TOOL_ALIASES.get((group_name, tool.name), ()),
+                }
+            ]
+            routes.append(cli.get_command(root_ctx, tool.name))
+            assert group.get_command(group_ctx, alias) is not None
+            if tool.name != "get_application_document_resource":
+                assert group.get_command(group_ctx, tool.name) is not None
+            if tool.path.startswith("/developer/v1/agent-tools/"):
+                assert cli.get_command(root_ctx, tool.name) is not None
+            for command in filter(None, routes):
+                options = {
+                    opt
+                    for p in command.params
+                    if isinstance(p, click.Option)
+                    for opt in p.opts
+                }
+                assert "--max-pages" in options
+                assert ("--resume-url" in options) == (
+                    tool.pagination.strategy == "url"
+                )
+            found.add(tool.name)
+    assert len(found) == 16
+    for tool in tools:
+        if tool.pagination is None:
+            assert all(
+                "--max-pages" not in getattr(p, "opts", [])
+                for p in build_tool_command(tool).params
+            )

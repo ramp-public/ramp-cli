@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
+
 from ramp_cli.output.formatter import (
     canonical_to_display,
     extract_headers,
     format_value,
+    print_agent_json,
     resolve_format,
     truncate,
 )
@@ -99,3 +102,15 @@ def test_transaction_headers_include_decline_reason():
     headers = extract_headers(item, category="transactions")
 
     assert "decline_reason" in headers
+
+
+def test_partial_collection_envelope(capsys):
+    pages = [{"users": [], "next_page": "retry"}]
+    error = {"code": 503, "message": "Unavailable"}
+    print_agent_json(pages, pagination={"next_cursor": "retry"}, error=error)
+    assert json.loads(capsys.readouterr().out) == {
+        "schema_version": "1.0",
+        "data": pages,
+        "pagination": {"next_cursor": "retry"},
+        "error": error,
+    }
