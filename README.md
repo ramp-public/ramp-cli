@@ -488,6 +488,34 @@ Each tool has its own flags. Common patterns:
 
 Run `ramp <resource> <tool> --help` to see all available flags for a tool.
 
+### Upload local vendor documents
+
+Repeat `--file` to upload one or more local documents in a single request:
+
+```bash
+ramp vendors bulk-upload \
+  --file contract.pdf \
+  --file "tax form.png" \
+  --file invoice.jpg \
+  --rationale "Upload vendor onboarding documents"
+```
+
+Add `--vendor_uuid <UUID>` to attach all documents to one vendor; omit it to
+use the bulk triage flow. Files must be readable, nonempty regular files.
+Relative paths use the current working directory. Each document includes its
+basename, base64-encoded bytes, and a MIME type inferred from its filename;
+unknown extensions use `application/octet-stream`.
+
+Use either repeatable `--file` or the existing `--json` workflow, never both.
+`--json` still accepts inline JSON, a JSON file path (optionally prefixed with
+`@`), or `-` for stdin. Agent mode requires `--rationale` (or a rationale in
+JSON); human mode supplies a default when omitted.
+
+Add `--dry_run` or `-n` to validate the files and preview the full JSON payload,
+including base64 content, without uploading. The preview can be large. Command
+discovery may still synchronize the API specification, so dry-run is not an
+offline mode.
+
 ## Agent Mode
 
 `--agent` outputs JSON for scripting and AI agent consumption. Pipe to `jq` for processing:
