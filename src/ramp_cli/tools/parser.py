@@ -71,6 +71,17 @@ class JsonSchema:
     nullable: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class PaginationSpec:
+    """A single, schema-inferred continuation contract."""
+
+    strategy: str
+    response_path: tuple[str, ...]
+    cursor_param: str
+    cursor_location: str
+    cursor_type: str
+
+
 @dataclass(slots=True)
 class ToolDef:
     """An agent tool parsed from the OpenAPI spec."""
@@ -90,6 +101,7 @@ class ToolDef:
     json_schema: JsonSchema | None = None
     request_content_type: str = "application/json"
     source: str = "agent-tools"
+    pagination: PaginationSpec | None = None
 
     @property
     def display_name(self) -> str:
@@ -272,6 +284,7 @@ def _parse_endpoint(
     summary = method_def.get("summary", "")
     tool_name = name or _operation_name(path, method, method_def)
     category = category or _extract_category(method_def.get("tags", []))
+    pagination = _infer_pagination(method, method_def, schemas, path_params or [])
     response_ref = _response_ref(method_def)
     all_parameters = [*(path_params or []), *method_def.get("parameters", [])]
     operation_params = _parse_operation_params(all_parameters, schemas)
@@ -305,6 +318,7 @@ def _parse_endpoint(
             ),
             request_content_type=request_content_type,
             source=source,
+            pagination=pagination,
         )
 
     if request_schema:
@@ -333,6 +347,7 @@ def _parse_endpoint(
             ),
             request_content_type=request_content_type,
             source=source,
+            pagination=pagination,
         )
 
     return ToolDef(
@@ -349,7 +364,135 @@ def _parse_endpoint(
         response_schema_name=response_ref.split("/")[-1] if response_ref else "",
         json_schema=_parse_operation_json_schema(all_parameters, schemas),
         source=source,
+        pagination=pagination,
     )
+
+
+_CURSOR_INPUTS = frozenset({"next_page_cursor", "page_cursor", "cursor", "start"})
+_CURSOR_OUTPUTS = _CURSOR_INPUTS - {"start"} | {"next", "next_page", "next_cursor"}
+
+
+def _pagination_schema(
+    schema: dict, schemas: dict, seen: frozenset = frozenset()
+) -> dict:
+    """Resolve the relevant schema without silently merging conflicting contracts."""
+    if not isinstance(schema, dict) or any(k in schema for k in ("oneOf", "anyOf")):
+        raise ValueError("Ambiguous schema")
+    result = {}
+    fragments = list(schema.get("allOf", []))
+    if "$ref" in schema:
+        ref = schema["$ref"]
+        if not ref.startswith("#/components/schemas/") or ref in seen:
+            raise ValueError("Unresolved schema")
+        name = ref.rsplit("/", 1)[-1]
+        if name not in schemas:
+            raise ValueError("Unresolved schema")
+        fragments.insert(0, _pagination_schema(schemas[name], schemas, seen | {ref}))
+    fragments.append({k: v for k, v in schema.items() if k not in {"$ref", "allOf"}})
+    for fragment in fragments:
+        if not isinstance(fragment, dict) or any(
+            k in fragment for k in ("oneOf", "anyOf")
+        ):
+            raise ValueError("Ambiguous schema fragment")
+        fragment = (
+            _pagination_schema(fragment, schemas, seen)
+            if "$ref" in fragment or "allOf" in fragment
+            else fragment
+        )
+        for key, value in fragment.items():
+            if key == "properties":
+                props = result.setdefault(key, {})
+                for name, prop in value.items():
+                    if name in props and props[name] != prop:
+                        raise ValueError("Conflicting property")
+                    props[name] = prop
+            elif (
+                key in {"type", "enum", "format"}
+                and key in result
+                and result[key] != value
+            ):
+                raise ValueError("Conflicting scalar")
+            else:
+                result[key] = value
+    return result
+
+
+def _infer_pagination(
+    method: str, operation: dict, schemas: dict, path_params: list
+) -> PaginationSpec | None:
+    """Recognize single-cursor and GET page-link patterns, independent of tool names."""
+    try:
+        content_type, body = _request_schema(operation)
+        body = _pagination_schema(body, schemas)
+        inputs = [
+            (name, "body", prop) for name, prop in body.get("properties", {}).items()
+        ]
+        inputs.extend(
+            (p["name"], p.get("in"), p.get("schema", {}))
+            for p in [*path_params, *operation.get("parameters", [])]
+        )
+        candidates = [(n, loc, prop) for n, loc, prop in inputs if n in _CURSOR_INPUTS]
+        if len(candidates) != 1:
+            return None
+        name, location, prop = candidates[0]
+        scalar = _pagination_schema(prop, schemas).get("type")
+        if (
+            location not in {"body", "query"}
+            or scalar not in {"string", "integer"}
+            or content_type != "application/json"
+        ):
+            return None
+        contracts = []
+        for status, response in operation.get("responses", {}).items():
+            if not str(status).startswith("2"):
+                continue
+            response_schema = (
+                response.get("content", {}).get("application/json", {}).get("schema")
+            )
+            if response_schema is None:
+                return None
+            properties = _pagination_schema(response_schema, schemas).get(
+                "properties", {}
+            )
+            if any(
+                n.startswith("resume_") and n.removeprefix("resume_") in properties
+                for n, _, _ in inputs
+            ):
+                return None
+            outputs = [
+                ((n,), _pagination_schema(p, schemas))
+                for n, p in properties.items()
+                if n in _CURSOR_OUTPUTS
+            ]
+            if "page" in properties:
+                page = _pagination_schema(properties["page"], schemas).get(
+                    "properties", {}
+                )
+                if "next" in page:
+                    outputs.append(
+                        (("page", "next"), _pagination_schema(page["next"], schemas))
+                    )
+            if len(outputs) != 1:
+                return None
+            path, output = outputs[0]
+            strategy = "url" if path == ("page", "next") else "cursor"
+            if strategy == "url":
+                if (
+                    method != "get"
+                    or location != "query"
+                    or output.get("type") != "string"
+                ):
+                    return None
+            elif output.get("type") != scalar:
+                return None
+            contracts.append(PaginationSpec(strategy, path, name, location, scalar))
+        return (
+            contracts[0]
+            if contracts and all(c == contracts[0] for c in contracts)
+            else None
+        )
+    except (ValueError, KeyError, TypeError):
+        return None
 
 
 def _request_schema(method_def: dict) -> tuple[str, dict]:
