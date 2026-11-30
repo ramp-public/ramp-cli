@@ -43,6 +43,7 @@ uv run python -m nuitka \
     --include-package-data=textual \
     --include-data-files=src/ramp_cli/specs/*.json=ramp_cli/specs/ \
     --include-data-dir=src/ramp_cli/router_integrations/packages=ramp_cli/router_integrations/packages \
+    --include-raw-dir=src/ramp_cli/skills/bundled=ramp_cli/skills/bundled \
     --python-flag=no_site \
     --assume-yes-for-downloads \
     src/ramp_cli/main.py
@@ -62,4 +63,14 @@ echo ""
 echo "Running smoke tests ..."
 "./${DIST_DIR}/${ARTIFACT}" --version
 "./${DIST_DIR}/${ARTIFACT}" --help >/dev/null && echo "  --help OK"
+# A bundled skill runs its own Python script, which Nuitka leaves out of an
+# ordinary data directory. Install one from the build to prove it shipped.
+# The install records a receipt, which belongs in the smoke directory and not
+# in the builder's own Ramp config.
+SMOKE_DIR="$(mktemp -d)"
+XDG_CONFIG_HOME="${SMOKE_DIR}/config" "./${DIST_DIR}/${ARTIFACT}" \
+    skills install add-router --target "${SMOKE_DIR}/skills" >/dev/null
+# On its own line: 'set -e' ignores a failed test on the left of '&&'.
+test -f "${SMOKE_DIR}/skills/ramp-add-router/scripts/add_router.py"
+echo "  bundled skill OK"
 echo "Done."

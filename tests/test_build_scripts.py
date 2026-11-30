@@ -63,6 +63,27 @@ def test_public_release_build_uses_standalone_layout():
     assert "public/src/ramp_cli" not in workflow
 
 
+def test_binary_builds_ship_a_bundled_skills_python_files():
+    script = (ROOT / "scripts" / "build.sh").read_text()
+    workflow = (ROOT / ".github" / "workflows" / "build-binaries.yml").read_text()
+    raw = "--include-raw-dir=src/ramp_cli/skills/bundled=ramp_cli/skills/bundled"
+
+    # Nuitka leaves .py files out of an --include-data-dir, which would ship a
+    # skill without the script its instructions run.
+    assert raw in script
+    assert workflow.count(raw) == 2  # the Unix and the Windows build
+    assert "--include-data-dir=src/ramp_cli/skills" not in script + workflow
+    # Only main and tags build binaries, so the built one proves it there.
+    assert "skills install add-router" in script
+    assert workflow.count("ramp-add-router/scripts/add_router.py") == 2
+    # 'set -e' lets a failed test on the left of '&&' pass, so the check
+    # stands on its own line. Its receipt stays out of the builder's config.
+    assert not [
+        line for line in script.splitlines() if "test -f" in line and "&&" in line
+    ]
+    assert 'XDG_CONFIG_HOME="${SMOKE_DIR}/config"' in script
+
+
 def test_windows_build_does_not_block_release():
     workflow = (ROOT / ".github" / "workflows" / "build-binaries.yml").read_text()
     release_job = workflow.split("  release:", 1)[1].split("  upload-windows:", 1)[0]

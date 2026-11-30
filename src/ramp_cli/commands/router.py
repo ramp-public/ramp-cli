@@ -56,6 +56,7 @@ from ramp_cli import (
     cost_script,
     hermes_agent,
     json5_edit,
+    router_skills,
 )
 from ramp_cli.commands import (
     antigravity,
@@ -1752,6 +1753,15 @@ def _cursor_model_options(command):
     ),
 )
 @click.option(
+    "--no-skills",
+    is_flag=True,
+    help=(
+        "Leave out the Router skills setup installs with each harness, and "
+        "remove the ones it installed. Stays off for later refreshes. "
+        f"{router_skills.OPT_OUT_ENV}=1 does the same."
+    ),
+)
+@click.option(
     "--codex-models",
     type=click.Choice(("compact", "all"), case_sensitive=False),
     help="Models shown by Codex: compact recommendations (default) or all models. Saved across refreshes.",
@@ -1805,6 +1815,7 @@ def router_configure(
     enable_agent: bool,
     reuse_existing_key: bool,
     confirm_browser: bool,
+    no_skills: bool,
     claude_models: str | None,
     codex_models: str | None,
     opencode_models: str | None,
@@ -1816,6 +1827,10 @@ def router_configure(
     effort_variants: tuple[str, ...] = (),
     no_effort_variants: bool = False,
 ) -> None:
+    if no_skills:
+        # Read wherever a harness is configured, the workspace's own
+        # 'configure connect' child process included.
+        os.environ[router_skills.OPT_OUT_ENV] = "1"
     cursor_options = _cursor_options(
         cursor_models_view, effort_variants, no_effort_variants
     )
@@ -2124,6 +2139,16 @@ def _with_claude_desktop(
     return clients
 
 
+def _router_skills_line(added: list[str]) -> str:
+    """Say which Router skills a configure run just installed, and the way out."""
+    names = sorted(set(added))
+    label, pronoun = ("skill", "it") if len(names) == 1 else ("skills", "them")
+    return (
+        f"Router {label} installed: {_human_join(names)}. "
+        f"Leave {pronoun} out with 'ramp router configure --no-skills'."
+    )
+
+
 def _run_configure(
     ctx: click.Context,
     *,
@@ -2329,6 +2354,7 @@ def _run_configure(
         _scrub_stale_fable_verdict()
         if connector_skill.refresh():
             connector_skill.install("claude-code")
+        added_skills = router_skills.sync("claude-code")
         # Like every other configure, so RAMP_NO_SESSION_SYNC=1 removes the
         # job here too.
         router_schedule.install()
@@ -2356,6 +2382,8 @@ def _run_configure(
             click.echo(f"Claude Code model list: {view}")
             for line in _claude_code_picker_note_lines(claude_path):
                 click.echo(line)
+            if added_skills:
+                click.echo(_router_skills_line(added_skills))
         return
 
     if reuse_existing_key and not connectors and setup_file is None and api_key is None:
@@ -2574,6 +2602,7 @@ def _run_configure(
         raise click.ClickException("Ramp Router did not return an API key.")
     results = []
     failures = []
+    added_skills: list[str] = []
     # A harness too old for Router fails with its own exit code, so the app can offer an update.
     failure_error = click.ClickException
     cowork_note = None
@@ -2960,6 +2989,7 @@ def _run_configure(
                 "antigravity",
             ):
                 connector_skill.install(item)
+            added_skills.extend(router_skills.sync(item))
             switchyard_model = (
                 pushed if pushed is not None and default_model == pushed else None
             )
@@ -3155,6 +3185,8 @@ def _run_configure(
             click.echo(message)
         if len(results) > 1 and added_models:
             click.echo("Restart any running agents, then pick a model.")
+        if added_skills:
+            click.echo(_router_skills_line(added_skills))
         for result in results:
             if result.get("restarted_apps"):
                 click.echo("Reopened: " + _human_join(result["restarted_apps"]) + ".")
@@ -3915,10 +3947,15 @@ def _refresh_clients(
     switchyard_push = _SwitchyardPush(clients)
     # However the command ends, a push an interrupt left in flight is settled.
     ctx.call_on_close(switchyard_push.finish)
+    added_skills: list[str] = []
     for client in clients:
         api_key: str | None = None
         base_url: str | None = None
         settings_origin: str | None = None
+        # The Router skills come from this CLI, not the network, so every
+        # refresh brings them to the installed version. A background run
+        # prints nothing.
+        added_skills.extend(router_skills.sync(client, quiet=models_only))
         try:
             path = _client_config_path(client)
             if models_only and client in {"opencode", "pi"}:
@@ -4202,6 +4239,10 @@ def _refresh_clients(
             trust_lines = _codex_hook_trust_note_lines(_codex_config_path())
             if trust_lines:
                 show_notice("NOTE", trust_lines)
+    if added_skills and fmt != "json" and not models_only:
+        # An upgrade is how an existing setup first gets a Router skill, and
+        # 'ramp update' runs this refresh: say so, as configure does.
+        click.echo(_router_skills_line(added_skills))
 
     if failures and failures_out is None:
         _raise_refresh_failures(failures, all_key_rejected=all_key_rejected)
@@ -8744,6 +8785,9 @@ def _run_unconfigure(
             except click.ClickException as exc:
                 failures.append(f"{AGENT_NAMES[item]}: {exc.message}")
                 continue
+            # The skills setup installed leave with the setup, unless a
+            # harness that is still connected reads the same directory.
+            router_skills.disconnect(item, configured_router_clients())
             results.append({"client": item, "config_path": str(path), "removed": True})
     finally:
         stop_spinner()

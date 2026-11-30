@@ -72,7 +72,8 @@ jobs:
               cat /tmp/import_err.txt
               failed=1
             fi
-          done < <(find src/ramp_cli -name '*.py' -not -path '*/__pycache__/*' | sort)
+          # A bundled skill's scripts are data an agent runs, not modules of this package.
+          done < <(find src/ramp_cli -name '*.py' -not -path '*/__pycache__/*' -not -path '*/skills/bundled/*' | sort)
           exit $failed
 
       - name: No Path(__file__) outside specs module
@@ -110,6 +111,9 @@ jobs:
           expected = {
               "ramp_cli/router_integrations/packages/opencode-provider/src/index.ts",
               "ramp_cli/router_integrations/packages/pi-provider/src/index.ts",
+              "ramp_cli/skills/bundled/add-router/SKILL.md",
+              "ramp_cli/skills/bundled/add-router/scripts/add_router.py",
+              "ramp_cli/skills/bundled/add-router/templates/router_client.ts",
           }
           missing = expected - files
           if missing:

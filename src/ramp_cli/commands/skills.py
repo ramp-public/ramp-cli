@@ -12,10 +12,13 @@ import click
 from ramp_cli.output.formatter import print_agent_json, resolve_format
 from ramp_cli.output.help import BoxHelpFormatter
 from ramp_cli.skills import (
+    available_skill_names,
+    bundled_skill_names,
     detect_agent_dir,
     get_skill_content,
     install_skill,
     installed_skill_name,
+    is_bundled_skill,
     list_skills,
     managed_skill_names,
     previously_removed_skills,
@@ -40,9 +43,18 @@ def skills_group() -> None:
 @skills_group.command("list", help="List all available skills")
 @click.pass_context
 def skills_list(ctx: click.Context) -> None:
-    _ensure_catalog(ctx)
-    skills = list_skills()
     fmt = resolve_format(ctx.obj["format"], ctx.obj["config_format"])
+    try:
+        _ensure_catalog(ctx)
+    except click.ClickException as exc:
+        if not bundled_skill_names():
+            raise
+        # The skills shipped with this CLI need no download to be listed.
+        click.echo(
+            f"Warning: {exc.message} Listing the skills bundled with this CLI.",
+            err=True,
+        )
+    skills = list_skills()
 
     if fmt == "json":
         print_agent_json(skills, pagination=None)
@@ -82,9 +94,10 @@ def skills_show(ctx: click.Context, skill_name: str | None) -> None:
         raise click.UsageError(
             "Missing skill name. Run 'ramp skills list' to see available skills."
         )
-    _ensure_catalog(ctx)
-    available = skill_names()
     skill_name = skill_name.lower()
+    if not is_bundled_skill(skill_name):
+        _ensure_catalog(ctx)
+    available = available_skill_names()
     if skill_name not in available:
         raise click.UsageError(
             f"Unknown skill: {skill_name}. Run 'ramp skills list' to see available skills."
@@ -122,15 +135,19 @@ def skills_install(
                 "  ramp skills install --all --target .claude/skills"
             )
 
-    downloaded = _ensure_catalog(ctx)
-    if not downloaded:
-        _offer_catalog_update(ctx)
-    available = skill_names()
+    # A skill bundled with this CLI installs without the public catalog.
+    if install_all or not is_bundled_skill(name or ""):
+        downloaded = _ensure_catalog(ctx)
+        if not downloaded:
+            _offer_catalog_update(ctx)
+    available = available_skill_names()
     removed: list[str] = []
 
     if install_all:
         removed = previously_removed_skills(target)
-        names = [n for n in available if n not in removed]
+        # --all is the public catalog. A bundled skill belongs to the product
+        # that sets it up (Router setup installs its own) or is asked for by name.
+        names = [n for n in skill_names() if n not in removed]
     else:
         assert name is not None  # guaranteed by the early check above
         if name not in available:

@@ -562,21 +562,29 @@ def test_first_catalog_download_honors_environment_pin(monkeypatch):
     result = CliRunner().invoke(cli, ["--agent", "skills", "list"])
 
     assert result.exit_code == 0
-    assert json.loads(result.output)["data"][0]["name"] == "demo"
+    assert "demo" in [skill["name"] for skill in json.loads(result.output)["data"]]
     assert client.urls[0].endswith("/releases/tags/v7")
     assert active_skills_version() == "v7"
 
 
-def test_missing_catalog_reports_download_failure(monkeypatch):
+def test_missing_catalog_reports_download_failure(monkeypatch, tmp_path):
     def failed_download(version=None):
         raise RuntimeError("GitHub unavailable")
 
     monkeypatch.setattr("ramp_cli.commands.skills.download_skills", failed_download)
 
-    result = CliRunner().invoke(cli, ["--human", "skills", "list"])
+    listed = CliRunner().invoke(cli, ["--human", "skills", "list"])
+    installed = CliRunner().invoke(
+        cli, ["--human", "skills", "install", "--all", "--target", str(tmp_path)]
+    )
 
-    assert result.exit_code != 0
-    assert "no verified local catalog is available" in result.output
+    # The skill bundled with the CLI is still listed; the catalog's are not
+    # there to list or install, and both commands say why.
+    assert listed.exit_code == 0
+    assert "add-router" in listed.stdout
+    assert "no verified local catalog is available" in listed.stderr
+    assert installed.exit_code != 0
+    assert "no verified local catalog is available" in installed.output
 
 
 def test_first_catalog_download_overwrites_existing_managed_skill(

@@ -189,12 +189,54 @@ that ceiling. Without a matching entry, a model with long-context pricing uses
 advertised limits. Models without a threshold keep Router's maximum. This is not
 a billing guarantee: a large prompt or tool result can still cross the threshold.
 
+## Router skills
+
+Connecting a harness with `ramp router configure` also installs the skills
+bundled with this CLI into that harness's global skill directory, so an agent
+already has them when its next session starts. Today that is one skill:
+
+| Skill | What it does |
+|-------|-------------|
+| `ramp-add-router` | Moves an app's LLM calls onto Router: scans the code, creates a dedicated key, wires a central client, tags requests, and checks one call in Logs |
+
+A bundled skill ships with its scripts, templates, and references, which the
+public catalog's single `SKILL.md` cannot carry. Nothing in it runs at install
+time; the agent runs its script only when you ask for that work.
+
+- **Where:** `~/.claude/skills` (Claude Code), `~/.agents/skills` (Codex),
+  `~/.config/opencode/skills`, `~/.pi/agent/skills`, and Antigravity's global
+  skills directory. Hermes, Conductor, Cursor, and Claude Desktop get no skill.
+- **Updates:** the copy follows the installed CLI. `ramp router configure`,
+  `ramp router refresh` (which `ramp update` runs), and the background sync
+  replace the files this CLI ships with the current version, and write nothing
+  when they already match. Files you add to the directory are left alone. To
+  change a shipped file, copy the skill under a different name.
+- **Turning it off:** `ramp router configure --no-skills` (or
+  `RAMP_ROUTER_NO_SKILLS=1`) removes the copies Router installed and keeps them
+  off for later refreshes. `ramp skills uninstall add-router --target DIR` does
+  the same for one directory. `ramp skills install add-router --target DIR`
+  brings it back.
+- **Disconnecting:** `ramp router configure disconnect` removes the copy Router
+  installed for that harness.
+- **What removal deletes:** turning the skill off or disconnecting deletes the
+  files this CLI shipped and keeps any file you added to the directory. If
+  files of yours remain, the directory is yours from then on: move it away
+  before connecting again.
+- **Your own copy:** a copy you installed with `ramp skills install` is yours
+  to keep: disconnecting and turning the skill off leave it whole. In a
+  connected harness's directory it is kept current like Router's own copy;
+  anywhere else, run `ramp skills install add-router --target DIR` again.
+
+A `ramp-add-router` directory without a Ramp installation receipt is yours and
+is never written to, whatever it holds. Setup warns and skips it.
+
 ## Router connectors MCP
 
 `ramp router configure` downloads the verified catalog from
-[`ramp-public/skills`](https://github.com/ramp-public/skills) and installs only
-`ramp-prefer-ramp-connectors` for each configured OpenCode, Pi, Claude Code, and Codex
-harness, without a separate skills command or `--connectors` requirement.
+[`ramp-public/skills`](https://github.com/ramp-public/skills) and installs
+`ramp-prefer-ramp-connectors`, and no other catalog skill, for each configured
+OpenCode, Pi, Claude Code, and Codex harness, without a separate skills command
+or `--connectors` requirement.
 Reconfiguration updates CLI-managed copies in place, preserving supporting
 files. If the optional skill cannot be downloaded or installed, setup warns
 and continues. An existing skill without a Ramp installation receipt is never

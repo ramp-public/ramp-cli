@@ -26,6 +26,7 @@ from ramp_cli.skills import (
     INSTALLED_SKILL_PREFIX,
     managed_skill_names,
     managed_skill_targets,
+    router_installed_skill_names,
 )
 from ramp_cli.version_check import (
     latest_version,
@@ -65,11 +66,15 @@ def _update_optional_skills(ramp_executable: Path, targets: list[Path]) -> None:
     for target in targets:
         # Only the skills this CLI already installed: --all would add the rest
         # of the catalog to a user who asked to update, not to expand, their set.
+        # The skills Router setup installed follow 'ramp router refresh', which
+        # this update runs too; installing them by name here would make them
+        # the user's own.
+        router_owned = set(router_installed_skill_names(target))
         names = sorted(
             {
                 name.removeprefix(INSTALLED_SKILL_PREFIX)
                 for name in managed_skill_names(target)
-                if (target / name / "SKILL.md").is_file()
+                if name not in router_owned and (target / name / "SKILL.md").is_file()
             }
         )
         if not names:

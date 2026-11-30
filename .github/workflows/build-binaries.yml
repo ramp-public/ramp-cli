@@ -135,6 +135,7 @@ jobs:
             --include-package-data=textual \
             --include-data-files=src/ramp_cli/specs/*.json=ramp_cli/specs/ \
             --include-data-dir=src/ramp_cli/router_integrations/packages=ramp_cli/router_integrations/packages \
+            --include-raw-dir=src/ramp_cli/skills/bundled=ramp_cli/skills/bundled \
             --python-flag=no_site \
             --assume-yes-for-downloads \
             src/ramp_cli/main.py
@@ -187,6 +188,12 @@ jobs:
           "$binary" auth --help > "$output"
           "$binary" funds --help > "$output"
           "$binary" tools list --agent | jq -e '.data | length >= 40' > "$output"
+          # A bundled skill runs its own Python script, which Nuitka leaves out
+          # of an ordinary data directory. Install one from the build to prove
+          # every file shipped.
+          "$binary" skills install add-router --target "$RUNNER_TEMP/smoke-skills" > "$output"
+          test -f "$RUNNER_TEMP/smoke-skills/ramp-add-router/scripts/add_router.py"
+          test -f "$RUNNER_TEMP/smoke-skills/ramp-add-router/templates/router_client.py"
 
       - name: Package standalone directory
         if: startsWith(github.ref, 'refs/tags/')
@@ -272,6 +279,7 @@ jobs:
             --include-package-data=textual \
             --include-data-files=src/ramp_cli/specs/*.json=ramp_cli/specs/ \
             --include-data-dir=src/ramp_cli/router_integrations/packages=ramp_cli/router_integrations/packages \
+            --include-raw-dir=src/ramp_cli/skills/bundled=ramp_cli/skills/bundled \
             --python-flag=no_site \
             --assume-yes-for-downloads \
             src/ramp_cli/main.py
@@ -328,6 +336,12 @@ jobs:
           "$binary" auth --help > "$output"
           "$binary" funds --help > "$output"
           "$binary" tools list --agent | jq -e '.data | length >= 40' > "$output"
+          # A bundled skill runs its own Python script, which Nuitka leaves out
+          # of an ordinary data directory. Install one from the build to prove
+          # every file shipped.
+          "$binary" skills install add-router --target "$RUNNER_TEMP/smoke-skills" > "$output"
+          test -f "$RUNNER_TEMP/smoke-skills/ramp-add-router/scripts/add_router.py"
+          test -f "$RUNNER_TEMP/smoke-skills/ramp-add-router/templates/router_client.py"
 
       - name: Package standalone directory
         if: startsWith(github.ref, 'refs/tags/')

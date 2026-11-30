@@ -252,6 +252,8 @@ def isolated_config(
         "RAMP_ROUTER_ACCESS_TOKEN",
         "LLM_GATEWAY_BASE_URL",
         "RAMP_ROUTER_CONFIGURE_API_KEY",
+        # 'configure --no-skills' sets it for the rest of the process.
+        "RAMP_ROUTER_NO_SKILLS",
         "RAMP_ACCESS_TOKEN",
         "RAMP_AGENT_WALLET_API_URL",
         "RAMP_OPENCODE_MAJOR",

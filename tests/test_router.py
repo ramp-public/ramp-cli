@@ -30,7 +30,13 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
 import ramp_cli.commands.router as router_module
-from ramp_cli import __version__, claude_cowork, codex_desktop, cost_script
+from ramp_cli import (
+    __version__,
+    claude_cowork,
+    codex_desktop,
+    cost_script,
+    router_skills,
+)
 from ramp_cli.client.router_user import RouterUserClient
 from ramp_cli.codex_desktop import restart_running
 from ramp_cli.commands import claude_code, cursor, router_repo, router_settings
@@ -5248,7 +5254,7 @@ def test_configure_updates_connector_skill_without_connector_consent(
     assert configured.exit_code == 0, configured.output
     assert (installed / "SKILL.md").read_text() == connector_skill.content()
     assert (installed / "notes.md").read_text() == "user notes"
-    assert managed_skill_names(target) == [connector_skill.NAME]
+    assert connector_skill.NAME in managed_skill_names(target)
     assert not connector_setup
 
     (installed / "SKILL.md").write_text("outdated preference")
@@ -5286,7 +5292,7 @@ def test_configure_reports_unmanaged_connector_skill_without_overwriting(
     assert "no installation receipt" in result.stderr
     assert json.loads(result.stdout)["data"][0]["client"] == "codex"
     assert installed.read_text() == "user-owned preference"
-    assert managed_skill_names(target) == []
+    assert connector_skill.NAME not in managed_skill_names(target)
 
 
 @pytest.mark.parametrize(
@@ -5314,7 +5320,9 @@ def test_configure_continues_without_optional_connector_skill(
         payload = json.loads(result.stdout)["data"][0]
         settings = json.loads(Path(payload["config_path"]).read_text())
         assert settings["env"]["ANTHROPIC_AUTH_TOKEN"] == "router-secret"
-        assert not managed_skill_names(connector_skill.target_dir("claude-code"))
+        assert connector_skill.NAME not in managed_skill_names(
+            connector_skill.target_dir("claude-code")
+        )
     assert payload["model_view"] == "all"
 
 
@@ -5338,6 +5346,81 @@ def test_connector_skill_install_uses_home_when_override_is_empty(
     target = Path.home() / relative_target
     assert (target / connector_skill.NAME / "SKILL.md").is_file()
     assert managed_skill_names(target) == [connector_skill.NAME]
+
+
+def test_configure_refresh_and_disconnect_manage_the_router_skill(monkeypatch):
+    _mock_models(monkeypatch)
+    _mock_codex_catalog(monkeypatch)
+    runner = CliRunner()
+    skill = connector_skill.target_dir("codex") / "ramp-add-router"
+    script = skill / "scripts/add_router.py"
+
+    configured = runner.invoke(
+        cli,
+        ["--human", "--no-input", "router", "configure", "codex"]
+        + ["--api-key", "router-secret", "--no-browser"],
+    )
+
+    assert configured.exit_code == 0, configured.output
+    assert "Router skill installed: ramp-add-router." in configured.output
+    assert "name: ramp-add-router\n" in (skill / "SKILL.md").read_text()
+    shipped = script.read_bytes()
+
+    # A CLI upgrade ships a newer skill; refresh brings the copy up to date.
+    script.write_text("an older release")
+    refreshed = runner.invoke(cli, ["--human", "router", "refresh"])
+    assert refreshed.exit_code == 0, refreshed.output
+    assert script.read_bytes() == shipped
+
+    removed = runner.invoke(cli, ["--agent", "router", "unconfigure", "codex"])
+    assert removed.exit_code == 0, removed.output
+    assert not skill.exists()
+    assert "ramp-add-router" not in managed_skill_names(skill.parent)
+
+
+def test_refresh_says_when_it_adds_the_router_skill_to_an_existing_setup(monkeypatch):
+    _mock_models(monkeypatch)
+    _mock_codex_catalog(monkeypatch)
+    runner = CliRunner()
+    configure = ["--agent", "--no-input", "router", "configure", "codex"]
+    assert runner.invoke(cli, [*configure, "--api-key", "router-secret"]).exit_code == 0
+    # A setup made by a CLI from before the skill shipped has no copy of it.
+    assert router_skills.remove("codex", tombstone=False) == ["ramp-add-router"]
+
+    refreshed = runner.invoke(cli, ["--human", "router", "refresh"])
+
+    # 'ramp update' runs this refresh, so it is where an upgrade adds the skill.
+    assert refreshed.exit_code == 0, refreshed.output
+    assert (
+        "Router skill installed: ramp-add-router. "
+        "Leave it out with 'ramp router configure --no-skills'." in refreshed.output
+    )
+
+    again = runner.invoke(cli, ["--human", "router", "refresh"])
+    assert again.exit_code == 0, again.output
+    assert "Router skill installed" not in again.output
+
+
+def test_configure_no_skills_removes_the_router_skill_and_refresh_keeps_it_off(
+    monkeypatch,
+):
+    _mock_models(monkeypatch)
+    runner = CliRunner()
+    skill = connector_skill.target_dir("claude-code") / "ramp-add-router"
+    configure = ["--agent", "--no-input", "router", "configure", "claude-code"]
+    configure += ["--api-key", "router-secret"]
+    assert runner.invoke(cli, configure).exit_code == 0
+    assert (skill / "scripts/add_router.py").is_file()
+
+    opted_out = runner.invoke(cli, [*configure, "--no-skills"])
+    assert opted_out.exit_code == 0, opted_out.output
+    assert not skill.exists()
+
+    # The flag is not passed again: the recorded removal is what keeps it off.
+    monkeypatch.delenv("RAMP_ROUTER_NO_SKILLS", raising=False)
+    assert runner.invoke(cli, ["--human", "router", "refresh"]).exit_code == 0
+    assert runner.invoke(cli, configure).exit_code == 0
+    assert not skill.exists()
 
 
 def test_reconfigure_claude_only_updates_model_view(tmp_path, monkeypatch):
@@ -6280,7 +6363,11 @@ def test_refresh_groups_rejected_key_failures_and_caches_rejection(
 
     assert result.exit_code == 4
     assert len(requests) == 1
+    # The skill comes from this CLI, not the network, so a rejected key does
+    # not stop it, and what was installed is still reported.
     assert result.output == (
+        "Router skill installed: ramp-add-router. "
+        "Leave it out with 'ramp router configure --no-skills'.\n"
         "Error: Could not refresh OpenCode, Pi, Conductor: "
         "the saved Ramp Router API key was rejected (expired or revoked). "
         "Run 'ramp router configure' to reconnect with a new key "

@@ -14,6 +14,7 @@ from click.testing import CliRunner
 from ramp_cli.config import settings
 from ramp_cli.main import cli
 from ramp_cli.skills import (
+    bundled_skill_names,
     detect_agent_dir,
     get_skill_content,
     install_skill,
@@ -78,8 +79,17 @@ def skill_catalog(isolated_config):
 
 
 class TestSkillDiscovery:
-    def test_package_does_not_bundle_skill_content(self):
+    def test_package_bundles_only_skills_that_need_supporting_files(self):
+        # Catalog skills come from ramp-public/skills. A bundled skill is one
+        # whose scripts and references the catalog's single SKILL.md cannot carry.
         assert not any(SKILLS_DIR.glob("*/SKILL.md"))
+        for name in bundled_skill_names():
+            supporting = [
+                path
+                for path in (SKILLS_DIR / "bundled" / name).rglob("*")
+                if path.is_file() and path.name != "SKILL.md"
+            ]
+            assert supporting, name
 
     def test_skill_names_discovers_all(self):
         """All 19 skills should be discovered from the active catalog."""
@@ -128,7 +138,9 @@ class TestSkillsList:
         assert result.exit_code == 0
 
         data = json.loads(result.output)
-        assert len(data["data"]) == 19
+        # The catalog's 19 and the skill bundled with this CLI.
+        assert len(data["data"]) == 20
+        assert "add-router" in {s["name"] for s in data["data"]}
         names = {s["name"] for s in data["data"]}
         assert "get-started" in names
         assert "browser-automation" in names
@@ -146,7 +158,7 @@ class TestSkillsList:
         runner = CliRunner()
         result = runner.invoke(cli, ["--human", "skills", "list"])
         assert result.exit_code == 0
-        assert "19 Skills" in result.output
+        assert "20 Skills" in result.output
         assert "browser-automation" in result.output
         assert "manage-procurement" in result.output
         assert "manage-bills" in result.output

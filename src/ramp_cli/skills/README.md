@@ -26,6 +26,20 @@
 | `vendor-document-upload` | Upload vendor tax, legal, and payment documents and review bulk matching status |
 | `x402-pay` | Pay an x402 (HTTP 402) payment challenge with the business's agentic Solana USDC wallet |
 
+### Bundled with the CLI
+
+A skill that needs supporting files (scripts, templates, references) ships
+inside the CLI, because the public catalog carries one `SKILL.md` per skill.
+
+| Skill | What it does |
+|-------|-------------|
+| `add-router` | Move an app's LLM calls onto Ramp Router, with a dedicated key and request metadata |
+
+`ramp router configure` installs bundled skills for each harness it connects;
+see "Router skills" in the repo root README. `ramp skills install add-router`
+installs one by name, with no catalog download. `ramp skills install --all`
+installs the public catalog only.
+
 ## Install
 
 ### Via `ramp` CLI (recommended)
@@ -48,8 +62,9 @@ ramp skills install --all
 ramp skills install --all --target ~/.cursor/skills
 ```
 
-Reinstalling a Ramp-managed `ramp-*` directory refreshes its CLI-owned
-`SKILL.md`; other files remain until uninstall removes the managed directory.
+Reinstalling a Ramp-managed `ramp-*` directory refreshes its CLI-owned files
+(`SKILL.md`, and a bundled skill's supporting files); other files remain until
+uninstall removes the managed directory.
 To customize a skill, copy it under a different name; the CLI never writes into
 an unreceipted directory.
 
@@ -57,11 +72,12 @@ an unreceipted directory.
 
 `ramp router configure` downloads the verified public catalog and installs
 `ramp-prefer-ramp-connectors` for configured Claude Code, Codex, OpenCode, and Pi
-harnesses. Claude Desktop skill installation is not automated. Skill content
-remains owned by the external skills publishing pipeline, not bundled in the CLI.
+harnesses. Claude Desktop skill installation is not automated. Catalog skill
+content remains owned by the external skills publishing pipeline; only the
+skills listed under "Bundled with the CLI" ship in this package.
 
 [`ramp-public/skills`](https://github.com/ramp-public/skills) is the source of
-truth for new skill content. Its independent GitHub Releases must publish these
+truth for new catalog skill content. Its independent GitHub Releases must publish these
 two assets:
 
 - `ramp-skills.tar.gz`, containing `skills/ramp-<name>/SKILL.md` entries
