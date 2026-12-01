@@ -49,6 +49,64 @@ def _ctx_obj() -> dict:
 
 
 class TestRegistry:
+    @pytest.mark.parametrize("cached", [False, True], ids=["bundled", "refreshed"])
+    def test_agent_wallet_cannot_return_from_spec(self, tmp_path, monkeypatch, cached):
+        _use_bundled_spec(monkeypatch)
+        if cached:
+            spec = json.loads(AGENT_TOOL_SPEC.read_text())
+            spec["paths"]["/developer/v1/agent-tools/retired-wallet-policy"] = {
+                "post": {
+                    "operationId": "retired-wallet-policy",
+                    "tags": ["Agent Tool", "agent_wallet"],
+                    "x-alias": "policy",
+                    "responses": {"200": {"description": "OK"}},
+                }
+            }
+            cached_spec = tmp_path / "agent-tool-production.json"
+            cached_spec.write_text(json.dumps(spec))
+            monkeypatch.setattr(
+                "ramp_cli.tools.registry._resolve_generated_spec_path",
+                lambda definition, env: cached_spec,
+            )
+            reload_tools("production")
+
+        try:
+            assert get_tool("post_agent_wallet_policy_publication_resource") is None
+            assert get_tool("retired-wallet-policy") is None
+            assert get_tool("get-agent-card-creds") is not None
+            runner = CliRunner()
+            root_help = runner.invoke(cli, ["--help"])
+            assert root_help.exit_code == 0
+            assert "agent-wallet" not in root_help.output
+            listing = runner.invoke(cli, ["--agent", "tools", "list"])
+            assert listing.exit_code == 0
+            assert "agent-wallet" not in listing.output
+            assert "agent_wallet" not in listing.output
+            for args in (
+                ["agent-wallet", "--help"],
+                ["agent-wallet", "payments", "list"],
+                ["agent-wallet", "pay", "cards"],
+                ["agent-wallet", "policy"],
+                ["agent-wallet", "cancel", "unused-id"],
+                ["agent_wallet", "--help"],
+                ["post_agent_wallet_policy_publication_resource", "--help"],
+                ["retired-wallet-policy", "--help"],
+                ["tools", "schema", "agent-wallet", "policy"],
+            ):
+                assert runner.invoke(cli, args).exit_code == 2, args
+            for args in (
+                ["funds", "--help"],
+                ["funds", "creds", "--help"],
+                ["get-agent-card-creds", "--help"],
+                ["agent", "--help"],
+                ["agent", "create", "--help"],
+                ["agent", "login", "--help"],
+            ):
+                assert runner.invoke(cli, args).exit_code == 0, args
+        finally:
+            _registry._tools = None
+            _registry._loaded_env = None
+
     def test_list_tools_returns_names(self):
         names = list_tools()
         assert len(names) >= 40

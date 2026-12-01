@@ -11,8 +11,7 @@ from click.testing import CliRunner
 from ramp_cli.commands import cursor
 from ramp_cli.commands import router as router_module
 from ramp_cli.main import cli
-from tests.test_router_cursor import _mock_cursor_setup
-from tests.test_router_cursor import _router_model as router_module_model
+from tests.test_router_cursor import _cursor_model, _mock_cursor_setup
 
 # Captured before conftest replaces them for every test.
 _REAL_RUNNING_PIDS = cursor.running_pids
@@ -163,16 +162,8 @@ def test_configure_names_the_models_it_added(cursor_db):
     )
 
 
-def test_claude_models_are_listed_by_their_router_alias():
-    names = cursor.model_names_to_add(
-        ["claude-opus-5", "gpt-5.6-sol", "claude-sonnet-5-5"],
-        {"ramp-sonnet-5-5": "claude-sonnet-5-5"},
-    )
-    assert names == ["gpt-5.6-sol", "ramp-sonnet-5-5"]
-
-
 def test_configure_and_unconfigure_cursor_commands(cursor_db, monkeypatch, tmp_path):
-    _mock_cursor_setup(monkeypatch, aliases={"ramp-opus-5": "claude-opus-5"})
+    _mock_cursor_setup(monkeypatch)
     monkeypatch.setenv("RAMP_CLAUDE_DESKTOP_APP_SUPPORT", str(tmp_path))
     monkeypatch.setattr("sys.platform", "darwin")
     monkeypatch.setattr(router_module, "_can_prompt", lambda ctx, fmt: True)
@@ -182,13 +173,14 @@ def test_configure_and_unconfigure_cursor_commands(cursor_db, monkeypatch, tmp_p
     )
     assert result.exit_code == 0, result.output
     assert "Cursor Safe Storage" in result.output
-    assert "Cursor: added ramp-opus-5." in result.output
+    assert "Cursor: added ramp-gpt-5-6-sol and ramp-opus-5." in result.output
     assert "Cursor: set up. Open Cursor" in result.output
     assert "models discovered" not in result.output
     assert "clipboard" not in result.output
     assert _settings(cursor_db)["aiSettings"]["userAddedModels"] == [
         "mine",
         "gpt-5.6-sol",
+        "ramp-gpt-5-6-sol",
         "ramp-opus-5",
     ]
 
@@ -200,7 +192,7 @@ def test_configure_and_unconfigure_cursor_commands(cursor_db, monkeypatch, tmp_p
 
 
 def test_unattended_configure_never_prompts(cursor_db, monkeypatch, tmp_path):
-    _mock_cursor_setup(monkeypatch, aliases={})
+    _mock_cursor_setup(monkeypatch)
     monkeypatch.setenv("RAMP_CLAUDE_DESKTOP_APP_SUPPORT", str(tmp_path))
     monkeypatch.setattr("sys.platform", "darwin")
     result = CliRunner().invoke(
@@ -221,7 +213,7 @@ def test_unattended_configure_never_prompts(cursor_db, monkeypatch, tmp_path):
 
 
 def test_json_configure_never_prompts(cursor_db, monkeypatch, tmp_path):
-    _mock_cursor_setup(monkeypatch, aliases={})
+    _mock_cursor_setup(monkeypatch)
     monkeypatch.setenv("RAMP_CLAUDE_DESKTOP_APP_SUPPORT", str(tmp_path))
     monkeypatch.setattr("sys.platform", "darwin")
     result = CliRunner().invoke(
@@ -236,7 +228,7 @@ def test_json_configure_never_prompts(cursor_db, monkeypatch, tmp_path):
 def test_windows_writes_settings_without_a_permission_note(
     cursor_db, monkeypatch, tmp_path
 ):
-    _mock_cursor_setup(monkeypatch, aliases={})
+    _mock_cursor_setup(monkeypatch)
     monkeypatch.setenv("RAMP_CLAUDE_DESKTOP_APP_SUPPORT", str(tmp_path))
     monkeypatch.setattr("sys.platform", "win32")
     monkeypatch.setattr(router_module, "_can_prompt", lambda ctx, fmt: True)
@@ -253,7 +245,7 @@ def test_windows_writes_settings_without_a_permission_note(
 
 
 def test_other_platforms_fall_back_without_probing(cursor_db, monkeypatch, tmp_path):
-    _mock_cursor_setup(monkeypatch, aliases={})
+    _mock_cursor_setup(monkeypatch)
     monkeypatch.setenv("RAMP_CLAUDE_DESKTOP_APP_SUPPORT", str(tmp_path))
     monkeypatch.setattr("sys.platform", "linux")
 
@@ -450,7 +442,7 @@ def _configure_json():
 @pytest.fixture
 def mac_setup(cursor_db, monkeypatch, tmp_path):
     """configure cursor on macOS against the fixture database."""
-    _mock_cursor_setup(monkeypatch, aliases={})
+    _mock_cursor_setup(monkeypatch)
     monkeypatch.setenv("RAMP_CLAUDE_DESKTOP_APP_SUPPORT", str(tmp_path))
     monkeypatch.setattr("sys.platform", "darwin")
     return cursor_db
@@ -682,40 +674,29 @@ def test_other_builds_are_found_beside_cursor(monkeypatch, tmp_path):
     assert cursor.other_build_user_dirs() == []
 
 
-SUGGESTION_MODELS = [
-    "gpt-5.6-sol",
-    router_module.DEFAULT_MODEL,
-    "claude-opus-5-5",
-    "claude-sonnet-5-5",
+SUGGESTION_VIEW = [
+    _cursor_model("ramp-gpt-5-6-sol", "gpt-5.6-sol"),
+    _cursor_model("ramp-gpt-6-1-sol", router_module.DEFAULT_MODEL),
+    _cursor_model("ramp-opus-5-5", "claude-opus-5-5"),
+    _cursor_model("ramp-sonnet-5-5", "claude-sonnet-5-5"),
 ]
 
 
-def _aliases_for(*names):
-    return {f"ramp-{name.removeprefix('claude-')}": name for name in names}
-
-
 @pytest.mark.parametrize(
-    ("fallback", "suggested", "add_step"),
+    ("fallback", "suggested"),
     [
-        # Router's Claude fallback, under the alias setup created for it.
-        ("claude-sonnet-5-5", "ramp-sonnet-5-5", "ramp-opus-5-5, ramp-sonnet-5-5"),
-        # No fallback: the default, a direct model, added ahead of the aliases.
-        (
-            None,
-            router_module.DEFAULT_MODEL,
-            f"{router_module.DEFAULT_MODEL}, ramp-opus-5-5, ramp-sonnet-5-5",
-        ),
+        # Router's fallback for Cursor, under its Cursor name.
+        ("claude-sonnet-5-5", "ramp-sonnet-5-5"),
+        # None, or one the view doesn't list: the default.
+        (None, "ramp-gpt-6-1-sol"),
+        ("gpt-9-sol", "ramp-gpt-6-1-sol"),
     ],
-    ids=["claude-fallback", "default"],
+    ids=["fallback", "default", "unlisted-fallback"],
 )
 def test_every_path_suggests_a_model_cursor_has(
-    mac_setup, monkeypatch, fallback, suggested, add_step
+    mac_setup, monkeypatch, fallback, suggested
 ):
-    _mock_cursor_setup(
-        monkeypatch,
-        models=[router_module_model(name) for name in SUGGESTION_MODELS],
-        aliases=_aliases_for("claude-opus-5-5", "claude-sonnet-5-5"),
-    )
+    _mock_cursor_setup(monkeypatch, view=SUGGESTION_VIEW)
     monkeypatch.setattr(
         "ramp_cli.admin_defaults.fallback_model", lambda *_args, **_kwargs: fallback
     )
@@ -723,7 +704,7 @@ def test_every_path_suggests_a_model_cursor_has(
     assert _configure_json()["suggested_model"] == suggested
     assert suggested in _settings(mac_setup)["aiSettings"]["userAddedModels"]
     # Paste-in steps, from configure and from ramp router cursor: the step that
-    # adds models names the suggestion.
+    # adds models names the suggestion first.
     _running(monkeypatch, [4242])
     guided = CliRunner().invoke(
         cli, ["--agent", "router", "cursor", "--api-key", "router-secret"]
@@ -731,26 +712,10 @@ def test_every_path_suggests_a_model_cursor_has(
     assert guided.exit_code == 0, guided.output
     for payload in (_configure_json(), json.loads(guided.output)["data"][0]):
         assert payload["suggested_model"] == suggested
-        assert f"Add these model names: {add_step}." in payload["instructions"]
-
-
-@pytest.mark.parametrize(
-    ("fallback", "aliases", "expected"),
-    [
-        # No alias for it: on to the default, as for any fallback Cursor
-        # can't serve. An alias for another Claude model isn't a stand-in.
-        ("claude-sonnet-5-5", ["claude-opus-5-5"], router_module.DEFAULT_MODEL),
-        # A fallback Cursor serves directly, and one Router doesn't list.
-        ("gpt-5.6-sol", ["claude-opus-5-5"], "gpt-5.6-sol"),
-        ("gpt-9-sol", ["claude-opus-5-5"], router_module.DEFAULT_MODEL),
-    ],
-)
-def test_suggestion_follows_routers_fallback(fallback, aliases, expected):
-    models = [router_module_model(name) for name in SUGGESTION_MODELS]
-    suggested = router_module._cursor_suggested_model(
-        models, fallback, _aliases_for(*aliases)
-    )
-    assert suggested == expected
+        assert any(
+            step.startswith(f"Add these model names: {suggested}, ")
+            for step in payload["instructions"]
+        )
 
 
 _REAL_UNLOCK = cursor.unlock

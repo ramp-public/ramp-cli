@@ -93,7 +93,6 @@ from ramp_cli.router_ui.widgets import (
     WIDE_METRICS,
     ArrowNavigation,
     Button,
-    CellChecklist,
     CellInput,
     CellMenu,
     CellTable,
@@ -243,8 +242,6 @@ class RouterApp(App):
     #cell-menu-box > #cell-menu { border: none; }
     #cell-menu-header { height: 1; color: $router-muted; text-style: bold; }
     #cell-menu > .option-list--option-highlighted { background: $router-active; color: $router-active-accent; text-style: bold; }
-    #cell-checklist { height: auto; padding: 0; background: $router-background; color: $router-foreground; border: solid $router-accent; border-subtitle-color: $router-muted; }
-    #cell-checklist > .option-list--option-highlighted { background: $router-active; color: $router-active-accent; text-style: bold; }
     AccountPage #status, HomePage #status, AccountPage #keys { display: none; }
     HomePage #keys { display: none; }
     AccountPage #status-row { margin: 0 2; }
@@ -1200,7 +1197,6 @@ __all__ = [
     "ArrowNavigation",
     "Button",
     "CHART_GROW_SECONDS",
-    "CellChecklist",
     "CellEditing",
     "CellInput",
     "CellMenu",

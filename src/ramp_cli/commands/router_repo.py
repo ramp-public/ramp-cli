@@ -456,6 +456,23 @@ def cursor_bound_api_key() -> str | None:
     return key if isinstance(key, str) and key else None
 
 
+def cursor_bound_credential() -> tuple[str, str] | None:
+    """The Cursor binding's (upstream, key), read together from one snapshot of
+    the binding so the key is never paired with another binding's Router;
+    None when there is none. Never raises."""
+    try:
+        binding = _read_cursor_binding()
+        upstream = binding.get("upstream") if binding else None
+        digest = binding.get("credential") if binding else None
+        if not isinstance(upstream, str) or not _cursor_credential_ok(upstream, digest):
+            return None
+        path = config_dir() / "router-agent-credentials" / f"{digest}.json"
+        key = json.loads(router_local_auth.read_private(path)).get("api_key")
+    except Exception:
+        return None
+    return (upstream, key) if isinstance(key, str) and key else None
+
+
 def router_upstream(base_url: str) -> str:
     """The Router host a base URL reaches, as the Cursor binding records it."""
     return urllib.parse.urlsplit(unwrap_url(base_url)).netloc.lower()

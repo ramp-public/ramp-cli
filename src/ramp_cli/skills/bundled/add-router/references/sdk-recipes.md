@@ -41,8 +41,9 @@ Every candidate must support the tools, inputs and output schema the call uses.
 ## Coding agents and desktop apps
 
 The path is `ramp router configure [claude-code|codex|opencode|pi|hermes|conductor|cursor]`. The
-manual setup pages are https://docs.router.com/coding-agents/<harness>. To give a harness its own
-key, use `ramp router keys set-strategy --harness <h> ...` to change that key's routing profile.
+manual setup pages are https://docs.router.com/coding-agents/<harness>. Keys route by your account
+settings; to see what a connected harness routes by, run `ramp router keys workloads --harness <h>`,
+and switch its workload with `ramp router configure model`.
 
 ## Response fields worth logging
 

@@ -446,6 +446,13 @@ class ExperimentalModelsPage(InlineModal):
                 3, int(self.size.height * 0.94) - chrome
             )
 
+    @property
+    def closed(self):
+        # Dismissing pops the dialog at once but removes its widgets later, and
+        # only its own unmount cancels its workers: a load resuming from an
+        # await in between would query widgets that are already gone.
+        return not (self.display and self.app.live(self))
+
     def run(self, label, operation, complete=None, *, read=False):
         self.app.run_operation(self, label, operation, complete, read=read)
 
@@ -535,6 +542,8 @@ class ExperimentalModelsPage(InlineModal):
             )
             or []
         )
+        if self.closed:
+            return
         self.initial = self.values()
         self.baseline = deepcopy(self.initial)
         self.populating = False
@@ -553,6 +562,8 @@ class ExperimentalModelsPage(InlineModal):
         self.count = max(2, len(candidates))
         container = self.query_one("#candidates")
         await container.remove_children()
+        if self.closed:
+            return
         choices = model_options(self.options.get("inventory") or {}, "auto")
         await container.mount(
             *(
@@ -560,6 +571,8 @@ class ExperimentalModelsPage(InlineModal):
                 for i in range(self.count)
             )
         )
+        if self.closed:
+            return
         for i in range(self.count):
             self.set_options(
                 f"#auto-model-{i}",
@@ -747,6 +760,8 @@ class ExperimentalModelsPage(InlineModal):
                         candidates[index - 1],
                     )
             await self.populate_candidates(candidates)
+            if self.closed:
+                return
             self.update_state()
             self.query_one("#add-model").focus()
 

@@ -15,7 +15,13 @@ from click.testing import CliRunner
 
 import ramp_cli.commands.router as router_module
 from ramp_cli import claude_cowork
-from ramp_cli.commands import cursor, router_local_auth, router_repo, router_schedule
+from ramp_cli.commands import (
+    cursor,
+    cursor_models,
+    router_local_auth,
+    router_repo,
+    router_schedule,
+)
 from ramp_cli.main import cli
 
 
@@ -42,26 +48,39 @@ def _router_model(
     )
 
 
-def _mock_cursor_setup(monkeypatch, *, models=None, clipboard=True, aliases=None):
+def _cursor_model(identifier, base=None, *, variant_of="", effort=""):
+    return cursor_models.CursorModel(
+        id=identifier,
+        base_model=base or identifier,
+        reasoning_effort=effort,
+        variant_of=variant_of,
+        recommended=True,
+    )
+
+
+DEFAULT_VIEW = (
+    _cursor_model("ramp-gpt-5-6-sol", "gpt-5.6-sol"),
+    _cursor_model("ramp-opus-5", "claude-opus-5"),
+)
+
+
+def _mock_cursor_setup(monkeypatch, *, view=None, clipboard=True):
+    """Router's catalog and Cursor view, with no network."""
     monkeypatch.setattr(
         router_module,
         "_fetch_models",
-        lambda api_key, **kwargs: (
-            models
-            if models is not None
-            else [
-                _router_model("gpt-5.6-sol"),
-                _router_model("claude-opus-5"),
-            ]
-        ),
+        lambda api_key, **kwargs: [
+            _router_model("gpt-5.6-sol"),
+            _router_model("claude-opus-5"),
+        ],
+    )
+    monkeypatch.setattr(
+        router_module,
+        "_fetch_cursor_models",
+        lambda api_key, **kwargs: list(DEFAULT_VIEW if view is None else view),
     )
     monkeypatch.setattr(router_module, "_copy_to_clipboard", lambda text: clipboard)
     monkeypatch.setattr(router_module, "_clipboard_available", lambda: clipboard)
-    monkeypatch.setattr(
-        router_module,
-        "_ensure_claude_aliases",
-        lambda api_key, base_url, models, **_kwargs: aliases or {},
-    )
     monkeypatch.setattr(router_module, "_fetch_configure_summary", lambda *a, **k: None)
 
 
@@ -76,7 +95,7 @@ def test_cursor_prints_guided_steps_and_keeps_the_key_off_the_terminal(monkeypat
     assert "on the clipboard" in result.output
     assert router_module.DEFAULT_ROUTER_BASE_URL in result.output
     assert "Override OpenAI Base URL" in result.output
-    assert "gpt-5.6-sol" in result.output
+    assert "ramp-gpt-5-6-sol" in result.output
     # The steps and the note already say which models to add.
     assert "Router models are available" not in result.output
 
@@ -113,7 +132,7 @@ def test_cursor_json_omits_the_key_unless_shown(monkeypatch):
     assert payload["client"] == "cursor"
     assert payload["base_url"] == router_module.DEFAULT_ROUTER_BASE_URL
     assert payload["models_available"] == 2
-    assert payload["suggested_model"] == "gpt-5.6-sol"
+    assert payload["suggested_model"] == "ramp-gpt-5-6-sol"
     assert "api_key" not in payload
     assert any("Override OpenAI Base URL" in step for step in payload["instructions"])
 
@@ -304,36 +323,6 @@ def test_redirected_stdout_disables_the_disclosure_prompt(monkeypatch):
     assert router_module._terminal_is_interactive() is True
 
 
-def test_cursor_note_points_custom_deployments_at_their_own_origin(monkeypatch):
-    lines = router_module._cursor_note_lines(
-        [_router_model("claude-opus-5")],
-        {},
-        base_url="https://my-router.example.test/v1",
-    )
-    assert any(
-        "https://my-router.example.test/strategies: claude-opus-5" in line
-        for line in lines
-    )
-
-
-def test_cursor_fallback_suggestion_skips_claude_ids(monkeypatch):
-    _mock_cursor_setup(
-        monkeypatch,
-        models=[
-            _router_model("claude-opus-5"),
-            _router_model("grok-4.6"),
-        ],
-    )
-    result = CliRunner().invoke(
-        cli,
-        ["--human", "router", "cursor", "--api-key", "router-secret"],
-    )
-    assert result.exit_code == 0, result.output
-    assert "Pick grok-4.6 in Cursor's chat." in result.output
-    # Named once, in the last step.
-    assert "Start with" not in result.output
-
-
 def test_configure_cursor_prints_guided_steps(monkeypatch, tmp_path):
     _mock_cursor_setup(monkeypatch)
     monkeypatch.setenv("RAMP_CLAUDE_DESKTOP_APP_SUPPORT", str(tmp_path))
@@ -345,7 +334,7 @@ def test_configure_cursor_prints_guided_steps(monkeypatch, tmp_path):
     assert "router-secret" not in result.output
     assert "on the clipboard" in result.output
     assert "Override OpenAI Base URL" in result.output
-    assert "gpt-5.6-sol" in result.output
+    assert "ramp-gpt-5-6-sol" in result.output
     # Cursor is guided rather than written, so it is not announced as
     # connected the way file-configured agents are.
     assert "Connected to:" not in result.output
@@ -368,7 +357,7 @@ def test_configure_cursor_json_contract(monkeypatch, tmp_path):
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)["data"][0]
     assert payload["client"] == "cursor"
-    assert payload["suggested_model"] == "gpt-5.6-sol"
+    assert payload["suggested_model"] == "ramp-gpt-5-6-sol"
     assert payload["models_available"] == 2
     assert any("Override OpenAI Base URL" in step for step in payload["instructions"])
     assert "api_key" not in payload
@@ -515,265 +504,6 @@ def test_a_covered_setup_file_is_still_deleted_when_the_clipboard_fails(
     assert not setup_file.exists()
 
 
-def test_cursor_lists_claude_aliases_when_the_router_creates_them(monkeypatch):
-    _mock_cursor_setup(
-        monkeypatch,
-        models=[_router_model("claude-fable-5"), _router_model("gpt-5.6-sol")],
-        aliases={"ramp-fable-5": "claude-fable-5"},
-    )
-    result = CliRunner().invoke(
-        cli,
-        ["--human", "router", "cursor", "--api-key", "router-secret"],
-    )
-    assert result.exit_code == 0, result.output
-    # The steps pick gpt-5.6-sol, so they add it too, ahead of the aliases.
-    assert "Add these model names: gpt-5.6-sol, ramp-fable-5." in result.output
-    assert "Pick gpt-5.6-sol in Cursor's chat." in result.output
-    assert "fable-5" in result.output
-    assert "strategies" not in result.output
-
-
-def test_cursor_points_at_the_dashboard_without_alias_self_service(monkeypatch):
-    _mock_cursor_setup(monkeypatch)
-    result = CliRunner().invoke(
-        cli,
-        ["--human", "router", "cursor", "--api-key", "router-secret"],
-    )
-    assert result.exit_code == 0, result.output
-    assert "strategies" in result.output
-    # The hint names the models still waiting on a dashboard-made alias.
-    assert "claude-opus-5" in result.output
-
-
-def test_cursor_dashboard_hint_names_only_unaliased_models(monkeypatch):
-    _mock_cursor_setup(
-        monkeypatch,
-        models=[
-            _router_model("claude-fable-5"),
-            _router_model("claude-opus-5"),
-            _router_model("gpt-5.6-sol"),
-        ],
-        aliases={"ramp-fable-5": "claude-fable-5"},
-    )
-    result = CliRunner().invoke(
-        cli,
-        ["--human", "router", "cursor", "--api-key", "router-secret"],
-    )
-    assert result.exit_code == 0, result.output
-    assert "fable-5 -> claude-fable-5" in result.output
-    assert "strategies: claude-opus-5" in result.output
-
-
-def test_cursor_note_skips_alias_talk_without_claude_models(monkeypatch):
-    _mock_cursor_setup(monkeypatch, models=[_router_model("gpt-5.6-sol")])
-    result = CliRunner().invoke(
-        cli,
-        ["--human", "router", "cursor", "--api-key", "router-secret"],
-    )
-    assert result.exit_code == 0, result.output
-    assert "strategies" not in result.output
-
-
-def test_cursor_omits_the_suggestion_when_nothing_routable_exists(monkeypatch):
-    _mock_cursor_setup(
-        monkeypatch,
-        models=[_router_model("claude-opus-5")],
-        aliases={},
-    )
-    result = CliRunner().invoke(
-        cli,
-        ["--human", "router", "cursor", "--api-key", "router-secret"],
-    )
-    assert result.exit_code == 0, result.output
-    assert "Start with" not in result.output
-
-
-def test_cursor_json_includes_claude_aliases(monkeypatch):
-    _mock_cursor_setup(
-        monkeypatch,
-        models=[_router_model("claude-fable-5"), _router_model("gpt-5.6-sol")],
-        aliases={"ramp-fable-5": "claude-fable-5"},
-    )
-    result = CliRunner().invoke(
-        cli,
-        ["--agent", "router", "cursor", "--api-key", "router-secret"],
-    )
-    assert result.exit_code == 0, result.output
-    payload = json.loads(result.output)["data"][0]
-    assert payload["claude_aliases"] == {"ramp-fable-5": "claude-fable-5"}
-
-
-def test_ensure_claude_aliases_creates_missing_names(monkeypatch):
-    calls = {"posts": []}
-
-    class _Response:
-        def __init__(self, status_code, payload=None):
-            self.status_code = status_code
-            self._payload = payload
-
-        def json(self):
-            return self._payload
-
-    def get(url, headers=None, timeout=None):
-        assert url.endswith("/self-service/model-aliases")
-        return _Response(
-            200,
-            {
-                "data": [
-                    {
-                        "name": "ramp-opus-5",
-                        "candidate_models": ["anthropic:claude-opus-5"],
-                    },
-                    {"name": "ramp-fable-5", "candidate_models": ["openai:gpt-4o"]},
-                ]
-            },
-        )
-
-    def post(url, headers=None, json=None, timeout=None):
-        calls["posts"].append(json)
-        return _Response(201, {})
-
-    monkeypatch.setattr(router_module.httpx, "get", get)
-    monkeypatch.setattr(router_module.httpx, "post", post)
-    models = [
-        _router_model("claude-opus-5"),
-        _router_model("claude-fable-5"),
-        _router_model("claude-sonnet-5"),
-        _router_model("gpt-5.6-sol"),
-    ]
-    aliases = router_module._ensure_claude_aliases(
-        "key", router_module.DEFAULT_ROUTER_BASE_URL, models
-    )
-    # opus-5 already routes there; fable-5 belongs to something else and is
-    # left alone; sonnet-5 is created.
-    assert aliases == {
-        "ramp-opus-5": "claude-opus-5",
-        "ramp-sonnet-5": "claude-sonnet-5",
-    }
-    assert calls["posts"] == [
-        {"name": "ramp-sonnet-5", "candidate_models": ["claude-sonnet-5"]}
-    ]
-
-
-def test_ensure_claude_aliases_refuses_lookalike_candidates(monkeypatch):
-    """A dated snapshot is a different model; a tier suffix is not."""
-
-    class _Response:
-        def __init__(self, status_code, payload=None):
-            self.status_code = status_code
-            self._payload = payload
-
-        def json(self):
-            return self._payload
-
-    def get(url, headers=None, timeout=None):
-        return _Response(
-            200,
-            {
-                "data": [
-                    {
-                        "name": "ramp-haiku-4-5",
-                        "candidate_models": ["anthropic:claude-haiku-4-5-20251001"],
-                    },
-                    {
-                        "name": "ramp-opus-5",
-                        "candidate_models": ["anthropic:claude-opus-5:standard_only"],
-                    },
-                ]
-            },
-        )
-
-    monkeypatch.setattr(router_module.httpx, "get", get)
-    monkeypatch.setattr(
-        router_module.httpx,
-        "post",
-        lambda *a, **k: (_ for _ in ()).throw(AssertionError("unexpected POST")),
-    )
-    aliases = router_module._ensure_claude_aliases(
-        "key",
-        router_module.DEFAULT_ROUTER_BASE_URL,
-        [_router_model("claude-haiku-4-5"), _router_model("claude-opus-5")],
-    )
-    # haiku-4-5 routes a pinned snapshot, not the floating model, so it is
-    # not advertised; opus-5 differs only by service tier, which routes the
-    # same model.
-    assert aliases == {"ramp-opus-5": "claude-opus-5"}
-
-
-def test_ensure_claude_aliases_recognizes_rolling_names_by_provider_model(monkeypatch):
-    """A rolling request name stores its dated snapshot as the candidate.
-
-    Router qualifies claude-sonnet-4-5 to anthropic:claude-sonnet-4-5-20250929
-    at creation, so a re-run must recognize that spelling as this model's own
-    alias rather than send the user to the dashboard to recreate a name they
-    already hold.
-    """
-
-    class _Response:
-        status_code = 200
-
-        def json(self):
-            return {
-                "data": [
-                    {
-                        "name": "ramp-sonnet-4-5",
-                        "candidate_models": ["anthropic:claude-sonnet-4-5-20250929"],
-                    }
-                ]
-            }
-
-    monkeypatch.setattr(router_module.httpx, "get", lambda *a, **k: _Response())
-    monkeypatch.setattr(
-        router_module.httpx,
-        "post",
-        lambda *a, **k: (_ for _ in ()).throw(AssertionError("unexpected POST")),
-    )
-    aliases = router_module._ensure_claude_aliases(
-        "key",
-        router_module.DEFAULT_ROUTER_BASE_URL,
-        [
-            _router_model(
-                "claude-sonnet-4-5",
-                provider_model="claude-sonnet-4-5-20250929",
-            )
-        ],
-    )
-    assert aliases == {"ramp-sonnet-4-5": "claude-sonnet-4-5"}
-
-
-@pytest.mark.parametrize("payload", [[], None, "aliases"])
-def test_ensure_claude_aliases_tolerates_non_dict_payloads(monkeypatch, payload):
-    class _Response:
-        status_code = 200
-
-        def json(self):
-            return payload
-
-    monkeypatch.setattr(router_module.httpx, "get", lambda *a, **k: _Response())
-    aliases = router_module._ensure_claude_aliases(
-        "key",
-        router_module.DEFAULT_ROUTER_BASE_URL,
-        [_router_model("claude-fable-5")],
-    )
-    assert aliases == {}
-
-
-def test_ensure_claude_aliases_fails_open_on_older_routers(monkeypatch):
-    class _Response:
-        status_code = 404
-
-        def json(self):
-            return {}
-
-    monkeypatch.setattr(router_module.httpx, "get", lambda *a, **k: _Response())
-    aliases = router_module._ensure_claude_aliases(
-        "key",
-        router_module.DEFAULT_ROUTER_BASE_URL,
-        [_router_model("claude-fable-5")],
-    )
-    assert aliases == {}
-
-
 def _cursor_binding():
     path = router_repo.cursor_binding_path()
     return json.loads(path.read_text()) if path.exists() else None
@@ -886,7 +616,7 @@ def test_setup_file_deployment_is_what_cursor_gets_and_what_is_bound(
     monkeypatch.setenv("RAMP_CLAUDE_DESKTOP_APP_SUPPORT", str(tmp_path))
     seen = {}
 
-    def write(api_key, base_url, models, aliases, **kwargs):
+    def write(api_key, base_url, plan, **kwargs):
         seen["base_url"] = base_url
         return ({"models_added": []}, None) if written else (None, None)
 
@@ -1379,18 +1109,3 @@ def test_status_says_when_the_team_blocks_personal_keys(monkeypatch):
     output, payload = _agent_status(monkeypatch)
     assert payload["personal_keys_blocked"] is True
     assert "Your Cursor team blocks personal API keys" in output
-
-
-@pytest.mark.parametrize(
-    ("suggested", "add_step"),
-    [
-        # No aliases: the suggested model still has to be added.
-        ("gpt-6.1-sol", "Add these model names: gpt-6.1-sol."),
-        # Nothing to suggest: the generic step.
-        (None, "Add or turn on the Router models you want."),
-    ],
-)
-def test_the_steps_add_the_model_they_pick(suggested, add_step):
-    steps = router_module._cursor_setup_steps("https://router.test/v1", suggested, {})
-    assert steps[-2] == add_step
-    assert steps[-1] == f"Pick {suggested or 'a Router model'} in Cursor's chat."

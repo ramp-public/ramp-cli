@@ -37,8 +37,6 @@ def flow(monkeypatch, isolated_config):
     monkeypatch.setattr(onboarding, "RouterUserClient", factory)
     picker = Mock(return_value=("claude-code", "codex", "opencode", "pi"))
     monkeypatch.setattr(router, "_pick_clients", picker)
-    profiles = Mock(return_value=[{"id": "default-profile", "is_default": True}])
-    monkeypatch.setattr(onboarding, "_routing_profiles", profiles)
     create = Mock(return_value={"secret": "fixture-key", "id": "key-1"})
     monkeypatch.setattr(onboarding, "create_named_key", create)
 
@@ -104,7 +102,6 @@ def flow(monkeypatch, isolated_config):
         "client": client,
         "factory": factory,
         "picker": picker,
-        "profiles": profiles,
         "create": create,
         "writer": writer,
         "enable": enable,
@@ -126,10 +123,7 @@ def test_setup_signs_in_once_picks_once_creates_once_and_configures(
     flow["client"].login.assert_not_called()  # auth owns first login and renewal
     flow["picker"].assert_called_once()
     flow["create"].assert_called_once()
-    assert flow["create"].call_args.args[1:3] == (
-        "Ramp CLI",
-        {"id": "default-profile", "is_default": True},
-    )
+    assert flow["create"].call_args.args[1] == "Ramp CLI"
     assert all(call.args[1] == "fixture-key" for call in flow["writer"].call_args_list)
     flow["enable"].assert_called_once()
     assert "fixture-key" not in result.output
@@ -137,7 +131,6 @@ def test_setup_signs_in_once_picks_once_creates_once_and_configures(
     assert len(saved) == 1 and saved[0].stat().st_mode & 0o777 == 0o600
     assert invoke().exit_code == 0
     assert flow["create"].call_count == 1
-    assert flow["profiles"].call_count == 1
     flow["client"].close.assert_called()
 
 
@@ -178,8 +171,8 @@ def test_lost_create_response_reuses_durable_idempotency_identity(flow):
     assert invoke().exit_code != 0
     assert invoke().exit_code == 0
     assert (
-        flow["create"].call_args_list[0].args[3]
-        == flow["create"].call_args_list[1].args[3]
+        flow["create"].call_args_list[0].args[2]
+        == flow["create"].call_args_list[1].args[2]
     )
 
 

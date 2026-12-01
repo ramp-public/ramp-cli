@@ -30,7 +30,6 @@ from contextlib import (
 )
 from copy import copy
 from dataclasses import dataclass, field
-from dataclasses import field as dataclass_field
 from dataclasses import replace as dataclass_replace
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
@@ -66,8 +65,6 @@ from ramp_cli.commands import (
     conductor,
     cursor,
     cursor_models,
-    cursor_variants,
-    router_aliases,
     router_credentials,
     router_picks,
     router_repo,
@@ -323,9 +320,8 @@ class RouterConfigureSummary:
 class RouterModelMetadata:
     request_name: str
     # The provider's own spelling of the model, as Router's catalog carries
-    # it. Alias candidates are stored provider-qualified against this
-    # spelling, which for rolling names such as claude-sonnet-4-5 is a dated
-    # snapshot rather than the request name itself.
+    # it: for rolling names such as claude-sonnet-4-5, a dated snapshot
+    # rather than the request name itself.
     provider_model: str
     display_name: str
     description: str
@@ -340,14 +336,6 @@ class RouterModelMetadata:
     max_output_tokens: int
     tool_calls: bool | None
     long_context_token_threshold: int | None = None
-    # Set on a caller alias row (its top-level router_alias): its candidates,
-    # each as the bare model and as provider:provider_model, for
-    # router_aliases.candidate_routes_model. An alias routes models; it
-    # isn't one of its own.
-    alias_candidates: tuple[str, ...] | None = None
-    # Set on a caller alias row that pins an effort (its top-level
-    # router_alias.reasoning_effort): an effort variant, not a model.
-    pinned_effort: str = ""
 
 
 def _model_metadata(raw: object, identifier: str) -> RouterModelMetadata:
@@ -1625,56 +1613,71 @@ def _validate_deployment_url(
 
 @dataclass(frozen=True)
 class _CursorOptions:
-    """The Cursor model-list and effort-variant flags, as typed."""
+    """The Cursor model-list flags, as typed."""
 
     models_view: str | None = None
-    effort_variants: tuple[tuple[str, tuple[str, ...]], ...] | None = None
-    no_effort_variants: bool = False
+    # "on" or "off" from --cursor-efforts.
+    efforts: str | None = None
+    # A retired effort-variant flag was passed; it changes nothing.
+    retired_flag: str | None = None
 
     def given(self) -> bool:
-        return self.models_view is not None
+        return self.models_view is not None or self.efforts is not None
 
-    def variants_given(self) -> bool:
-        return self.effort_variants is not None or self.no_effort_variants
+
+_RETIRED_VARIANT_FLAG_NOTE = (
+    "{flag} no longer does anything: Router lists Cursor's effort variants "
+    "itself. Use --cursor-efforts on|off to include them or not."
+)
 
 
 def _cursor_options(
     cursor_models_view: str | None,
+    cursor_efforts: str | None = None,
     effort_variants: tuple[str, ...] = (),
     no_effort_variants: bool = False,
 ) -> _CursorOptions:
     """Check the flags' shapes before any browser or network work."""
-    if effort_variants and no_effort_variants:
-        raise click.UsageError(
-            "--effort-variants cannot be combined with --no-effort-variants."
-        )
-    variants = (
-        tuple(cursor_variants.parse_variant_flags(effort_variants))
+    retired = (
+        "--effort-variants"
         if effort_variants
+        else "--no-effort-variants"
+        if no_effort_variants
         else None
     )
     return _CursorOptions(
         models_view=cursor_models_view.lower() if cursor_models_view else None,
-        effort_variants=variants,
-        no_effort_variants=no_effort_variants,
+        efforts=cursor_efforts.lower() if cursor_efforts else None,
+        retired_flag=retired,
     )
+
+
+def _echo_retired_cursor_flag(options: _CursorOptions) -> None:
+    if options.retired_flag:
+        click.echo(
+            _RETIRED_VARIANT_FLAG_NOTE.format(flag=options.retired_flag), err=True
+        )
 
 
 def _cursor_model_options(command):
     """The flags `configure cursor` and `ramp router cursor` share."""
+    # Retired with Router's own effort variants; kept so scripts still run.
     command = click.option(
-        "--no-effort-variants",
-        is_flag=True,
-        help="Remove the effort-variant names this machine set up.",
+        "--no-effort-variants", is_flag=True, hidden=True, help="No longer used."
     )(command)
     command = click.option(
-        "--effort-variants",
-        metavar="MODEL=LEVEL[,LEVEL]",
-        multiple=True,
-        help="Add Cursor model names that pin a higher effort, such as "
-        "ramp-opus-5-5-high, for Claude models and Router's recommended GPT "
-        "models. Repeatable; MODEL is claude-opus-5-5, ramp-opus-5-5, "
-        "opus-5-5 or gpt-6-luna. Saved for later runs.",
+        "--effort-variants", multiple=True, hidden=True, help="No longer used."
+    )(command)
+    command = click.option(
+        "--cursor-efforts",
+        "cursor_efforts",
+        type=click.Choice(
+            (cursor_models.EFFORTS_ON, cursor_models.EFFORTS_OFF),
+            case_sensitive=False,
+        ),
+        help="Also list each model's higher-effort names from Router, such as "
+        "ramp-opus-5-5-xhigh (on), or not (off, the default). Saved for later "
+        "runs.",
     )(command)
     return click.option(
         "--cursor-models",
@@ -1683,10 +1686,9 @@ def _cursor_model_options(command):
             (cursor_models.VIEW_COMPACT, cursor_models.VIEW_ALL), case_sensitive=False
         ),
         help="Models Cursor lists: Router's recommended list (compact) or all "
-        "models. Saved for later runs. Without it, a non-interactive run keeps "
-        "the saved choice (all models on a first run) and removes nothing; "
-        "with it, it also removes models setup added that the choice leaves "
-        "out, without asking. Models you added yourself are never removed.",
+        "models. Saved for later runs; without it, a run keeps the saved choice "
+        "(all models on a first unattended run). Setup removes the names it "
+        "added that the list no longer has; models you added yourself stay.",
     )(command)
 
 
@@ -1824,6 +1826,7 @@ def router_configure(
     base_url: str | None,
     ui_url: str | None,
     cursor_models_view: str | None = None,
+    cursor_efforts: str | None = None,
     effort_variants: tuple[str, ...] = (),
     no_effort_variants: bool = False,
 ) -> None:
@@ -1832,16 +1835,14 @@ def router_configure(
         # 'configure connect' child process included.
         os.environ[router_skills.OPT_OUT_ENV] = "1"
     cursor_options = _cursor_options(
-        cursor_models_view, effort_variants, no_effort_variants
+        cursor_models_view, cursor_efforts, effort_variants, no_effort_variants
     )
-    if (
-        cursor_options.given() or cursor_options.variants_given()
-    ) and CURSOR_CLIENT not in clients:
+    if cursor_options.given() and CURSOR_CLIENT not in clients:
         raise click.UsageError(
-            "--cursor-models, --effort-variants and --no-effort-variants apply "
-            "to Cursor: "
+            "--cursor-models and --cursor-efforts apply to Cursor: "
             "'ramp router configure cursor --cursor-models compact|all'."
         )
+    _echo_retired_cursor_flag(cursor_options)
     if confirm_browser and no_browser:
         raise click.UsageError(
             "--confirm-browser cannot be combined with --no-browser."
@@ -1906,7 +1907,6 @@ def router_configure(
         and not connectors
         and not enable_agent
         and not cursor_options.given()
-        and not cursor_options.variants_given()
         and (not clients or (api_key is None and setup_file is None))
         and router_ui.launch(
             ctx,
@@ -2010,29 +2010,117 @@ def _cursor_written_line(result: dict, *, tagging: bool = False) -> str:
     return f"Cursor: {status}. Open Cursor, and in a new chat on {machine}, {pick}."
 
 
-def _cursor_added_line(result: dict) -> str | None:
-    """Which model names this run added to Cursor; None when it added none."""
-    names = result.get("model_names_added") or []
-    if not names:
-        return None
-    if len(names) <= 4:
-        return f"Cursor: added {_human_join(names)}."
-    suggested = result.get("suggested_model")
-    example = suggested if suggested in names else names[0]
-    return f"Cursor: added {len(names)} Router models, including {example}."
+_CURSOR_BACKGROUND_ASKED = "router-cursor-background-asked"
 
 
-def _cursor_removed_line(result: dict) -> str | None:
-    """Which model names this run took out of Cursor; None when none."""
-    names = result.get("model_names_removed") or []
-    if not names:
-        return None
-    if len(names) <= 4:
-        return f"Cursor: removed {_human_join(names)}."
-    aliases = len(set(names) & set(result.get("alias_names_removed") or []))
+def _offer_cursor_background_updates(ctx: click.Context) -> None:
+    """Ask once whether the agent may keep Cursor's model list current.
+
+    Asked only while background updates are off and the user never turned
+    them off; the answer, either way, is not asked for again.
+    """
+    marker = config_dir() / _CURSOR_BACKGROUND_ASKED
+    if (
+        # The background pass keeps Cursor's list on macOS only.
+        sys.platform != "darwin"
+        or marker.exists()
+        or os.environ.get(SYNC_OPT_OUT_ENV)
+        or router_schedule.background_enabled()
+        or router_schedule.opted_out()
+        or not router_repo.service_supported()
+    ):
+        return
+    accepted = click.confirm(
+        "Keep Cursor's Router models up to date in the background? New models "
+        "are added whenever Cursor is closed; Cursor is never quit for it.",
+        default=True,
+    )
+    with contextlib.suppress(OSError):
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    if not accepted:
+        click.echo("Turn them on later with 'ramp router agent enable'.")
+        return
+    # Background sync only: repository tagging and its local endpoint stay
+    # as they are, since this consent was for model updates.
+    try:
+        router_schedule.enable_background()
+    except (OSError, click.ClickException) as exc:
+        message = exc.format_message() if isinstance(exc, click.ClickException) else exc
+        click.echo(f"Background updates could not be turned on: {message}", err=True)
+        return
+    click.echo(
+        "Background updates: on. Turn them off with 'ramp router agent disable'."
+    )
+
+
+def _cursor_write_report(written: dict) -> dict:
+    """What one write of Cursor's lists did, for the result and its JSON."""
+    report = {
+        "model_names_added": written.get("added_now", []),
+        "model_names_removed": written.get("removed_now", []),
+    }
+    if written.get("builtin_collisions"):
+        report["builtin_collisions"] = written["builtin_collisions"]
+    if written.get("migrated"):
+        report["migrated"] = True
+    if written.get("renamed"):
+        report["model_names_renamed"] = written["renamed"]
+    if written.get("variants_removed"):
+        report["effort_variants_removed"] = written["variants_removed"]
+    return report
+
+
+def _cursor_change_lines(result: dict) -> list[str]:
+    """What a write added to and took out of Cursor's list, one line each."""
+    lines: list[str] = []
+    added = result.get("model_names_added") or []
+    removed = result.get("model_names_removed") or []
+    if added:
+        suggested = result.get("suggested_model")
+        example = suggested if suggested in added else added[0]
+        lines.append(
+            f"Cursor: added {_human_join(added)}."
+            if len(added) <= 4
+            else f"Cursor: added {len(added)} Router models, including {example}."
+        )
+    renamed = result.get("model_names_renamed") or {}
+    if renamed:
+        # Said once: the first write after 0.2.108 is the one that migrates.
+        lines.append(
+            "Cursor: Router names Cursor's models now, so setup renamed "
+            + _human_join([f"{old} to {new}" for old, new in renamed.items()])
+            + "."
+        )
+        removed = [name for name in removed if name not in renamed]
+    if variants := result.get("effort_variants_removed"):
+        # Also said once: only the migration from 0.2.108 drops these.
+        lines.append(
+            "Cursor: Router offers effort variants for Recommended models only, "
+            f"so setup removed {_human_join(variants)}."
+        )
+        removed = [name for name in removed if name not in variants]
+    if removed and result.get("migrated"):
+        lines.append(
+            "Cursor: Router names Cursor's models now, so setup removed the "
+            f"names an earlier version added or turned on: {_human_join(removed)}."
+        )
+    elif removed:
+        lines.append(
+            f"Cursor: removed {_human_join(removed)}."
+            if len(removed) <= 4
+            else f"Cursor: removed {len(removed)} models setup had added."
+        )
+    if collisions := result.get("builtin_collisions"):
+        lines.append(_cursor_builtin_line(collisions))
+    return lines
+
+
+def _cursor_builtin_line(names: list[str]) -> str:
     return (
-        f"Cursor: removed {_models_and_aliases(len(names) - aliases, aliases)} "
-        "setup had added."
+        f"Cursor: left out {_human_join(names)}: Cursor has models of its own "
+        "by those names and would serve them itself, not through Router. This "
+        "is a Router bug; please report it to the Router team."
     )
 
 
@@ -2044,9 +2132,9 @@ def _cursor_scope_line(result: dict) -> str | None:
         return None
     label = "model" if count == 1 else "models"
     line = f"Cursor lists {result.get('model_scope_label')}: {count} Router {label}"
-    aliases = result.get("aliases_in_scope")
-    if isinstance(aliases, int) and aliases:
-        line += f", plus {aliases} of your aliases"
+    variants = result.get("effort_variants")
+    if isinstance(variants, int) and variants:
+        line += f", plus {variants} effort variant{'' if variants == 1 else 's'}"
     return line + "."
 
 
@@ -2190,7 +2278,6 @@ def _run_configure(
         and not connectors
         and not enable_agent
         and not cursor_options.given()
-        and not cursor_options.variants_given()
         and (
             not clients
             or api_key is None
@@ -2643,7 +2730,9 @@ def _run_configure(
     try:
         models_by_client: dict[str, list[RouterModel]] = {}
         standard_clients = tuple(
-            item for item in clients if item not in ("claude-code", COWORK_CLIENT)
+            item
+            for item in clients
+            if item not in ("claude-code", COWORK_CLIENT, CURSOR_CLIENT)
         )
         if standard_clients:
             models = pending_key_models or _fetch_models(
@@ -2653,20 +2742,19 @@ def _run_configure(
             )
             models_by_client.update(dict.fromkeys(standard_clients, models))
         if CURSOR_CLIENT in clients:
-            # Decided, and the flags checked against the catalog, before any
-            # agent is written or any alias created.
+            # Read before any agent is written: a Router without the Cursor
+            # view stops the run with Cursor untouched.
             cursor_fallback = _router_fallback_model(CURSOR_CLIENT, api_key, base_url)
             try:
                 cursor_plan = _plan_cursor_models(
                     api_key,
                     base_url,
-                    models_by_client[CURSOR_CLIENT],
                     cursor_options,
                     scope=cursor_scope,
-                    router_fallback=cursor_fallback,
                     ask=cursor_ask,
                     writes=_cursor_writes_supported()
                     and not cursor_quit.get("fallback"),
+                    wait_for_key=setup_file is not None or newly_created_key,
                 )
             except (click.ClickException, click.Abort) as exc:
                 # Stopped before anything was written: Cursor comes back, and
@@ -2681,7 +2769,7 @@ def _run_configure(
                         stopped=isinstance(exc, click.ClickException),
                     )
                 raise
-            models_by_client[CURSOR_CLIENT] = cursor_plan.models
+            models_by_client[CURSOR_CLIENT] = []
         if COWORK_CLIENT in clients:
             # Cowork accepts the ids from its own projection, same as every
             # other client, so discovery asks for that projection by name.
@@ -2798,26 +2886,14 @@ def _run_configure(
                 # Cursor would overwrite them on quit, so it gets the values
                 # to paste instead.
                 assert cursor_plan is not None
-                # Variant deletes first: the alias limit was planned with
-                # the room they free.
-                _apply_cursor_variants(cursor_plan)
-                claude_aliases = cursor_plan.claude_aliases(
-                    _ensure_claude_aliases(
-                        api_key, base_url, models, listing=cursor_plan.alias_listing
-                    )
-                )
-                suggested = _cursor_suggested_model(
-                    models, cursor_fallback, claude_aliases
-                )
+                suggested = _cursor_suggested_model(cursor_plan, cursor_fallback)
                 written, fallback = _write_cursor_settings(
                     api_key,
                     base_url,
-                    models,
-                    claude_aliases,
+                    cursor_plan,
                     announce=not ctx.obj["quiet"],
                     prompt=_can_prompt(ctx, fmt),
                     quit_state=cursor_quit,
-                    plan=cursor_plan,
                 )
                 # The team setting makes Cursor ignore these values, so say so
                 # rather than walk the user through steps that can't work.
@@ -2833,7 +2909,6 @@ def _run_configure(
                 )
                 reused = {"api_key_reused": True} if pending_key_reused else {}
                 if written is not None:
-                    _finalize_cursor_variants(cursor_plan)
                     # Cursor sends this key now, so the agent's transcript
                     # uploads use it too, and it is no longer pending.
                     router_repo.bind_cursor(base_url, api_key, cursor.user_dir())
@@ -2846,17 +2921,12 @@ def _run_configure(
                             "suggested_model": suggested,
                             "api_key_on_clipboard": False,
                             "models_added": len(written["models_added"]),
-                            "model_names_added": written.get("added_now", []),
-                            "model_names_removed": written.get("removed_now", []),
-                            "alias_names_removed": [
-                                name
-                                for name in written.get("removed_now", [])
-                                if name in cursor_plan.alias_names
-                            ],
+                            **_cursor_write_report(written),
                             **cursor_plan.to_json(),
-                            "model_notes": cursor_plan.notes,
-                            "variant_lines": _cursor_variant_lines(
-                                cursor_plan, claude_aliases
+                            **(
+                                {"note_lines": cursor_plan.notes}
+                                if cursor_plan.notes
+                                else {}
                             ),
                             "config_path": str(cursor.state_db_path()),
                             "setup_file_deleted": setup_file is not None,
@@ -2886,12 +2956,6 @@ def _run_configure(
                     or router_repo.mark_cursor_key_pending(base_url, api_key)
                 )
                 key_copied = False if steps_hidden else _copy_to_clipboard(api_key)
-                if not steps_hidden and fallback.get("reason") == (
-                    _CURSOR_FALLBACK_PLATFORM
-                ):
-                    # Here the steps are the setup, as with 'ramp router
-                    # cursor': no later run writes Cursor's list instead.
-                    _finalize_cursor_variants(cursor_plan)
                 if not steps_hidden:
                     # Pasted in, this is the key Cursor will send.
                     router_repo.bind_cursor(base_url, api_key, cursor.user_dir())
@@ -2912,23 +2976,13 @@ def _run_configure(
                             if key not in ("reason", "message")
                         },
                         "suggested_model": suggested,
-                        "claude_aliases": claude_aliases,
                         **reopened,
                         "api_key_on_clipboard": key_copied,
                         **cursor_plan.to_json(),
                         "instructions": _cursor_setup_steps(
-                            base_url,
-                            suggested,
-                            claude_aliases,
-                            names=cursor_plan.listed_names(claude_aliases),
-                            variants=cursor_plan.variant_names(claude_aliases),
-                            dropped=cursor_plan.dropped_variants,
+                            base_url, suggested, cursor_plan.names
                         ),
-                        "note_lines": _cursor_note_lines(
-                            models, claude_aliases, base_url=base_url
-                        )
-                        + _cursor_variant_lines(cursor_plan, claude_aliases)
-                        + cursor_plan.notes,
+                        "note_lines": _cursor_note_lines() + cursor_plan.notes,
                         "setup_file_deleted": setup_file is not None,
                         **keys_blocked,
                         **reused,
@@ -3134,7 +3188,6 @@ def _run_configure(
             click.echo()
             show_notice("NOTICE", notice)
             suppress_next_update_notice()
-            _exit_if_cursor_variants_undelivered(ctx, cursor_plan, fmt)
             return results
         if diagnostics:
             click.echo(diagnostics, err=True, nl=False)
@@ -3208,20 +3261,18 @@ def _run_configure(
             (result for result in results if result["client"] == CURSOR_CLIENT), None
         )
         if cursor_result and cursor_result.get("settings_written"):
-            if added := _cursor_added_line(cursor_result):
-                click.echo(added)
-            if removed := _cursor_removed_line(cursor_result):
-                click.echo(removed)
+            for line in _cursor_change_lines(cursor_result):
+                click.echo(line)
             if scope := _cursor_scope_line(cursor_result):
                 click.echo(scope)
-            for line in cursor_result.get("variant_lines") or []:
+            for line in cursor_result.get("note_lines") or []:
                 click.echo(line)
-            for note in cursor_result.get("model_notes") or []:
-                click.echo(f"Cursor: {note}")
             if not enable_agent:
                 # --enable-agent ends with one line that says this itself.
                 click.echo(_cursor_written_line(cursor_result))
                 click.echo(_CURSOR_ACCOUNT_LINE)
+                if _can_prompt(ctx, fmt) and not confirm_browser:
+                    _offer_cursor_background_updates(ctx)
         elif cursor_result and cursor_result.get("steps_shown") is False:
             click.echo()
             _echo_cursor_not_set_up(cursor_result)
@@ -3330,7 +3381,6 @@ def _run_configure(
                     f"{_format_credits_usd(remaining_credits)}",
                     fg=_RAMP_YELLOW,
                 )
-    _exit_if_cursor_variants_undelivered(ctx, cursor_plan, fmt)
     return results
 
 
@@ -3443,6 +3493,175 @@ def _refresh_cowork_model_selections(
             else {}
         ),
     }
+
+
+def _in_bound_cursor_dir(function):
+    """Run ``function`` against the Cursor folder the binding saved.
+
+    Setup binds the folder it wrote, which may be a RAMP_CURSOR_USER_DIR the
+    scheduled job and later shells don't have. A value set now still wins.
+    """
+
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        bound = None
+        if not os.environ.get(cursor.USER_DIR_ENV):
+            bound = router_repo.cursor_bound_user_dir()
+        if bound is None:
+            return function(*args, **kwargs)
+        os.environ[cursor.USER_DIR_ENV] = str(bound)
+        try:
+            return function(*args, **kwargs)
+        finally:
+            os.environ.pop(cursor.USER_DIR_ENV, None)
+
+    return wrapper
+
+
+@_in_bound_cursor_dir
+def _refresh_cursor_models(
+    *, skip: frozenset[tuple[str, str]] = frozenset()
+) -> dict | None:
+    """Bring Cursor's model list in line with Router's Cursor view.
+
+    Only the list changes, never the URL, the key or the Keychain, and Cursor
+    is never quit: while it runs, the change waits (``pending``) for it to
+    close. Skipped when setup never wrote Cursor's settings or Cursor no
+    longer points at the Router its binding names. Best-effort, as Cowork's
+    pass is: a failure is reported, never raised.
+    """
+    if sys.platform != "darwin" or not cursor.has_receipt():
+        return None
+    credential = router_repo.cursor_bound_credential()
+    if credential is None:
+        return None
+    connection = _cursor_connection_for(credential)
+    if connection is None:
+        return {"client": CURSOR_CLIENT, "skipped": "not_using_router"}
+    base_url, api_key = connection
+    if connection in skip:
+        return None
+    saved_scope = cursor.saved_model_scope()
+    scope = _saved_cursor_scope() or cursor_models.ModelScope()
+    legacy_variants = cursor_models.legacy_variants()
+    try:
+        models = _fetch_cursor_models(api_key, view=scope.view, base_url=base_url)
+        names = cursor_models.names(models, scope.efforts)
+        renamed = cursor_models.renamed(
+            models, cursor.legacy_model_names(), legacy_variants
+        )
+        if router_repo.cursor_bound_credential() != credential:
+            # Set up again with another key or Router meanwhile: that run
+            # wrote its own list.
+            return {"client": CURSOR_CLIENT, "skipped": "set_up_again"}
+        written = cursor.apply_model_list(
+            base_url,
+            names,
+            model_scope=scope.to_json(),
+            expected_scope=saved_scope,
+        )
+    except cursor.CursorRunningError:
+        return {"client": CURSOR_CLIENT, "pending": True}
+    except cursor.CursorSetupChangedError:
+        return {"client": CURSOR_CLIENT, "skipped": "set_up_again"}
+    except (click.ClickException, cursor.CursorSettingsError) as exc:
+        message = exc.message if isinstance(exc, click.ClickException) else str(exc)
+        return {"client": CURSOR_CLIENT, "error": message}
+    if written["changed"]:
+        cursor_models.clear_legacy_variants()
+    _report_migration(
+        written, renamed, legacy_variants, set(names), {model.id for model in models}
+    )
+    return {
+        "client": CURSOR_CLIENT,
+        "changed": written["changed"],
+        "model_scope": scope.to_json(),
+        **_cursor_write_report(written),
+        **(
+            {"model_names_dropped": written["dropped_now"]}
+            if written.get("dropped_now")
+            else {}
+        ),
+    }
+
+
+def _cursor_refreshed(results: list[dict]) -> bool:
+    """False while a Cursor list change waits for Cursor to close, or failed."""
+    return not any(
+        result.get("client") == CURSOR_CLIENT
+        and (result.get("pending") or result.get("error"))
+        for result in results
+    )
+
+
+def _cursor_failed(results: list[dict]) -> bool:
+    return any(
+        result.get("client") == CURSOR_CLIENT and result.get("error")
+        for result in results
+    )
+
+
+def _cursor_digest() -> str | None:
+    connection = _cursor_sync_connection()
+    return _SyncConnection(*connection).digest if connection else None
+
+
+def _cursor_revoked(state: dict, digest: str | None, now: float) -> bool:
+    """Whether Cursor's connection is within its revocation cooldown."""
+    if digest is None:
+        return False
+    revoked = state.get("revoked")
+    since = revoked.get(digest) if isinstance(revoked, dict) else None
+    return (
+        isinstance(since, int | float)
+        and now - since < router_schedule.FULL_REFRESH_SECONDS
+    )
+
+
+def _retry_cursor_later(state: dict, now: float, previous: dict | None = None) -> dict:
+    """``state`` with Cursor's connection on the failed-refresh backoff, so a
+    failed Cursor pass gets a retry deadline of its own.
+
+    A deadline already set is kept, even a passed one: it may be another
+    setup's due retry, which the tick that follows still has to run. A new
+    one doubles the delay ``previous`` (the state before this run) had.
+    """
+    digest = _cursor_digest()
+    if digest is None:
+        return state
+    retry = state.get("retry_connections")
+    retry = set(retry) if isinstance(retry, list) else set()
+    updated = {**state, "retry_connections": sorted(retry | {digest})}
+    if "retry_after" not in state:
+        updated.update(router_schedule.retry_after_failure(previous or state, now))
+    return updated
+
+
+def _cursor_refresh_lines(result: dict) -> list[str]:
+    if result.get("skipped") == "set_up_again":
+        return ["Cursor: set up again meanwhile, so its list was left to that setup."]
+    if result.get("skipped"):
+        return [
+            "Cursor: left as it is, since it no longer uses the Router setup "
+            "pointed it at. Run 'ramp router configure cursor' to set it up again."
+        ]
+    if error := result.get("error"):
+        return [f"Cursor's model list was not checked: {error}"]
+    if result.get("pending"):
+        when = (
+            "the background agent adds them as soon as Cursor is closed"
+            if router_schedule.background_enabled()
+            else "quit Cursor and run 'ramp router refresh' again to apply it"
+        )
+        return [f"Cursor: its model list changed on Router; Cursor is open, so {when}."]
+    lines = _cursor_change_lines(result)
+    if dropped := result.get("model_names_dropped"):
+        lines.append(
+            f"Cursor: dropped {_human_join(dropped)} after it started, so setup "
+            "won't add them back. Run 'ramp router configure cursor' to list "
+            "them again."
+        )
+    return lines or ["Cursor's model list is current."]
 
 
 def _cowork_failure(result: dict) -> str | None:
@@ -3701,9 +3920,14 @@ def router_agent_enable(ctx: click.Context, helper_port: int | None) -> None:
             "Background sync on Windows needs the Ramp Router agent "
             "(ramp-router-agent.exe), which ships with the Windows installer."
         )
-    # Cursor has no receipt a refresh could read, but its binding is a setup
-    # the agent serves: it uploads Cursor's repository tags.
+    # Cursor's binding is a setup the agent serves: it uploads Cursor's
+    # repository tags, and keeps the list of a Cursor that setup wrote, which
+    # makes that Cursor a refreshable setup here.
     cursor_only = not _scheduled_sync_connections()
+    # Only setups other than Cursor have local endpoints that move.
+    local_endpoints = bool(
+        configured_router_clients() or claude_cowork.state_path().exists()
+    )
     if cursor_only and not router_repo.cursor_bound():
         raise click.UsageError("Configure Router first with 'ramp router configure'.")
     tagging_supported = router_repo.service_supported()
@@ -3724,6 +3948,7 @@ def router_agent_enable(ctx: click.Context, helper_port: int | None) -> None:
     if (
         tagging_supported
         and not cursor_only
+        and (local_endpoints or _cursor_sync_connection() is None)
         and resolve_format(ctx.obj["format"], ctx.obj["config_format"]) != "json"
     ):
         click.echo("Restart open coding-agent sessions to pick up the local endpoint.")
@@ -4187,9 +4412,27 @@ def _refresh_clients(
         cowork_failure = _cowork_failure(cowork_result)
         if failures_out is not None and cowork_failure:
             failures_out.append({"client": COWORK_CLIENT, "error": cowork_failure})
-    # Cursor's settings live in Cursor, but its binding keeps the agent: this
-    # still reconciles the service (an updated agent binary, for one).
-    cursor_bound = not clients and cowork_result is None and router_repo.cursor_bound()
+    cursor_result = _refresh_cursor_models(skip=skip)
+    if cursor_result is not None:
+        results.append(cursor_result)
+        if cursor_result.get("pending") and not os.environ.get(
+            router_schedule.SCHEDULED_ENV
+        ):
+            # Queued for the agent, which writes it once Cursor closes even
+            # if Router's version hasn't moved (a receipt migration, say).
+            _queue_cursor_pass()
+        if failures_out is not None and cursor_result.get("error"):
+            failures_out.append(
+                {"client": CURSOR_CLIENT, "error": cursor_result["error"]}
+            )
+    # A Cursor set up by hand has no list to refresh, but its binding keeps
+    # the agent: this still reconciles the service (an updated agent binary).
+    cursor_bound = (
+        not clients
+        and cowork_result is None
+        and cursor_result is None
+        and router_repo.cursor_bound()
+    )
     if results or cursor_bound:
         # Before the failure check, so one broken setup cannot keep the job
         # from the healthy ones.
@@ -4211,15 +4454,20 @@ def _refresh_clients(
         print_agent_json({"clients": results}, pagination=None)
     elif cursor_bound:
         click.echo(
-            "Nothing to refresh: Cursor keeps its Router settings in Cursor. "
-            "Run 'ramp router cursor' to set it up again."
+            "Nothing to refresh: Cursor was set up by hand, so its Router "
+            "settings live in Cursor. Run 'ramp router configure cursor' to let "
+            "setup keep its model list current."
         )
-    elif not clients and cowork_result is None:
+    elif not clients and cowork_result is None and cursor_result is None:
         click.echo("Ramp Router is not configured in any coding agent.")
     else:
         for result in results:
             if result["client"] == COWORK_CLIENT:
                 click.echo(_cowork_refresh_message(result))
+                continue
+            if result["client"] == CURSOR_CLIENT:
+                for line in _cursor_refresh_lines(result):
+                    click.echo(line)
                 continue
             name = CLIENT_NAMES[result["client"]]
             click.echo(f"Refreshed the Ramp Router configuration for {name}.")
@@ -4251,290 +4499,84 @@ def _refresh_clients(
 
 
 def _cursor_suggested_model(
-    models: list[RouterModel],
-    router_fallback: str | None = None,
-    claude_aliases: dict[str, str] | None = None,
+    plan: _CursorModelPlan, router_fallback: str | None = None
 ) -> str | None:
-    """Pick a starting model name Cursor's override can actually serve.
-
-    Router's fallback for Cursor (from its coding-agent settings), then the
-    built-in ``DEFAULT_MODEL``, while they are models the override serves. A
-    Claude fallback is suggested under the ramp- alias setup created for it.
-    """
-    if router_fallback and router_fallback.startswith("claude-"):
-        request_names = {
-            model.metadata.request_name
-            for model in models
-            if router_fallback in (model.id, model.metadata.request_name)
-        } or {router_fallback}
-        alias = next(
-            (
-                alias
-                for alias, target in (claude_aliases or {}).items()
-                if target in request_names
-            ),
-            None,
-        )
-        if alias is not None:
-            return alias
-    suggested = next(
-        (
-            model
-            for preferred in (router_fallback, DEFAULT_MODEL)
-            if preferred and not preferred.startswith("claude-")
-            for model in models
-            if preferred in (model.id, model.metadata.request_name)
-        ),
-        None,
-    )
-    if suggested is None:
-        # Cursor never routes claude- ids through the override, so a Claude
-        # entry would recommend a model the override cannot serve.
-        suggested = next(
-            (
-                model
-                for model in models
-                if not model.metadata.request_name.startswith("claude-")
-            ),
-            None,
-        )
-    # A catalog with no non-claude entries has nothing the override can
-    # serve directly; suggesting the absent default would 404 in Cursor.
-    return suggested.metadata.request_name if suggested else None
-
-
-# Tells _ensure_claude_aliases to read the alias listing itself.
-_READ_LISTING = object()
-
-
-@dataclass
-class _CursorVariantWork:
-    """What effort-variant planning read, for carrying the plan out."""
-
-    origin: str
-    base_url: str
-    headers: dict
-    listing: router_aliases.AliasListing
-    # This machine's receipt for this Router and the key's account.
-    mine: dict[str, dict]
-    # The account the receipt is kept under, once known.
-    owner: str | None = None
+    """The name to pick first in Cursor: Router's fallback for Cursor (from
+    its coding-agent settings), then the built-in ``DEFAULT_MODEL``, while
+    the list has it, else the list's first model."""
+    for preferred in (router_fallback, DEFAULT_MODEL):
+        for model in plan.models:
+            if (
+                preferred
+                and not model.is_variant
+                and preferred in (model.base_model, model.id)
+                and model.id in plan.names
+            ):
+                return model.id
+    return next((model.id for model in plan.models if model.id in plan.names), None)
 
 
 @dataclass
 class _CursorModelPlan:
-    """Which catalog models Cursor setup lists, decided before writing."""
+    """Which of Router's Cursor names setup lists, decided before writing."""
 
-    # What Cursor lists this run.
     scope: cursor_models.ModelScope
-    models: list[RouterModel]
-    # Names setup added earlier that this run takes back out of Cursor.
-    remove: list[str]
-    notes: list[str]
-    # The choice kept for the next run: the scope, unless this run fell back
-    # to all models because the recommended list couldn't be read.
-    saved_scope: cursor_models.ModelScope | None = None
-    # Every row of Router's catalog, as configure has always reported it.
-    catalog_size: int = 0
-    # The caller's alias names in Router's listing, for counting them apart.
-    alias_names: frozenset[str] = frozenset()
-    # Base ramp-* aliases Router's listing already shows, for Claude models
-    # in the list: Cursor lists them even when the alias lookup fails.
-    base_aliases: dict[str, str] = dataclass_field(default_factory=dict)
+    # Router's Cursor view for the scope's list, every row.
+    models: list[cursor_models.CursorModel]
+    # What Cursor lists: the view's ids, variants only with efforts on.
+    names: list[str]
+    notes: list[str] = field(default_factory=list)
     # Whether this run saves the choice: only a run that writes Cursor's
     # settings does.
     saves: bool = False
-    # Router's whole catalog (aliases dropped as prepare says), to explain
-    # why a variant this machine lists isn't offered now.
-    catalog: list[RouterModel] = field(default_factory=list)
-    # Effort variants: the names this run could offer and, decided before
-    # anything is written, what it does with them (then what it did).
-    offers: list[cursor_variants.Offer] = field(default_factory=list)
-    variants: cursor_variants.VariantOutcome = field(
-        default_factory=cursor_variants.VariantOutcome
-    )
-    # "flags" for --effort-variants, "none" for --no-effort-variants.
-    variant_request: str | None = None
-    variant_work: _CursorVariantWork | None = None
-    # Variant names an earlier run listed that this run takes out of Cursor.
-    dropped_variants: list[str] = field(default_factory=list)
-    # Variant names Cursor keeps listing while Router's couldn't be read.
-    kept_variants: list[str] = field(default_factory=list)
-    # The ids the chosen scope listed, before the suggested model joined
-    # them: on Recommended, Router's recommended list.
-    scope_ids: frozenset[str] = frozenset()
-    # The caller's Router aliases as planning read them (None when they
-    # couldn't be), for the base aliases; unset when planning didn't read.
-    alias_listing: object = _READ_LISTING
-
-    def cursor_list(self, claude_aliases: dict[str, str]) -> list[str]:
-        """Every name Cursor lists, each effort variant after its base name.
-
-        A row under a variant's name is an alias, never a base model: it is
-        listed as the variant when it is one, and not at all otherwise.
-        """
-        variant_space = self.variant_space()
-        base = [
-            name
-            for name in cursor.model_names_to_add(
-                [model.metadata.request_name for model in self.models], claude_aliases
-            )
-            if name not in variant_space
-        ]
-        by_model: dict[str, list[tuple[str, str]]] = {}
-        for name, (request_name, effort) in self.variants.advertised.items():
-            by_model.setdefault(request_name, []).append((name, effort))
-        names: list[str] = []
-        for name in base:
-            names.append(name)
-            for variant, _effort in sorted(
-                by_model.pop(claude_aliases.get(name, name), []),
-                key=lambda pair: cursor_variants.effort_sort_key(pair[1]),
-            ):
-                names.append(variant)
-        names.extend(
-            variant
-            for pairs in by_model.values()
-            for variant, _effort in pairs
-            if variant not in names
-        )
-        names.extend(name for name in self.kept_variants if name not in names)
-        return names
-
-    def variant_space(self) -> set[str]:
-        """Names that belong to effort variants, never to Cursor's base list."""
-        return {
-            *(offer.name for offer in self.offers),
-            *(name for name, _ in self.variants.conflicts),
-            *self.variants.advertised,
-            *self.kept_variants,
-        }
-
-    def variant_names(self, claude_aliases: dict[str, str]) -> list[str]:
-        return [
-            name
-            for name in self.cursor_list(claude_aliases)
-            if name in self.variants.advertised
-        ]
 
     def label(self) -> str:
         return self.scope.describe()
 
-    def narrowed(self) -> bool:
-        return self.scope.view == cursor_models.VIEW_COMPACT
-
-    def scope_to_save(self) -> cursor_models.ModelScope:
-        return self.saved_scope or self.scope
-
     def unsaved(self) -> _CursorModelPlan:
-        """This plan once Cursor's settings weren't written: nothing was
-        saved, so it neither reports a saved choice nor says one stays."""
-        return dataclass_replace(
-            self,
-            saves=False,
-            notes=[note.removesuffix(_CURSOR_RECOMMENDED_STAYS) for note in self.notes],
-        )
-
-    def claude_aliases(self, created: dict[str, str]) -> dict[str, str]:
-        """The alias names for Claude models in the list: those the alias
-        lookup confirmed or created, plus the ones Router's listing shows."""
-        return {**self.base_aliases, **created}
-
-    def listed_names(self, claude_aliases: dict[str, str]) -> list[str] | None:
-        """The names to paste in for a narrowed list; None for all models."""
-        if not self.narrowed():
-            return None
-        return self.cursor_list(claude_aliases)
+        """This plan once Cursor's settings weren't written."""
+        return dataclass_replace(self, saves=False)
 
     def to_json(self) -> dict:
-        count = len(cursor_models.models_only(self.models))
-        payload = {
-            "models_available": self.catalog_size,
+        listed = set(self.names)
+        return {
+            "models_available": len(self.models),
             "model_scope": self.scope.to_json(),
             "model_scope_label": self.label(),
-            # An alias row routes models; it is never counted as one.
-            "models_in_scope": count,
-            # A conflicting alias under a variant's name isn't listed.
-            "aliases_in_scope": len(
-                [
-                    model
-                    for model in self.models
-                    if cursor_models.is_alias(model)
-                    and model.id not in self.variant_space()
-                ]
+            "models_in_scope": sum(
+                1
+                for model in self.models
+                if not model.is_variant and model.id in listed
             ),
-            # Names kept while Router couldn't be read are still listed.
-            "effort_variants": self.variants.to_json(self.kept_variants),
+            "effort_variants": sum(
+                1 for model in self.models if model.is_variant and model.id in listed
+            ),
         }
-        if self.saves and self.scope_to_save() != self.scope:
-            payload["model_scope_saved"] = self.scope_to_save().to_json()
-        return payload
 
 
 def _saved_cursor_scope() -> cursor_models.ModelScope | None:
     """The model-list choice Cursor setup last saved.
 
     A receipt from before the choice existed counts as all models, which is
-    what setup listed then, so a re-run never narrows it unasked.
+    what setup listed then, so a re-run never narrows it unasked. Until a
+    run saves the efforts choice, effort variants 0.2.108 listed count as
+    having opted in, so an upgrade keeps them.
     """
-    saved = cursor_models.ModelScope.from_json(cursor.saved_model_scope())
-    if saved is None and cursor.has_receipt():
-        return cursor_models.ModelScope(view=cursor_models.VIEW_ALL)
-    return saved
-
-
-_CURSOR_RECOMMENDED_UNAVAILABLE = (
-    "Router's recommended list couldn't be loaded, so Cursor lists all models "
-    "this run and nothing is removed."
-)
-_CURSOR_RECOMMENDED_STAYS = " The recommended list stays your choice for the next run."
-
-
-def _cursor_scope_models(
-    api_key: str,
-    base_url: str,
-    catalog: list[RouterModel],
-    scope: cursor_models.ModelScope,
-    *,
-    saves: bool = False,
-) -> tuple[cursor_models.ModelScope, list[RouterModel], list[str], bool]:
-    """(scope, the models it keeps, notes, fell back) for one choice.
-
-    The recommended list is a second request. When it fails, this run lists
-    all models instead of failing every agent with it. ``saves`` says the
-    run keeps the choice, so the note can say the choice stays.
-    """
-    compact_ids = None
-    if scope.view == cursor_models.VIEW_COMPACT:
-        try:
-            compact_ids = {
-                model.id
-                for model in _fetch_models(
-                    api_key, model_view=cursor_models.VIEW_COMPACT, base_url=base_url
-                )
-            }
-        except click.ClickException:
-            return (
-                cursor_models.ModelScope(view=cursor_models.VIEW_ALL),
-                list(catalog),
-                [
-                    _CURSOR_RECOMMENDED_UNAVAILABLE
-                    + (_CURSOR_RECOMMENDED_STAYS if saves else "")
-                ],
-                True,
-            )
-    models = cursor_models.in_scope(catalog, scope, compact_ids)
-    if not models:
-        return (
-            cursor_models.ModelScope(view=cursor_models.VIEW_ALL),
-            list(catalog),
-            [
-                "None of Router's models matched that choice, so Cursor lists "
-                "all models."
-            ],
-            False,
-        )
-    return scope, models, [], False
+    raw = cursor.saved_model_scope()
+    saved = cursor_models.ModelScope.from_json(raw)
+    if (
+        saved is None
+        and not cursor.has_receipt()
+        and not cursor_models.legacy_variant_names()
+    ):
+        return None
+    view = saved.view if saved is not None else cursor_models.VIEW_ALL
+    efforts = (
+        saved.efforts
+        if saved is not None and "efforts" in (raw or {})
+        else bool(cursor_models.legacy_variant_names())
+    )
+    return cursor_models.ModelScope(view=view, efforts=efforts)
 
 
 def _requested_cursor_scope(
@@ -4544,144 +4586,68 @@ def _requested_cursor_scope(
 ) -> cursor_models.ModelScope:
     """The model list this run asks for, decided before any sign-in.
 
-    The flag decides first. Otherwise an interactive run asks, with the
-    saved choice preselected (all models for a receipt from before the
-    choice existed, the recommended list on a first run); an unattended run
-    keeps the saved choice, or lists every model on a first run, so scripts
-    don't change silently. Needs no key or catalog, so a cancelled question
-    leaves no key behind.
+    The flags decide first. Otherwise an interactive run asks which list,
+    with the saved choice preselected (the recommended list on a first run);
+    an unattended run keeps the saved choice, or lists every model on a first
+    run, so scripts don't change silently. Effort variants come only with
+    --cursor-efforts on, saved after. Needs no key or catalog, so a cancelled
+    question leaves no key behind.
     """
     previous = _saved_cursor_scope()
+    efforts = (
+        options.efforts == cursor_models.EFFORTS_ON
+        if options.efforts is not None
+        else bool(previous and previous.efforts)
+    )
     if options.models_view is not None:
-        return cursor_models.ModelScope(view=options.models_view)
-    if ask is not None:
-        scope = ask(lambda: _pick_cursor_model_scope(previous))
-        if scope is None:
+        view = options.models_view
+    elif ask is not None and options.efforts is None:
+        picked = ask(lambda: _pick_cursor_model_scope(previous))
+        if picked is None:
             raise click.Abort()
-        return scope
-    return previous or cursor_models.ModelScope(view=cursor_models.VIEW_ALL)
+        view = picked.view
+    else:
+        view = previous.view if previous else cursor_models.VIEW_ALL
+    return cursor_models.ModelScope(view=view, efforts=efforts)
 
 
 def _plan_cursor_models(
     api_key: str,
     base_url: str,
-    catalog: list[RouterModel],
     options: _CursorOptions,
     *,
     scope: cursor_models.ModelScope | None = None,
     ask: Callable[[Callable[[], object]], object] | None = None,
     writes: bool = False,
-    router_fallback: str | None = None,
+    wait_for_key: bool = False,
 ) -> _CursorModelPlan:
-    """Choose Cursor's model list, and what leaving models out removes.
+    """Read Router's Cursor view for the chosen list.
 
     ``scope`` is what ``_requested_cursor_scope`` returned before sign-in;
-    without it, that is decided here.
-
-    The model ``_cursor_suggested_model`` will suggest (Router's fallback for
-    Cursor, else ``DEFAULT_MODEL``) stays in the list even when the choice
-    leaves it out, so the suggestion is always a name Cursor lists and never
-    one this run removes. ``router_fallback`` is that fallback.
-
-    ``writes`` says this run writes Cursor's settings, so leaving out models
-    an earlier run added would remove them. An interactive run confirms that
-    first, and declining keeps the previous choice; an unattended run
-    removes them only when the flag asked for the new choice. A run that
-    fell back to all models removes nothing.
-
-    Router's listing includes the caller's aliases; ``cursor_models.prepare``
-    says which of them Cursor's list counts, and pinned effort variants are
-    never added or removed here.
+    without it, that is decided here. ``writes`` says this run writes
+    Cursor's settings, and so saves the choice. Raises
+    CursorViewUnsupportedError when Router doesn't serve the view.
     """
-    catalog_size = len(catalog)
     if scope is None:
         scope = _requested_cursor_scope(options, ask=ask)
-    requested = scope
-    base_aliases = cursor_models.base_aliases(catalog)
-    catalog, untouched = cursor_models.prepare(catalog)
-    # A base ramp-* alias row was dropped as its Claude model, so it counts
-    # as that model; these are the caller's other aliases.
-    alias_names = frozenset(
-        [model.id for model in catalog if cursor_models.is_alias(model)] + untouched
+    models = _fetch_cursor_models(
+        api_key, view=scope.view, base_url=base_url, wait_for_key=wait_for_key
     )
-    # Names this machine set up never join Cursor's base list, even while
-    # Router's listing catches up with a deletion.
-    variant_names = sorted(
-        cursor_variants.receipt_names(cursor_variants.read_receipt())
-    )
-    catalog = [model for model in catalog if model.id not in variant_names]
-    previous = _saved_cursor_scope()
-    scope, models, notes, fell_back = _cursor_scope_models(
-        api_key, base_url, catalog, requested, saves=writes
-    )
-    scope_ids = {model.id for model in models}
-    models = _with_cursor_suggestion(models, catalog, router_fallback)
-    remove: list[str] = []
-    # Variant names leave Cursor through the variant reconcile, not here.
-    planned = (
-        cursor.planned_removals(
-            [*cursor_models.cursor_names(models), *untouched, *variant_names]
-        )
-        if writes and not fell_back
-        else []
-    )
-    if planned and ask is not None:
-        if ask(lambda: _confirm_cursor_removals(planned, alias_names)):
-            remove = planned
-        else:
-            requested = previous or cursor_models.ModelScope(
-                view=cursor_models.VIEW_ALL
-            )
-            scope, models, notes, _ = _cursor_scope_models(
-                api_key, base_url, catalog, requested, saves=writes
-            )
-            scope_ids = {model.id for model in models}
-            models = _with_cursor_suggestion(models, catalog, router_fallback)
-    elif planned and options.given():
-        remove = planned
-    plan = _CursorModelPlan(
+    return _CursorModelPlan(
         scope=scope,
         models=models,
-        remove=remove,
-        notes=notes,
-        saved_scope=requested,
-        catalog_size=catalog_size,
-        alias_names=alias_names,
-        base_aliases={
-            alias: target
-            for alias, target in base_aliases.items()
-            if any(model.metadata.request_name == target for model in models)
-        },
+        names=cursor_models.names(models, scope.efforts),
+        notes=[]
+        if scope.efforts or not any(model.is_variant for model in models)
+        else [_CURSOR_EFFORTS_HINT],
         saves=writes,
-        catalog=catalog,
-        scope_ids=frozenset(scope_ids),
     )
-    _plan_cursor_variants(api_key, base_url, plan, options, ask=ask)
-    return plan
 
 
-def _with_cursor_suggestion(
-    models: list[RouterModel],
-    catalog: list[RouterModel],
-    router_fallback: str | None,
-) -> list[RouterModel]:
-    """``models`` plus the catalog row for Router's fallback, else for
-    ``DEFAULT_MODEL``, the way ``_cursor_suggested_model`` prefers them."""
-    for preferred in (router_fallback, DEFAULT_MODEL):
-        row = next(
-            (
-                model
-                for model in catalog
-                if preferred and preferred in (model.id, model.metadata.request_name)
-            ),
-            None,
-        )
-        if row is None:
-            continue
-        if any(model.id == row.id for model in models):
-            return models
-        return [*models, row]
-    return models
+_CURSOR_EFFORTS_HINT = (
+    "Router also offers higher-effort names, such as ramp-opus-5-5-xhigh; add "
+    "--cursor-efforts on to list them."
+)
 
 
 def _pick_cursor_model_scope(
@@ -4739,813 +4705,21 @@ def _keep_cancelled_cursor_key(
         )
 
 
-def _cursor_removal_count(names: list[str], alias_names: Iterable[str]) -> str:
-    """'112 models', '112 models and 1 alias': aliases are never models."""
-    aliases = len(set(names) & set(alias_names))
-    return _models_and_aliases(len(names) - aliases, aliases)
-
-
-def _models_and_aliases(models: int, aliases: int) -> str:
-    parts = [f"{models} model" + ("" if models == 1 else "s")] if models else []
-    if aliases:
-        parts.append(f"{aliases} alias" + ("" if aliases == 1 else "es"))
-    return " and ".join(parts) or "0 models"
-
-
-def _confirm_cursor_removals(names: list[str], alias_names: Iterable[str] = ()) -> bool:
-    """Ask before taking models setup added out of Cursor; No by default."""
-    count = len(names)
-    shown = ", ".join(names[:6]) + (f", and {count - 6} more" if count > 6 else "")
-    click.echo(
-        f"This removes {_cursor_removal_count(names, alias_names)} from Cursor: "
-        f"{shown}."
-    )
-    answer = questionary.confirm(
-        "Remove them?",
-        default=False,
-        style=_picker_style(),
-    ).ask()
-    if answer is None:
-        raise click.Abort()
-    if not answer:
-        click.echo("Cursor keeps the models it lists now; none are removed.")
-    return bool(answer)
-
-
-def _router_alias_listing(
-    api_key: str, base_url: str
-) -> router_aliases.AliasListing | None:
-    """The key owner's Router aliases, read once a run; None when unreadable."""
-    return router_aliases.list_aliases(
-        _statusline_origin(base_url), _router_alias_headers(api_key)
-    )
-
-
-def _router_alias_headers(api_key: str) -> dict:
-    return {"Authorization": f"Bearer {api_key}", **_router_telemetry_headers()}
-
-
-def _plan_cursor_variants(
-    api_key: str,
-    base_url: str,
-    plan: _CursorModelPlan,
-    options: _CursorOptions,
-    *,
-    ask: Callable[[Callable[[], object]], object] | None = None,
-) -> None:
-    """Decide effort variants for ``plan`` before anything is written.
-
-    The flags are checked first; then Router's levels and aliases are read,
-    the user picks (or the flags or the saved names decide), and the deletes
-    and creates are checked against Router's alias limit, counting the base
-    aliases still to be made. A flag run that doesn't fit stops here, before
-    any alias, key binding or agent is written. A variant follows its base
-    name: one setup no longer offers is kept, and says why, unless the user
-    unticks it, its model left Router's catalog, or this run takes its base
-    name out of Cursor.
-    """
-    found = (
-        cursor_variants.flag_models(list(options.effort_variants), plan.catalog)
-        if options.effort_variants is not None
-        else None
-    )
-    if options.no_effort_variants:
-        plan.variant_request = "none"
-    elif found is not None:
-        plan.variant_request = "flags"
-    origin = _statusline_origin(base_url)
-    headers = _router_alias_headers(api_key)
-    receipt = cursor_variants.read_receipt()
-    by_name = {model.metadata.request_name: model for model in plan.catalog}
-    here = [
-        entry
-        for account in receipt["accounts"]
-        if account["origin"] == origin
-        for entry in account["variants"].values()
-        if isinstance(entry, dict)
-    ]
-    listed_models = [
-        model for model in plan.models if cursor_variants.may_have_variants(model)
-    ]
-    flagged = [model for model, _ in found or []]
-    if not (listed_models or here or found or options.no_effort_variants):
-        _settle_dropped_variants(plan, receipt)
-        return
-
-    def keep(owner: str | None = None, **state) -> None:
-        # Router couldn't say what exists, so Cursor keeps what it lists, on
-        # the key's account. Before the key's owner is known, that is only
-        # while the key is the one Cursor already sends: another key may
-        # belong to another account, without those names.
-        plan.variants = cursor_variants.VariantOutcome(**state)
-        same_key = owner is not None or (
-            router_repo.cursor_bound_api_key() == api_key
-            and router_repo.cursor_bound_upstream()
-            == router_repo.router_upstream(base_url)
-        )
-        plan.kept_variants = sorted(
-            name
-            for account in receipt["accounts"]
-            if same_key
-            and account["origin"] == origin
-            and cursor_variants.in_cursor(account)
-            and (owner is None or account["owner"] == owner)
-            for name, entry in account["variants"].items()
-            if not isinstance(entry, dict) or cursor_variants.entry_in_cursor(entry)
-        )
-        plan.notes = [*plan.notes, *plan.variants.note_lines(f"{origin}/strategies")]
-        _settle_dropped_variants(plan, receipt)
-
-    recommended_ids = None
-    levels = cursor_variants.EffortLevels()
-    if not options.no_effort_variants:
-        if plan.scope.view == cursor_models.VIEW_COMPACT:
-            # The recommended list is the scope, read once already; the
-            # suggested model joins Cursor's list without joining it.
-            recommended_ids = set(plan.scope_ids)
-        elif plan.scope_to_save() != plan.scope:
-            # It couldn't be read this run, which lists all models instead.
-            recommended_ids = None
-        elif any(
-            cursor_variants.family(model) == "gpt"
-            for model in [*listed_models, *flagged]
-        ):
-            # GPT variants follow Router's recommended list whatever the scope.
-            try:
-                recommended_ids = {
-                    model.id
-                    for model in _fetch_models(
-                        api_key,
-                        model_view=cursor_models.VIEW_COMPACT,
-                        base_url=base_url,
-                    )
-                }
-            except click.ClickException:
-                recommended_ids = None
-        asked = {
-            model.metadata.request_name: model
-            for model in [
-                *(
-                    model
-                    for model in listed_models
-                    if cursor_variants.eligible(model, recommended_ids)
-                ),
-                *(
-                    by_name[entry["model"]]
-                    for entry in here
-                    if entry.get("model") in by_name
-                ),
-                *flagged,
-            ]
-        }
-        if asked:
-            # Asked before the prompt, so an older Router says it has no
-            # variants before anyone is asked to choose some.
-            levels = cursor_variants.fetch_effort_levels(
-                origin, headers, asked.values()
-            )
-            if levels.status == cursor_variants.LEVELS_UNSUPPORTED:
-                keep(unsupported=True)
-                return
-            if levels.status == cursor_variants.LEVELS_UNAVAILABLE:
-                keep(levels_unavailable=True)
-                return
-    listing = _router_alias_listing(api_key, base_url)
-    # Read once: base aliases are made from the same listing.
-    plan.alias_listing = listing
-    if listing is None:
-        keep(listed=False)
-        return
-    if cursor_variants.predates_variants(listing):
-        keep(listing.owner, unsupported=True)
-        return
-    mine = cursor_variants.account_variants(receipt, origin, listing.owner)
-    offers = cursor_variants.variant_offers(plan.models, recommended_ids, levels)
-    offered = {offer.name for offer in offers}
-    listed_names = {model.metadata.request_name for model in plan.models}
-    removed_bases = set(plan.remove)
-    scope_is_recommended = plan.scope.view == cursor_models.VIEW_COMPACT
-
-    def why(model, effort: str, *, listed: bool = False) -> cursor_variants.Unoffered:
-        return cursor_variants.unoffered(
-            model,
-            effort,
-            in_scope=model.metadata.request_name in listed_names,
-            scope_is_recommended=scope_is_recommended,
-            recommended_ids=recommended_ids,
-            levels=levels,
-            listed=listed,
-        )
-
-    kept: dict[str, cursor_variants.Kept] = {}
-    follow_out: set[str] = set()
-    for name, entry in mine.items():
-        if name in offered:
-            continue
-        model = by_name.get(entry.get("model"))
-        effort = entry.get("effort")
-        if model is None or effort not in cursor_variants.OFFERED_EFFORTS:
-            # Its model left Router's catalog.
-            follow_out.add(name)
-            continue
-        request_name = model.metadata.request_name
-        if (
-            router_aliases.base_alias_name(request_name) or request_name
-        ) in removed_bases:
-            # This run takes its base name out of Cursor; it goes with it.
-            follow_out.add(name)
-            continue
-        kept[name] = cursor_variants.Kept(
-            cursor_variants.Offer(model, effort, levels.candidates.get(request_name)),
-            why(model, effort, listed=True),
-        )
-    skipped: list[tuple[str, cursor_variants.Unoffered]] = []
-    desired: set[str] | None
-    if options.no_effort_variants:
-        desired = set()
-    elif found is not None:
-        desired, skipped = cursor_variants.resolve_variant_flags(
-            found, offers, mine, why, present=listing.aliases, leaving=follow_out
-        )
-    elif ask is not None and (offers or kept):
-        saved = cursor_variants.saved_selection(listing, offers, mine)
-        on_account = {
-            offer.name
-            for offer in offers
-            if offer.name not in mine
-            and (alias := listing.aliases.get(offer.name)) is not None
-            and cursor_variants.alias_matches(alias, offer)
-        }
-        desired = ask(
-            lambda: _pick_cursor_effort_variants(offers, saved, kept, on_account)
-        )
-    else:
-        desired = None
-    outcome = cursor_variants.plan_variants(
-        listing,
-        offers,
-        mine,
-        desired=desired,
-        kept=kept,
-        follow_out=follow_out,
-        listed=[model.id for model in plan.models],
-        namespace=cursor_variants.namespace_offers(plan.models),
-    )
-    outcome.skipped = skipped
-    base_to_create = {
-        alias
-        for model in plan.models
-        if (alias := router_aliases.base_alias_name(model.metadata.request_name))
-    } - set(listing.aliases)
-    cursor_variants.check_budget(outcome, listing, mine, len(base_to_create))
-    if outcome.over_budget and plan.variant_request == "flags":
-        raise click.ClickException(
-            cursor_variants.budget_message(
-                outcome.over_budget, f"{origin}/strategies", interactive=False
-            )
-        )
-    plan.offers = offers
-    plan.variants = outcome
-    plan.variant_work = _CursorVariantWork(
-        origin=origin,
-        base_url=base_url,
-        headers=headers,
-        listing=listing,
-        mine=mine,
-        owner=listing.owner,
-    )
-    _settle_dropped_variants(plan, receipt)
-
-
-def _settle_dropped_variants(plan: _CursorModelPlan, receipt: dict) -> None:
-    """Which receipt names leave Cursor, on any Router, and a note for the
-    names left on a Router or account Cursor no longer uses."""
-    work = plan.variant_work
-    staying = {*plan.variants.advertised, *plan.kept_variants}
-    plan.dropped_variants = sorted(cursor_variants.listed_names(receipt) - staying)
-    stranded: dict[tuple[str, str | None], list[str]] = {}
-    for account in receipt["accounts"]:
-        if not cursor_variants.in_cursor(account) or (
-            work is not None
-            and account["origin"] == work.origin
-            and account["owner"] == work.owner
-        ):
-            continue
-        names = sorted(
-            name
-            for name, entry in account["variants"].items()
-            if name not in staying and isinstance(entry, dict) and entry.get("created")
-        )
-        # The same name on the account Cursor uses now doesn't keep this
-        # one in use; only an unknown current account falls back to names.
-        if names and (work is not None or not set(account["variants"]) & staying):
-            stranded.setdefault(
-                (account["origin"], account.get("base_url")), []
-            ).extend(names)
-    for (origin, base), names in stranded.items():
-        plan.notes = [*plan.notes, _stranded_variants_line(origin, base, names, work)]
-
-
-def _prune_command(base: str | None, *, with_key: bool = True) -> str:
-    command = "ramp router cursor prune-variants"
-    if with_key:
-        command += " --api-key KEY"
-    if not base:
-        return command
-    if sys.platform == "win32":
-        return f"{command} --base-url {base}"
-    return f"{ROUTER_BASE_URL_ENV}={base} {command}"
-
-
-def _stranded_variants_line(
-    origin: str, base: str | None, names: list[str], work: _CursorVariantWork | None
-) -> str:
-    where = (
-        "on another Router account"
-        if work is not None and origin == work.origin
-        else f"on {origin}"
-    )
-    command = _prune_command(base if work is None or origin != work.origin else None)
-    them = "it" if len(names) == 1 else "them"
-    return (
-        f"Cursor no longer lists {', '.join(names)}: setup made {them} {where}, "
-        f"which Cursor isn't set up with now. To delete {them}, run '{command}' "
-        "with that account's key."
-    )
-
-
-def _apply_cursor_variants(plan: _CursorModelPlan) -> None:
-    """Carry out the effort-variant plan: deletes, then creates.
-
-    Like the base aliases, variants are a bonus on a working setup: a
-    failure here means fewer names, never a failed setup (a flag run then
-    exits 1 at the end). Until Cursor's list is written, the receipt keeps
-    the names this run takes out, so a failed write still knows to take
-    them out next time; ``_finalize_cursor_variants`` settles it after.
-    """
-    work = plan.variant_work
-    if work is None:
-        return
-    outcome = plan.variants
-    created_by = cursor_variants.apply_variants(
-        work.origin, work.headers, outcome, work.mine
-    )
-    work.owner = work.owner or created_by
-    receipt = cursor_variants.read_receipt()
-    cursor_variants.set_account_variants(
-        receipt,
-        work.origin,
-        work.owner,
-        {
-            **{name: {**entry, "created": False} for name, entry in work.mine.items()},
-            **{
-                # Cursor still lists what it listed until its list is written.
-                name: (
-                    cursor_variants.listed_entry(entry)
-                    if name in work.mine
-                    and cursor_variants.entry_in_cursor(work.mine[name])
-                    else entry
-                )
-                for name, entry in outcome.entries.items()
-            },
-        },
-        base_url=work.base_url,
-    )
-    cursor_variants.write_receipt(receipt)
-    plan.notes = [
-        *plan.notes,
-        *outcome.note_lines(
-            f"{work.origin}/strategies", flags=plan.variant_request == "flags"
-        ),
-    ]
-    _settle_dropped_variants(plan, cursor_variants.read_receipt())
-
-
-def _finalize_cursor_variants(plan: _CursorModelPlan) -> None:
-    """Once Cursor's list is written, the receipt records what it lists now;
-    never raises. Until then it keeps the names this run took out, so the
-    next run still takes them out (``ramp router cursor`` writes nothing and
-    calls this once its steps are printed)."""
-    receipt = cursor_variants.read_receipt()
-    work = plan.variant_work
-    if work is not None and work.owner is not None:
-        cursor_variants.set_account_variants(
-            receipt,
-            work.origin,
-            work.owner,
-            dict(plan.variants.entries),
-            base_url=work.base_url,
-        )
-    staying = {*plan.variants.advertised, *plan.kept_variants}
-    # The account Cursor uses now, when this run knows it: the same name
-    # on another Router or account doesn't keep that one in use.
-    current = (
-        (work.origin, work.owner)
-        if work is not None and work.owner is not None
-        else None
-    )
-    for account in receipt["accounts"]:
-        in_use = bool(set(account["variants"]) & staying) and (
-            current is None or (account["origin"], account["owner"]) == current
-        )
-        if not in_use:
-            # Left on a Router or account Cursor no longer uses; kept so
-            # unconfigure can say so, and prune-variants there finds them.
-            account["in_cursor"] = False
-        else:
-            account.pop("in_cursor", None)
-    cursor_variants.write_receipt(receipt)
-
-
-def _cursor_variants_undelivered(plan: _CursorModelPlan | None) -> bool:
-    """Whether a flag asked for something effort variants couldn't do."""
-    if plan is None or plan.variant_request is None:
-        return False
-    outcome = plan.variants
-    if plan.variant_request == "none":
-        # Nothing can exist on a Router that doesn't support variants.
-        return bool(
-            outcome.failed
-            or outcome.referenced
-            or outcome.managed_key
-            or not outcome.listed
-        )
-    return outcome.undelivered()
-
-
-def _exit_if_cursor_variants_undelivered(
-    ctx: click.Context, plan: _CursorModelPlan | None, fmt: str
-) -> None:
-    if not _cursor_variants_undelivered(plan):
-        return
-    if fmt != "json":
-        click.echo(
-            "Cursor: not every effort variant asked for could be set up; "
-            "see the notes above.",
-            err=True,
-        )
-    # Not ctx.exit: main runs the CLI outside standalone mode, which would
-    # turn that into exit 0.
-    raise SystemExit(1)
-
-
-_CURSOR_EFFORT_LINES = (
-    "Cursor's effort picker has no effect on models that go through Router. "
-    "Router can add model names that pin a higher reasoning effort, such as "
-    "ramp-opus-5-5-high.",
-    "Higher effort uses more tokens and costs more. Cursor Teams plans also "
-    "charge a per-token fee on these requests.",
-)
-
-
-def _pick_cursor_effort_variants(
-    offers: list[cursor_variants.Offer],
-    saved: set[str],
-    kept: dict[str, cursor_variants.Kept] | None = None,
-    on_account: set[str] = frozenset(),
-) -> set[str] | None:
-    """Ask which effort-variant names to list; None keeps what is listed.
-
-    One y/N gate, default No, then one list of concrete names. Nothing is
-    selected on a first run; a re-run starts from its names, ticked, with
-    the ones setup no longer offers labelled why, and unticking removes.
-    Answering No, or cancelling, keeps them.
-    """
-    kept = kept or {}
-    for line in _CURSOR_EFFORT_LINES:
-        click.echo(line)
-    current = [offer.name for offer in offers if offer.name in saved] + list(kept)
-    if current:
-        question = (
-            "Change the higher-effort model names? (now: " + ", ".join(current) + ")"
-        )
-    else:
-        question = "Add model names with a higher reasoning effort?"
-    change = questionary.confirm(question, default=False, style=_picker_style()).ask()
-    if not change:
-        return None
-    rows = [
-        (
-            offer,
-            offer.name in saved,
-            "(already on your Router account)" if offer.name in on_account else "",
-        )
-        for offer in offers
-    ] + [(item.offer, True, item.why.picker_label()) for item in kept.values()]
-    width = max(len(offer.name) for offer, _, _ in rows)
-    chosen = questionary.checkbox(
-        "Which higher-effort names should be added?",
-        choices=[
-            questionary.Choice(
-                title=f"{offer.name.ljust(width)}  "
-                f"{offer.model.metadata.display_name or offer.request_name}, "
-                f"{offer.effort} effort" + (f"  {label}" if label else ""),
-                value=offer.name,
-                checked=checked,
-            )
-            for offer, checked, label in rows
-        ],
-        style=_picker_style(),
-        pointer=_PICKER_POINTER,
-        instruction="(space to toggle, enter to confirm; unticked names are removed)"
-        if current
-        else "(space to toggle, enter to confirm; none selected adds none)",
-    ).ask()
-    if chosen is None:
-        return None
-    return set(chosen)
-
-
-def _cursor_variant_lines(
-    plan: _CursorModelPlan, claude_aliases: dict[str, str]
-) -> list[str]:
-    """Each effort-variant name Cursor lists, with what it means, after the
-    base name and the effort that one runs at."""
-    names = plan.variant_names(claude_aliases)
-    if not names:
-        return []
-    by_request = {model.metadata.request_name: model for model in plan.catalog}
-    base_of = {model: alias for alias, model in claude_aliases.items()}
-    rows: list[tuple[str, str]] = []
-    for name in names:
-        request_name, effort = plan.variants.advertised[name]
-        model = by_request.get(request_name)
-        label = (model.metadata.display_name if model else "") or request_name
-        base = base_of.get(request_name, request_name)
-        if not any(row[0] == base for row in rows):
-            default = cursor_variants.effective_default(model) if model else None
-            shown = "no reasoning" if default == "none" else default
-            rows.append((base, f"{label} ({shown}, model default)" if shown else label))
-        rows.append((name, f"{label}, {effort} effort"))
-    width = max(len(name) for name, _ in rows)
-    return ["Reasoning effort for each Cursor model name:"] + [
-        f"  {name.ljust(width)}  {meaning}" for name, meaning in rows
-    ]
-
-
-def _remove_cursor_effort_variants() -> dict | None:
-    """Delete the effort variants this machine created, for unconfigure.
-
-    Only the Router the bound key belongs to is called, and only for the
-    account that key owns: a key is never sent to another Router. There,
-    only what this machine's receipt records as created here is deleted,
-    while Router still stamps it self-service with its effort. Everything
-    else is left and named with why (``kept``, with a reason code); base
-    ramp- aliases stay, as before. The receipt goes either way: after
-    unconfigure nothing on this machine uses those names, so
-    `ramp router cursor prune-variants` can find what was left. Returns None
-    when the receipt listed none; never raises.
-    """
-    receipt = cursor_variants.read_receipt()
-    cursor_variants.clear_receipt()
-    if not any(account["variants"] for account in receipt["accounts"]):
-        return None
-    api_key = router_repo.cursor_bound_api_key()
-    bound = router_repo.cursor_bound_upstream() if api_key else None
-    removed: list[str] = []
-    kept: list[dict] = []
-    listings: dict[str, router_aliases.AliasListing | None] = {}
-    stopped: str | None = None
-    for account in receipt["accounts"]:
-        origin = account["origin"]
-        entries = {
-            name: entry
-            for name, entry in sorted(account["variants"].items())
-            if isinstance(entry, dict)
-        }
-        created = {
-            name: entry for name, entry in entries.items() if entry.get("created")
-        }
-        base = account.get("base_url")
-        if not (
-            bound
-            and isinstance(base, str)
-            and router_repo.router_upstream(base) == bound
-        ):
-            # Another Router's key made these; this one is never sent there.
-            kept.extend(
-                {
-                    "name": name,
-                    "reason": "other_router",
-                    "router": origin,
-                    **({"base_url": base} if isinstance(base, str) else {}),
-                }
-                for name in created
-            )
-            continue
-        assert api_key is not None
-        headers = _router_alias_headers(api_key)
-        if origin not in listings:
-            try:
-                listings[origin] = router_aliases.list_aliases(origin, headers)
-            except Exception:
-                listings[origin] = None
-        listing = listings[origin]
-        if listing is None:
-            kept.extend({"name": name, "reason": "unreachable"} for name in created)
-            continue
-        if listing.owner is not None and listing.owner != account["owner"]:
-            kept.extend({"name": name, "reason": "other_account"} for name in created)
-            continue
-        for name, entry in entries.items():
-            alias = listing.aliases.get(name)
-            if alias is None:
-                continue
-            if cursor_variants.pin_cleared(alias):
-                # Edited in the dashboard: it's the user's now.
-                kept.append({"name": name, "reason": "edited"})
-            elif not entry.get("created"):
-                kept.append({"name": name, "reason": "another_machine"})
-            elif not cursor_variants.deletable(entry, alias):
-                kept.append({"name": name, "reason": "edited"})
-            elif stopped is not None:
-                kept.append({"name": name, "reason": stopped})
-            else:
-                verdict = cursor_variants.delete_alias(origin, headers, name)
-                if verdict == cursor_variants.DELETED:
-                    removed.append(name)
-                    continue
-                reason = {
-                    cursor_variants.NOT_SELF_SERVICE: "edited",
-                    cursor_variants.REFERENCED: "referenced",
-                    cursor_variants.MANAGED: "managed_key",
-                    cursor_variants.UNSUPPORTED: "unsupported",
-                }.get(verdict, "failed")
-                if reason in ("managed_key", "unsupported"):
-                    # Every other delete would be refused the same way.
-                    stopped = reason
-                kept.append({"name": name, "reason": reason})
-    if not removed and not kept:
-        return None
-    return {"removed": removed, "kept": kept}
-
-
-def _unconfigure_variant_lines(variants: dict) -> list[str]:
-    """What unconfigure did with the effort variants, and what it left."""
-    lines: list[str] = []
-    if variants.get("removed"):
-        lines.append(
-            "Removed the effort-variant names this machine created on Router: "
-            + ", ".join(variants["removed"])
-            + "."
-        )
-    by_reason: dict[str, list[dict]] = {}
-    for row in variants.get("kept") or []:
-        by_reason.setdefault(row["reason"], []).append(row)
-    stays = {
-        "another_machine": "another machine created it",
-        "edited": "it was edited in the Router dashboard, so it's yours now",
-        "referenced": "a routing profile uses it",
-    }
-    for reason, why in stays.items():
-        lines.extend(
-            f"{row['name']} stays on your Router account: {why}."
-            for row in by_reason.get(reason, [])
-        )
-    routers: dict[tuple[str, str | None], list[str]] = {}
-    for row in by_reason.get("other_router", []):
-        routers.setdefault((row["router"], row.get("base_url")), []).append(row["name"])
-    for (router, base), names in routers.items():
-        command = _prune_command(base)
-        lines.append(
-            f"These stay on {router}, which Cursor isn't set up with now: "
-            f"{', '.join(names)}. To delete them, run '{command}' with a key "
-            "for that Router."
-        )
-    if rows := by_reason.get("other_account"):
-        lines.append(
-            "These stay on the Router account whose key created them: "
-            + ", ".join(row["name"] for row in rows)
-            + ". To delete them, run 'ramp router cursor prune-variants --api-key "
-            "KEY' with that key."
-        )
-    if rows := by_reason.get("managed_key"):
-        lines.append(
-            cursor_variants.MANAGED_KEY_NOTE
-            + " These stay on your Router account: "
-            + ", ".join(row["name"] for row in rows)
-        )
-    rest = [
-        row["name"]
-        for reason in ("unsupported", "unreachable", "failed")
-        for row in by_reason.get(reason, [])
-    ]
-    if rest:
-        lines.append(
-            "These effort-variant names couldn't be removed and stay on your "
-            "Router account; run 'ramp router cursor prune-variants' later, or "
-            f"remove them at {_statusline_origin(router_base_url())}/strategies: "
-            + ", ".join(rest)
-        )
-    return lines
-
-
-def _ensure_claude_aliases(
-    api_key: str,
-    base_url: str,
-    models: list[RouterModel],
-    *,
-    listing: router_aliases.AliasListing | None | object = _READ_LISTING,
-) -> dict[str, str]:
-    """Give every Claude catalog model an alias name Cursor can route.
-
-    Cursor never sends model ids beginning with claude- through its base-URL
-    override, and its backend also pattern-matches custom model names against
-    its own catalog: a bare `fable-5` is treated as Claude Fable 5 and
-    inherits the org's model policy ("ask your admin"), while a name that no
-    longer resembles a catalog entry passes straight through the override.
-    Each Claude model is therefore offered under its id with the claude-
-    prefix swapped for ramp- (claude-fable-5 becomes ramp-fable-5, verified
-    to evade the matcher where fable-5 is blocked), created through Router's
-    API-key self-service surface. Returns the usable alias names mapped to
-    the models they route. Alias creation is a bonus on top of a working
-    setup, so every failure here — an older Router 404ing the surface, a
-    network error, a name the user already spent — reads as "fewer aliases",
-    never as a failed setup; guidance for models left without an alias falls
-    back to the dashboard.
-
-    ``listing`` is the run's alias listing from ``_router_alias_listing``
-    (read here when not passed; None when it couldn't be read). Aliases this
-    creates are recorded in it.
-    """
-    claude_models = [
-        model
-        for model in models
-        if router_aliases.base_alias_name(model.metadata.request_name)
-    ]
-    if not claude_models:
-        return {}
-    if listing is _READ_LISTING:
-        listing = _router_alias_listing(api_key, base_url)
-    if not isinstance(listing, router_aliases.AliasListing):
-        return {}
-    origin = _statusline_origin(base_url)
-    headers = _router_alias_headers(api_key)
-    aliases: dict[str, str] = {}
-    for model in claude_models:
-        model_name = model.metadata.request_name
-        alias_name = router_aliases.base_alias_name(model_name)
-        assert alias_name is not None
-        if alias_name in listing.aliases:
-            # The name is only offered as this model's route when it in fact
-            # routes there; a name the user already spent on something else
-            # stays theirs and simply is not advertised.
-            if router_aliases.routed_models(
-                router_aliases.candidate_models(listing.aliases[alias_name]), [model]
-            ):
-                aliases[alias_name] = model_name
-            continue
-        try:
-            created = httpx.post(
-                f"{origin}{router_aliases.SELF_SERVICE_PATH}",
-                headers=headers,
-                json={"name": alias_name, "candidate_models": [model_name]},
-                timeout=10,
-            )
-        except httpx.HTTPError:
-            continue
-        if created.status_code == 201:
-            aliases[alias_name] = model_name
-            try:
-                body = created.json()
-            except ValueError:
-                body = None
-            listing.record(
-                body
-                if isinstance(body, dict) and body.get("name") == alias_name
-                else {"name": alias_name, "candidate_models": [model_name]}
-            )
-    return aliases
-
-
 def _cursor_setup_steps(
-    base_url: str,
-    suggested_name: str | None,
-    claude_aliases: dict[str, str] | None = None,
-    *,
-    names: list[str] | None = None,
-    variants: list[str] | None = None,
-    dropped: list[str] | None = None,
+    base_url: str, suggested_name: str | None, names: list[str]
 ) -> list[str]:
     """The fields Cursor actually has, in the order its UI presents them.
 
-    ``names`` lists every model name for a narrowed model list; all models
-    leave the choice to the user, with the Claude alias names spelled out.
-    Either way the model step names the suggested model when it isn't listed
-    yet, since the last step picks it and a fresh Cursor profile has not
-    added it. ``variants`` are effort-variant names to add (a narrowed list
-    already has them), and ``dropped`` ones an earlier setup listed that
-    should go.
+    Router's names are typed in by hand, so the model step spells out every
+    one, the suggested model first.
     """
-    names = list(names) if names else [*sorted(claude_aliases or {}), *(variants or [])]
-    if suggested_name and suggested_name not in names:
-        names = [suggested_name, *names]
-    if names:
-        models = "Add these model names: " + ", ".join(names) + "."
-    else:
-        models = "Add or turn on the Router models you want."
-    if dropped:
-        models += " Remove these if you added them earlier: " + ", ".join(dropped) + "."
+    if suggested_name and suggested_name in names:
+        names = [suggested_name, *(name for name in names if name != suggested_name)]
+    models = (
+        "Add these model names: " + ", ".join(names) + "."
+        if names
+        else "Add or turn on the Router models you want."
+    )
     return [
         f"Open Cursor Settings ({cursor.settings_shortcut()}) > Models > API Keys.",
         'Paste the key into "OpenAI API Key".',
@@ -5562,56 +4736,17 @@ def _cursor_removal_steps() -> list[str]:
         f"Open Cursor Settings ({cursor.settings_shortcut()}) > Models > API Keys.",
         'Turn off "OpenAI API Key", or paste back the OpenAI key you used before.',
         'Turn off "Override OpenAI Base URL", or set back the URL you used before.',
-        "Remove the Router models you added, and turn off any you turned on for "
-        "Router.",
-        "The ramp- model names stay on your Router account (this machine's "
-        "effort variants are removed); remove any you don't "
-        f"want at {_statusline_origin(router_base_url())}/strategies.",
+        "Remove the ramp- models you added, and turn off any you turned on for Router.",
     ]
 
 
-def _cursor_note_lines(
-    models: list[RouterModel],
-    claude_aliases: dict[str, str] | None = None,
-    *,
-    base_url: str | None = None,
-) -> list[str]:
-    lines = [
+def _cursor_note_lines() -> list[str]:
+    return [
         "Cursor sends these requests from its own servers, so your Router key "
         "passes through Cursor, like any API key you add there.",
         "Tab completion and Cursor's own models still run on Cursor.",
+        "Router's models are the ones named ramp-.",
     ]
-    claude_models = [
-        model.metadata.request_name
-        for model in models
-        if model.metadata.request_name.startswith("claude-")
-    ]
-    if not claude_models:
-        # No Claude models in this catalog means no aliases to talk about;
-        # pointing at the dashboard would ask the user to fix nothing.
-        return lines
-    lines.append(
-        "Cursor won't send claude- model names to Router, so Claude models use "
-        "these names:"
-    )
-    aliases = claude_aliases or {}
-    for alias_name, model_name in sorted(aliases.items()):
-        lines.append(f"  {alias_name} -> {model_name}")
-    # Any Claude model left without an advertised alias — the surface was
-    # unreachable, its name was already spent, or creation failed — stays
-    # reachable only through a dashboard-made alias, so say which ones.
-    missing = sorted(name for name in claude_models if name not in aliases.values())
-    if missing:
-        # A custom deployment manages its aliases on its own origin; sending
-        # those users to app.router.com would point at the wrong dashboard.
-        strategies_origin = (
-            _statusline_origin(base_url) if base_url else router_ui_url()
-        )
-        lines.append(
-            f"Create names for these at {strategies_origin}/strategies: "
-            + ", ".join(missing)
-        )
-    return lines
 
 
 def _echo_cursor_guidance(steps: list[str]) -> None:
@@ -5906,6 +5041,53 @@ def _offer_to_quit_cursor(
     return state
 
 
+def _offer_to_quit_cursor_to_restore(ctx: click.Context, fmt: str) -> dict:
+    """Offer to quit an open Cursor so unconfigure can restore its settings.
+
+    Only a person at a supported terminal outside Cursor is asked, and only
+    when setup wrote Cursor's settings. Returns what ``_reopen_cursor`` needs;
+    empty when Cursor was closed already or stays open, and then unconfigure
+    says to quit it.
+    """
+    if (
+        not _cursor_writes_supported()
+        or not _can_prompt(ctx, fmt)
+        or not cursor.has_receipt()
+        or not cursor.running_pids()
+        or cursor.runs_inside_cursor()
+    ):
+        return {}
+    if not click.confirm(
+        "Cursor is open. Restoring its settings needs it quit; it reopens "
+        "with your open files after. Chats still running in Cursor will stop. "
+        "Quit Cursor now?",
+        default=True,
+    ):
+        return {}
+    state = {"reopen": True}
+    # Registered before the quit, so Cursor is reopened however this run ends.
+    ctx.call_on_close(lambda: _reopen_cursor(state))
+    click.echo(
+        "Cursor: quitting. If macOS asks to let your terminal control Cursor, "
+        "click OK. If Cursor asks you to confirm, confirm."
+        if sys.platform == "darwin"
+        else "Cursor: quitting. If Cursor asks you to confirm, confirm."
+    )
+    outcome = cursor.request_quit()
+    if (
+        outcome in _CURSOR_FORCE_QUIT_REASONS
+        and cursor.running_pids() != []
+        and click.confirm(
+            f"{_CURSOR_FORCE_QUIT_REASONS[outcome]} Force quit it? Unsaved changes "
+            "and chats still running in Cursor may be lost.",
+            default=False,
+        )
+    ):
+        click.echo("Cursor: force quitting.")
+        cursor.force_quit()
+    return state
+
+
 def _reopen_cursor(state: dict) -> bool | None:
     """Reopen a Cursor setup quit, once; None when there was nothing to do."""
     if not state.get("reopen"):
@@ -5921,13 +5103,11 @@ def _reopen_cursor(state: dict) -> bool | None:
 def _write_cursor_settings(
     api_key: str,
     base_url: str,
-    models: list[RouterModel],
-    claude_aliases: dict[str, str],
+    plan: _CursorModelPlan,
     *,
     announce: bool = False,
     prompt: bool = True,
     quit_state: dict | None = None,
-    plan: _CursorModelPlan | None = None,
 ) -> tuple[dict | None, dict | None]:
     """Write Cursor's settings: (receipt, None), or (None, why it fell back)."""
     if not _cursor_writes_supported():
@@ -5950,31 +5130,20 @@ def _write_cursor_settings(
     # only macOS asks first.
     if announce and prompt and not state.get("unlocked") and sys.platform == "darwin":
         _echo_cursor_keychain_note()
-    names = cursor.model_names_to_add(
-        [model.metadata.request_name for model in models], claude_aliases
+    legacy_variants = cursor_models.legacy_variants()
+    # What each name 0.2.108 wrote is called in Router's view now. Only the
+    # names its settings receipt says setup added or turned on are setup's to
+    # swap; a variant the user typed in by hand stays theirs.
+    renamed = cursor_models.renamed(
+        plan.models, cursor.legacy_model_names(), legacy_variants
     )
-    if plan is not None:
-        names = plan.cursor_list(claude_aliases)
     try:
-        return (
-            cursor.configure(
-                api_key,
-                base_url,
-                names,
-                prompt=prompt,
-                **(
-                    {
-                        "remove": [*plan.remove, *plan.dropped_variants],
-                        # Variant names reach Cursor by hand too ('ramp
-                        # router cursor'); this machine's receipt owns them.
-                        "remove_owned": plan.dropped_variants,
-                        "model_scope": plan.scope_to_save().to_json(),
-                    }
-                    if plan is not None
-                    else {}
-                ),
-            ),
-            None,
+        written = cursor.configure(
+            api_key,
+            base_url,
+            plan.names,
+            prompt=prompt,
+            model_scope=plan.scope.to_json(),
         )
     except cursor.CursorKeychainError:
         return None, _cursor_keychain_fallback()
@@ -5983,6 +5152,36 @@ def _write_cursor_settings(
             # Cursor was opened again around the write.
             return None, _cursor_running_fallback(pids, quit_outcome)
         return None, _cursor_error_fallback(exc)
+    # Router owns the aliases 0.2.108 recorded there, so only the file goes.
+    cursor_models.clear_legacy_variants()
+    listed = set(plan.names) - set(written.get("builtin_collisions") or [])
+    _report_migration(
+        written, renamed, legacy_variants, listed, {model.id for model in plan.models}
+    )
+    return written, None
+
+
+def _report_migration(
+    written: dict,
+    renamed: dict[str, str],
+    legacy_variants: dict,
+    listed: set[str],
+    offered: set[str],
+) -> None:
+    """Record on ``written`` what a write took over from 0.2.108: the names
+    it swapped for Router's, and the effort variants Router's view has no
+    row for at all (it lists variants on Recommended models only). One the
+    view still offers but this setup leaves out, with efforts off, isn't
+    Router's doing and isn't named."""
+    removed_now = written.get("removed_now", [])
+    written["renamed"] = {
+        old: new for old, new in renamed.items() if old in removed_now and new in listed
+    }
+    written["variants_removed"] = [
+        name
+        for name in legacy_variants
+        if name in removed_now and name not in renamed and name not in offered
+    ]
 
 
 @router_group.group(
@@ -6020,6 +5219,7 @@ def router_cursor(
     no_browser: bool,
     show_key: bool,
     cursor_models_view: str | None = None,
+    cursor_efforts: str | None = None,
     effort_variants: tuple[str, ...] = (),
     no_effort_variants: bool = False,
 ) -> None:
@@ -6040,7 +5240,10 @@ def router_cursor(
     # workspace's probes and the clipboard helper below inherit what this
     # process still carries.
     os.environ.pop(CONFIGURE_KEY_ENV, None)
-    options = _cursor_options(cursor_models_view, effort_variants, no_effort_variants)
+    options = _cursor_options(
+        cursor_models_view, cursor_efforts, effort_variants, no_effort_variants
+    )
+    _echo_retired_cursor_flag(options)
     fmt = resolve_format(ctx.obj["format"], ctx.obj["config_format"])
     # A key an unfinished 'configure cursor' created is handed over here
     # rather than creating another one, to a person reading the steps only:
@@ -6050,10 +5253,9 @@ def router_cursor(
         if api_key is None and fmt != "json" and not ctx.obj["no_input"]
         else None
     )
-    pending_models = None
     if pending_key is not None:
         try:
-            pending_models = _fetch_models(pending_key)
+            _fetch_models(pending_key)
         except RouterKeyRejectedError:
             # Revoked or otherwise unusable: create a new key as usual.
             router_repo.clear_pending_cursor_key()
@@ -6068,7 +5270,6 @@ def router_cursor(
         and not show_key
         and not no_browser
         and not options.given()
-        and not options.variants_given()
         and router_ui.launch(ctx, "connect", clients=("cursor",))
     ):
         return
@@ -6122,58 +5323,36 @@ def router_cursor(
         # back from browser setup or a stored credential.
         raise click.ClickException("Ramp Router did not return an API key.")
     base_url = router_base_url()
-    catalog = pending_models or _fetch_models(
-        api_key, wait_for_key=browser_acquired_key
-    )
-    # Decided, and the flags checked against the catalog, before anything is
-    # bound or created. Nothing here writes Cursor's list, so nothing is
-    # removed and the choice isn't saved.
+    # Read before anything is bound. Nothing here writes Cursor's list, so
+    # the choice isn't saved.
     router_fallback = _router_fallback_model(CURSOR_CLIENT, api_key, base_url)
     try:
         plan = _plan_cursor_models(
             api_key,
             base_url,
-            catalog,
             options,
             scope=scope,
-            router_fallback=router_fallback,
-            ask=(lambda question: question()) if _can_prompt(ctx, fmt) else None,
+            wait_for_key=browser_acquired_key,
         )
     except (click.ClickException, click.Abort) as exc:
-        # A flag Router's catalog refutes, or a cancelled question: a key
+        # A Router without the Cursor view, or a cancelled question: a key
         # this run created is kept for the next Cursor setup.
         if browser_acquired_key:
             _keep_cancelled_cursor_key(
                 base_url, api_key, stopped=isinstance(exc, click.ClickException)
             )
         raise
-    models = plan.models
     router_repo.bind_cursor(base_url, api_key, cursor.user_dir())
     # Reconcile the agent for the binding, as configure does: a Cursor-only
     # machine whose agent was removed with its last setup gets it back.
     router_schedule.install()
-    # Variant deletes first: the alias limit was planned with the room they
-    # free.
-    _apply_cursor_variants(plan)
-    claude_aliases = plan.claude_aliases(
-        _ensure_claude_aliases(api_key, base_url, models, listing=plan.alias_listing)
-    )
-    suggested_name = _cursor_suggested_model(models, router_fallback, claude_aliases)
+    suggested_name = _cursor_suggested_model(plan, router_fallback)
     key_on_clipboard = False if show_key else _copy_to_clipboard(api_key)
     if pending_key is not None and (show_key or key_on_clipboard):
         # Handed over, so it is no longer pending. Kept when it couldn't be,
         # so a rerun with --show-key prints this key instead of a new one.
         router_repo.clear_pending_cursor_key()
-    steps = _cursor_setup_steps(
-        base_url,
-        suggested_name,
-        claude_aliases,
-        names=plan.listed_names(claude_aliases),
-        variants=plan.variant_names(claude_aliases),
-        dropped=plan.dropped_variants,
-    )
-    # Nothing writes Cursor's list here; the steps say what to change.
-    _finalize_cursor_variants(plan)
+    steps = _cursor_setup_steps(base_url, suggested_name, plan.names)
     keys_blocked = cursor.personal_keys_blocked()
     if fmt == "json":
         payload = {
@@ -6181,7 +5360,7 @@ def router_cursor(
             "base_url": base_url,
             **plan.to_json(),
             "suggested_model": suggested_name,
-            "claude_aliases": claude_aliases,
+            "model_names": plan.names,
             "api_key_on_clipboard": key_on_clipboard,
             "instructions": steps,
         }
@@ -6190,7 +5369,6 @@ def router_cursor(
         if show_key:
             payload["api_key"] = api_key
         print_agent_json(payload, pagination=None)
-        _exit_if_cursor_variants_undelivered(ctx, plan, fmt)
         return
     click.echo("Connecting Ramp Router to Cursor")
     if pending_key is not None:
@@ -6212,12 +5390,7 @@ def router_cursor(
     click.echo()
     _echo_cursor_guidance(steps)
     click.echo()
-    show_notice(
-        "NOTE",
-        _cursor_note_lines(models, claude_aliases, base_url=base_url)
-        + _cursor_variant_lines(plan, claude_aliases)
-        + plan.notes,
-    )
+    show_notice("NOTE", _cursor_note_lines() + plan.notes)
     if keys_blocked:
         show_notice("NOTICE", _CURSOR_KEYS_BLOCKED_LINES)
     summary = _fetch_configure_summary(api_key, base_url=base_url)
@@ -6229,198 +5402,33 @@ def router_cursor(
         )
     if hint := _cursor_tagging_hint():
         click.echo(hint)
-    _exit_if_cursor_variants_undelivered(ctx, plan, fmt)
 
 
 @router_cursor.command(
     "prune-variants",
-    help=(
-        "Delete effort-variant aliases (ramp-<model>-<effort>) that setup made "
-        "but this machine's Cursor doesn't list, such as ones left by another "
-        "or a wiped machine."
-    ),
+    hidden=True,
+    help="No longer used: Router owns Cursor's effort variants.",
 )
-@click.option(
-    "--api-key",
-    metavar="KEY",
-    envvar=CONFIGURE_KEY_ENV,
-    help="Ramp Router API key. Defaults to the key Cursor was set up with.",
-)
-@click.option(
-    "--base-url",
-    metavar="URL",
-    callback=_validate_deployment_url,
-    help="Router gateway /v1 URL to prune.",
-)
-@click.option("--yes", is_flag=True, help="Delete without asking.")
+@click.option("--api-key", metavar="KEY", hidden=True)
+@click.option("--base-url", metavar="URL", hidden=True)
+@click.option("--yes", is_flag=True, hidden=True)
 @click.pass_context
 def router_cursor_prune_variants(
     ctx: click.Context, api_key: str | None, base_url: str | None, yes: bool
 ) -> None:
     os.environ.pop(CONFIGURE_KEY_ENV, None)
-    fmt = resolve_format(ctx.obj["format"], ctx.obj["config_format"])
-    api_key = api_key or ctx.obj.get("cursor_api_key")
-    base = base_url or router_base_url()
-    if not api_key:
-        api_key = router_repo.cursor_bound_api_key()
-        bound = router_repo.cursor_bound_upstream()
-        if api_key and bound != router_repo.router_upstream(base):
-            # The saved key belongs to the Router Cursor was set up with; it
-            # is never sent to another one.
-            raise click.UsageError(_prune_other_router_message(bound, base))
-    api_key = api_key.strip() if api_key else None
-    if not api_key:
-        raise click.UsageError(
-            f"Pass --api-key or set {CONFIGURE_KEY_ENV}: no Cursor setup on this "
-            "machine names a Router key."
-        )
-    origin = _router_key_origin(base_url) if base_url else _statusline_origin(base)
-    headers = _router_alias_headers(api_key)
-    listing = router_aliases.list_aliases(origin, headers)
-    if listing is None:
-        raise click.ClickException(
-            "Router's alias list couldn't be read. Check the key and your "
-            "connection, then try again."
-        )
-    if cursor_variants.predates_variants(listing):
-        # A Router without pinned efforts (older, or rolled back): nothing
-        # here can be told apart, so nothing is read as edited or orphaned.
-        if fmt == "json":
-            print_agent_json(
-                {"orphans": [], "deleted": [], "unsupported": True}, pagination=None
-            )
-        else:
-            click.echo(
-                "This Router doesn't support effort variants yet, so nothing was "
-                "pruned."
-            )
-        return
-    receipt = cursor_variants.read_receipt()
-    # This machine's names a dashboard edit took over: left where they are
-    # and said once. They stay in the receipt until setup takes them out of
-    # Cursor's list.
-    edited = cursor_variants.edited_variants(listing, receipt, origin)
-    if edited:
-        cursor_variants.mark_edited(receipt, origin, listing.owner, edited)
-        cursor_variants.write_receipt(receipt)
-        if fmt != "json":
-            for name in edited:
-                click.echo(
-                    f"Left {name} in place: it was edited in the Router dashboard "
-                    "and no longer pins an effort. Delete it at "
-                    f"{origin}/strategies or rename it."
-                )
-    orphans = cursor_variants.orphaned_variants(listing, receipt, origin)
-    rows = [
-        {
-            "name": alias["name"],
-            "candidate_models": router_aliases.candidate_models(alias),
-            "reasoning_effort": alias["reasoning_effort"],
-        }
-        for alias in orphans
-    ]
-    also = {"edited": edited} if edited else {}
-    if not rows:
-        if fmt == "json":
-            print_agent_json({"orphans": [], "deleted": [], **also}, pagination=None)
-        else:
-            click.echo("No effort-variant aliases to prune.")
-        return
-    if fmt != "json":
-        click.echo("Effort-variant aliases this machine's Cursor doesn't list:")
-        width = max(len(row["name"]) for row in rows)
-        for row in rows:
-            click.echo(
-                f"  {row['name'].ljust(width)}  "
-                f"{', '.join(row['candidate_models'])} at {row['reasoning_effort']}"
-            )
-        click.echo(
-            "Another machine's Cursor may still use these; after deleting one, "
-            "that Cursor fails on it until setup runs there again."
-        )
-    if not yes:
-        if not _can_prompt(ctx, fmt):
-            if fmt == "json":
-                print_agent_json(
-                    {"orphans": rows, "deleted": [], "confirm_with": "--yes", **also},
-                    pagination=None,
-                )
-            else:
-                click.echo("Run this again with --yes to delete them.")
-            return
-        confirmed = questionary.confirm(
-            f"Delete {'this alias' if len(rows) == 1 else f'these {len(rows)} aliases'}"
-            " from Router?",
-            default=False,
-            style=_picker_style(),
-        ).ask()
-        if not confirmed:
-            click.echo("Nothing was deleted.")
-            return
-    deleted: list[str] = []
-    kept: list[dict] = []
-    stopped: str | None = None
-    for row in rows:
-        if stopped is not None:
-            kept.append({"name": row["name"], "reason": stopped})
-            continue
-        verdict = cursor_variants.delete_alias(origin, headers, row["name"])
-        if verdict == cursor_variants.DELETED:
-            deleted.append(row["name"])
-            continue
-        reason = {
-            cursor_variants.NOT_SELF_SERVICE: "edited",
-            cursor_variants.REFERENCED: "referenced",
-            cursor_variants.MANAGED: "managed_key",
-            cursor_variants.UNSUPPORTED: "unsupported",
-        }.get(verdict, "failed")
-        if reason in ("managed_key", "unsupported"):
-            # Every other delete would be refused the same way.
-            stopped = reason
-        kept.append({"name": row["name"], "reason": reason})
-    if fmt == "json":
+    message = (
+        "Nothing to prune: Router lists Cursor's effort variants itself and "
+        "cleans up the aliases earlier versions created, so this command no "
+        "longer does anything."
+    )
+    if resolve_format(ctx.obj["format"], ctx.obj["config_format"]) == "json":
+        # The shape scripts parsed before, with nothing in it.
         print_agent_json(
-            {"orphans": rows, "deleted": deleted, "kept": kept, **also},
-            pagination=None,
+            {"orphans": [], "deleted": [], "message": message}, pagination=None
         )
-    else:
-        if deleted:
-            click.echo("Deleted: " + ", ".join(deleted))
-        if stopped == "managed_key":
-            click.echo(cursor_variants.MANAGED_KEY_NOTE)
-        for row in kept:
-            if row["reason"] == "referenced":
-                click.echo(f"{row['name']} stays: a routing profile uses it.")
-        if others := [row["name"] for row in kept if row["reason"] != "referenced"]:
-            click.echo(
-                "Couldn't delete these; remove them at "
-                f"{origin}/strategies: " + ", ".join(others)
-            )
-    if kept:
-        raise SystemExit(1)
-
-
-def _prune_other_router_message(bound: str | None, selected_base: str) -> str:
-    """Why prune won't use the saved key here, and how to point it right."""
-    base = next(
-        (
-            account["base_url"]
-            for account in cursor_variants.read_receipt()["accounts"]
-            if isinstance(account.get("base_url"), str)
-            and router_repo.router_upstream(account["base_url"]) == bound
-        ),
-        None,
-    )
-    fix = (
-        f"run '{_prune_command(base, with_key=False)}'"
-        if base
-        else f"set {ROUTER_BASE_URL_ENV} to that Router's URL"
-    )
-    return (
-        f"Cursor's saved Router key belongs to {bound or 'another Router'}, not "
-        f"{router_repo.router_upstream(selected_base)}, so it isn't sent "
-        f"here. To prune there, {fix}; to prune here, pass --api-key."
-    )
+        return
+    click.echo(message)
 
 
 def _cursor_tagging_hint() -> str | None:
@@ -6635,6 +5643,28 @@ class _SyncConnection:
         return hashlib.sha256(f"{self.base_url}\n{self.api_key}".encode()).hexdigest()
 
 
+@_in_bound_cursor_dir
+def _cursor_sync_connection() -> tuple[str, str] | None:
+    """Cursor's (base URL, key) while setup keeps its model list; never raises."""
+    try:
+        if sys.platform != "darwin" or not cursor.has_receipt():
+            return None
+        credential = router_repo.cursor_bound_credential()
+        return _cursor_connection_for(credential) if credential else None
+    except Exception:
+        return None
+
+
+def _cursor_connection_for(credential: tuple[str, str]) -> tuple[str, str] | None:
+    """(base URL, key) for a binding's (upstream, key), while Cursor still
+    sends to that upstream through the URL setup wrote."""
+    upstream, api_key = credential
+    base_url = cursor.router_base_url()
+    if base_url is None or router_repo.router_upstream(base_url) != upstream:
+        return None
+    return base_url, api_key
+
+
 def _scheduled_sync_connections() -> list[_SyncConnection]:
     """Distinct (base_url, api_key) connections across every configured setup."""
     origins: dict[tuple[str, str], set[str]] = {}
@@ -6685,6 +5715,8 @@ def _scheduled_sync_connections() -> list[_SyncConnection]:
             origins.setdefault((f"{origin}/v1".rstrip("/"), api_key), set())
         except click.ClickException:
             pass
+    if connection := _cursor_sync_connection():
+        origins.setdefault(connection, set())
     return [
         _SyncConnection(url, key, frozenset(found))
         for (url, key), found in origins.items()
@@ -6850,8 +5882,12 @@ def _write_agent_manifest(
         cowork_wait_pids = (
             claude_cowork.claude_pids() if state.get("cowork_pending") else []
         )
+        # The same for a change to Cursor's model list, written only while
+        # Cursor is closed.
+        cursor_pids = cursor.running_pids() if state.get("cursor_pending") else None
+        cursor_wait_pids = cursor_pids or []
         if not connections:
-            # Cursor-only setups have no refreshable receipts. Stay idle until
+            # A Cursor set up by hand has nothing to refresh. Stay idle until
             # a configure clears the manifest, with a daily safety recheck.
             due_at = now + full_seconds
         elif isinstance(retry_after, int | float):
@@ -6859,6 +5895,17 @@ def _write_agent_manifest(
         elif isinstance(last, int | float):
             due_at = last + full_seconds
         else:
+            due_at = now
+        if (
+            cursor_pids == []
+            and not router_schedule.retry_pending(state)
+            and (cursor_digest := _cursor_digest()) is not None
+            and any(connection.digest == cursor_digest for connection in connections)
+            and not _cursor_revoked(state, cursor_digest, now)
+        ):
+            # Cursor closed after this sync looked: no process is left to
+            # watch, so the queued change is due now. Skip when Cursor's own
+            # connection is gone or revoked so the sync does not rerun forever.
             due_at = now
         stored = (
             state.get("versions") if isinstance(state.get("versions"), dict) else {}
@@ -6918,6 +5965,7 @@ def _write_agent_manifest(
                 "due_at": due_at,
                 "unsupported_due_at": unsupported_due_at,
                 "cowork_wait_pids": cowork_wait_pids,
+                "cursor_wait_pids": cursor_wait_pids,
                 "connections": entries,
             }
         )
@@ -6976,6 +6024,8 @@ def _run_scheduled_sync(ctx: click.Context) -> None:
             state = router_schedule.load_state()
             if state.get("cowork_pending"):
                 state = _retry_pending_cowork(state)
+            if state.get("cursor_pending"):
+                state = _retry_pending_cursor(state)
             _scheduled_tick(ctx, connections, state)
             _write_agent_manifest(connections, renew_at)
     except Exception as exc:  # fail-open is this mode's contract
@@ -7122,14 +6172,28 @@ def _scheduled_tick(
         log_failure(f"scheduled refresh failed: {getattr(exc, 'message', exc)!s}")
         refreshed.update(router_schedule.retry_after_failure(updated, now))
         refreshed["retry_connections"] = sorted(skipped_retries | reachable_connections)
-        if state.get("cowork_pending"):
-            refreshed["cowork_pending"] = True  # the retry runs the Cowork pass
+        for key in ("cowork_pending", "cursor_pending"):
+            if state.get(key):
+                refreshed[key] = True  # the retry runs that pass
         router_schedule.save_state(refreshed)
         return
     if not _cowork_refreshed(results):
         # Cowork waits for Claude Desktop to close; acknowledging the
         # version now would leave it stale until the daily refresh.
         refreshed["cowork_pending"] = True
+    if not _cursor_refreshed(results):
+        # Likewise Cursor's list, until Cursor closes; a failed pass also gets
+        # a retry deadline, since a closed Cursor gives the agent no process
+        # to watch.
+        refreshed["cursor_pending"] = True
+        if _cursor_failed(results):
+            refreshed = _retry_cursor_later(refreshed, now, previous=updated)
+    elif state.get("cursor_pending") and not any(
+        result.get("client") == CURSOR_CLIENT for result in results
+    ):
+        # Cursor's connection was skipped this run (its check failed): the
+        # queued change still waits for Cursor to close.
+        refreshed["cursor_pending"] = True
     router_schedule.save_state(refreshed)
     touch_cooldown()
 
@@ -7152,6 +6216,52 @@ def _retry_pending_cowork(state: dict) -> dict:
     ):
         return state
     state = {key: value for key, value in state.items() if key != "cowork_pending"}
+    router_schedule.save_state(state)
+    return state
+
+
+def _queue_cursor_pass() -> None:
+    """Record a Cursor list change for the agent to write; never raises."""
+    try:
+        with sync_lock(wait=router_schedule.REMOVE_WAIT_SECONDS) as acquired:
+            if acquired:
+                state = router_schedule.load_state()
+                if not state.get("cursor_pending"):
+                    router_schedule.save_state({**state, "cursor_pending": True})
+    except Exception as exc:
+        log_failure(f"could not queue Cursor's model list: {exc!r}")
+
+
+def _retry_pending_cursor(state: dict) -> dict:
+    """Write a Cursor list change a scheduled refresh queued, once Cursor is closed."""
+    if cursor.running_pids() != []:
+        return state
+    digest = _cursor_digest()
+    if _cursor_revoked(state, digest, time.time()):
+        return state  # its key is revoked: wait out the revocation cooldown
+    retry = state.get("retry_connections")
+    if (
+        router_schedule.retry_pending(state)
+        and isinstance(retry, list)
+        and digest in retry
+    ):
+        return state  # its last pass failed: wait out the backoff
+    result = _refresh_cursor_models()
+    if result is not None and result.get("pending"):
+        return state  # opened again meanwhile: wait for the next close
+    if result is not None and result.get("error"):
+        # Nothing to watch with Cursor closed: retry on the backoff.
+        state = _retry_cursor_later(state, time.time())
+        router_schedule.save_state(state)
+        return state
+    if result is not None and result.get("model_names_dropped"):
+        log_failure(
+            "Cursor dropped model names after it started: "
+            + ", ".join(result["model_names_dropped"])
+        )
+    # A retry on Cursor's connection stays for the tick: other setups that
+    # share the connection may still need it.
+    state = {key: value for key, value in state.items() if key != "cursor_pending"}
     router_schedule.save_state(state)
     return state
 
@@ -7973,8 +7083,7 @@ def _router_key_request(
         if method == "GET":
             response = httpx.get(url, headers=headers, timeout=10)
         else:
-            send = {"PATCH": httpx.patch, "PUT": httpx.put}[method]
-            response = send(url, headers=headers, json=body, timeout=10)
+            response = httpx.patch(url, headers=headers, json=body, timeout=10)
         response.raise_for_status()
         return response.json()
     except httpx.HTTPStatusError as exc:
@@ -8361,29 +7470,6 @@ def _key_routing_profiles(api_key: str, *, base_url: str | None = None) -> list[
     return profiles
 
 
-def _select_key_routing_profile(
-    api_key: str, name: str, *, base_url: str | None = None
-) -> dict:
-    """Route the calling key by the owner's strategy of that name."""
-    payload = _router_key_request(
-        api_key,
-        "routing-profile",
-        method="PUT",
-        body={"name": name},
-        base_url=base_url,
-        errors={
-            403: _KEY_PROFILES_UNAVAILABLE,
-            404: f"No routing strategy named {name!r} exists anymore. Reload and choose again.",
-            409: "A workspace admin manages this key's routing strategy.",
-        },
-    )
-    if not isinstance(payload, dict):
-        raise click.ClickException(
-            "Ramp Router returned an unexpected strategies response. Please try again."
-        )
-    return payload
-
-
 def _strategy_states(payload: dict) -> dict[str, bool]:
     return {name: payload[field] for name, field in STRATEGY_SETTINGS.items()}
 
@@ -8726,6 +7812,9 @@ def _run_unconfigure(
         if len(clients) == 1
         else "your coding agents"
     )
+    cursor_quit = (
+        _offer_to_quit_cursor_to_restore(ctx, fmt) if CURSOR_CLIENT in clients else {}
+    )
     results = []
     failures = []
     stop_spinner = (
@@ -8742,21 +7831,21 @@ def _run_unconfigure(
                 try:
                     restored = cursor.unconfigure()
                 except cursor.CursorSettingsError as exc:
+                    _reopen_cursor(cursor_quit)
                     failures.append(f"{AGENT_NAMES[item]}: {exc}")
                     continue
-                # Before unbinding: the bound key is the one that made them.
-                variants = _remove_cursor_effort_variants()
+                _reopen_cursor(cursor_quit)
+                # Router owns the aliases 0.2.108 recorded; only the file goes.
+                cursor_models.clear_legacy_variants()
                 router_repo.unbind_cursor()
-                extra = {"effort_variants": variants} if variants else {}
                 if restored:
-                    results.append({"client": item, "removed": True, **extra})
+                    results.append({"client": item, "removed": True})
                     continue
                 results.append(
                     {
                         "client": item,
                         "removed": False,
                         "instructions": _cursor_removal_steps(),
-                        **extra,
                     }
                 )
                 continue
@@ -8874,10 +7963,6 @@ def _run_unconfigure(
             click.echo("Undo it in Cursor:")
             for number, step in enumerate(cursor_result["instructions"], start=1):
                 click.echo(f"  {number}. {step}")
-        for line in _unconfigure_variant_lines(
-            (cursor_result or {}).get("effort_variants") or {}
-        ):
-            click.echo(line)
     if failures:
         raise click.ClickException("Could not unconfigure " + "; ".join(failures))
 
@@ -14887,18 +13972,30 @@ class RouterKeyRejectedError(click.ClickException):
     exit_code = EXIT_AUTH_REQUIRED
 
 
-def _fetch_models(
+class CursorViewUnsupportedError(click.ClickException):
+    """Router answered without its Cursor view, so Cursor is left as it is."""
+
+
+CURSOR_VIEW_UNSUPPORTED = (
+    "This Ramp Router doesn't list Cursor's model names yet, so Cursor was "
+    "left as it is. Router needs updating before Cursor can be set up; try "
+    "again once it is."
+)
+
+
+def _fetch_model_listing(
     api_key: str,
-    claude_code_view: bool = False,
     *,
     gateway_client: str | None = None,
     model_view: str | None = None,
     base_url: str | None = None,
     wait_for_key: bool = False,
-) -> list[RouterModel]:
-    if claude_code_view and gateway_client is not None:
-        raise ValueError("Choose one Router client projection.")
-    requested_client = "claude-code" if claude_code_view else gateway_client
+) -> object:
+    """Router's ``GET /v1/models`` answer, as parsed JSON.
+
+    ``gateway_client`` asks for the projection whose ids that client accepts,
+    and ``model_view`` for Router's recommended (compact) or full list.
+    """
     try:
         for retry in range(len(NEW_KEY_RETRY_DELAYS) + 1):
             response = httpx.get(
@@ -14906,10 +14003,9 @@ def _fetch_models(
                 headers={
                     "Authorization": f"Bearer {api_key}",
                     **_router_telemetry_headers(),
-                    # Ask for the projection whose ids the named client accepts.
                     **(
-                        {GATEWAY_CLIENT_HEADER: requested_client}
-                        if requested_client is not None
+                        {GATEWAY_CLIENT_HEADER: gateway_client}
+                        if gateway_client is not None
                         else {}
                     ),
                     **(
@@ -14929,7 +14025,7 @@ def _fetch_models(
                 continue
             break
         response.raise_for_status()
-        payload = response.json()
+        return response.json()
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code in (401, 403):
             raise RouterKeyRejectedError(
@@ -14945,6 +14041,51 @@ def _fetch_models(
             "We couldn't reach Ramp Router. Check your connection and try again."
         ) from None
 
+
+def _fetch_cursor_models(
+    api_key: str,
+    *,
+    view: str,
+    base_url: str | None = None,
+    wait_for_key: bool = False,
+) -> list[cursor_models.CursorModel]:
+    """Router's Cursor view: the exact names Cursor lists, in Router's order.
+
+    Raises CursorViewUnsupportedError when Router answers without it; setup
+    never falls back to forming names itself.
+    """
+    payload = _fetch_model_listing(
+        api_key,
+        gateway_client=cursor_models.GATEWAY_CLIENT,
+        model_view=view,
+        base_url=base_url,
+        wait_for_key=wait_for_key,
+    )
+    models = cursor_models.parse_view(payload)
+    if models is None:
+        raise CursorViewUnsupportedError(CURSOR_VIEW_UNSUPPORTED)
+    return models
+
+
+def _fetch_models(
+    api_key: str,
+    claude_code_view: bool = False,
+    *,
+    gateway_client: str | None = None,
+    model_view: str | None = None,
+    base_url: str | None = None,
+    wait_for_key: bool = False,
+) -> list[RouterModel]:
+    if claude_code_view and gateway_client is not None:
+        raise ValueError("Choose one Router client projection.")
+    requested_client = "claude-code" if claude_code_view else gateway_client
+    payload = _fetch_model_listing(
+        api_key,
+        gateway_client=requested_client,
+        model_view=model_view,
+        base_url=base_url,
+        wait_for_key=wait_for_key,
+    )
     models = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(models, list):
         raise click.ClickException(
@@ -14964,50 +14105,13 @@ def _fetch_models(
             continue
         discovered[identifier] = RouterModel(
             id=identifier,
-            metadata=_with_router_alias(
-                _model_metadata(model.get("router"), identifier),
-                model.get("router_alias"),
-            ),
+            metadata=_model_metadata(model.get("router"), identifier),
             created=_created(model.get("created")),
             pricing=_pricing(model.get("router")),
         )
     if not discovered:
         raise click.ClickException("No models are available for this Ramp Router key.")
     return list(discovered.values())
-
-
-def _with_router_alias(
-    metadata: RouterModelMetadata, alias: object
-) -> RouterModelMetadata:
-    """Mark a caller alias row: its candidates' models, and any pinned effort."""
-    if not isinstance(alias, dict):
-        return metadata
-    candidates = alias.get("candidates")
-    if not isinstance(candidates, list):
-        candidates = []
-    names: list[str] = []
-    for candidate in candidates:
-        if not isinstance(candidate, dict):
-            continue
-        model, provider, provider_model = (
-            value if isinstance(value, str) else ""
-            for value in (
-                candidate.get("model"),
-                candidate.get("provider"),
-                candidate.get("provider_model"),
-            )
-        )
-        if model:
-            names.append(model)
-        if provider and provider_model:
-            names.append(f"{provider}:{provider_model}")
-    names = list(dict.fromkeys(names))
-    pinned = alias.get("reasoning_effort")
-    return dataclass_replace(
-        metadata,
-        alias_candidates=tuple(names),
-        pinned_effort=pinned if isinstance(pinned, str) else "",
-    )
 
 
 def _pricing(metadata: object) -> tuple[str | None, str | None, str | None]:

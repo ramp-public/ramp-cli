@@ -50,6 +50,16 @@ def _key_create(repo, bin_dir, *options):
     )
 
 
+def test_key_create_no_longer_accepts_a_routing_profile(app):
+    repo, bin_dir, calls = app
+
+    result = _key_create(repo, bin_dir, "--routing-profile", "Cheap")
+
+    assert result.returncode == 2
+    assert "--routing-profile" in result.stderr
+    assert not calls.exists()
+
+
 def test_key_create_refuses_a_tracked_env_file_before_creating_a_key(app):
     repo, bin_dir, calls = app
     (repo / ".env").write_text("EXISTING=1\n")

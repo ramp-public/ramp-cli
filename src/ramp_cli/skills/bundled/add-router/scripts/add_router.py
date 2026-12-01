@@ -792,8 +792,6 @@ def cmd_key_create(a) -> int:
         a.name,
         "--show-key",
     ]
-    if a.routing_profile:
-        cmd += ["--routing-profile", a.routing_profile]
     if a.dry_run:
         cmd.append("--dry-run")
     r = subprocess.run(cmd, capture_output=True, text=True)
@@ -994,7 +992,6 @@ def main() -> int:
     p.add_argument("--name", required=True, help="<app>-<env>, 1-32 chars")
     p.add_argument("--env-file", default=".env")
     p.add_argument("--var", default=DEFAULT_VAR)
-    p.add_argument("--routing-profile", help="routing profile (workload) name or ID")
     p.add_argument("--add-gitignore", action="store_true")
     p.add_argument("--force", action="store_true", help="replace an existing value")
     p.add_argument("--dry-run", action="store_true")

@@ -45,6 +45,45 @@ impl ChangeRetries {
         self.attempts.remove(key);
     }
 }
+/// Seconds before a close-triggered pass runs again for the same processes. A
+/// pass that ran rewrites the manifest without them, so they are still listed
+/// only when it never ran (another sync held the lock, say).
+const WAIT_RETRY_SECONDS: f64 = 60.0;
+
+/// When a close-triggered pass last ran for each process set.
+#[derive(Default)]
+struct WaitPasses {
+    ran: HashMap<(&'static str, Vec<i32>), f64>,
+}
+
+impl WaitPasses {
+    fn due(&self, key: &'static str, wait: &[i32], t: f64) -> bool {
+        self.ran.get(&(key, wait.to_vec())).is_none_or(|at| t - at >= WAIT_RETRY_SECONDS)
+    }
+
+    fn should_run(&mut self, key: &'static str, wait: Vec<i32>, t: f64) -> bool {
+        if !self.due(key, &wait, t) {
+            return false;
+        }
+        self.ran.insert((key, wait), t);
+        true
+    }
+}
+
+/// Passes that wait for an app to close: the manifest's process list, and the refresh reason.
+const WAITS: [(&str, &str); 2] = [("cowork_wait_pids", "cowork"), ("cursor_wait_pids", "cursor")];
+/// How often, in seconds, a waiting pass looks at its app's processes.
+const WAIT_POLL: f64 = 5.0;
+
+fn wait_pids(manifest: &Value, key: &str) -> Vec<i32> {
+    manifest.get(key).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_i64).filter_map(|p| i32::try_from(p).ok()).filter(|&p| p > 0).collect()
+}
+
+/// Whether every recorded process has exited.
+fn all_gone(pids: &[i32]) -> bool {
+    !pids.is_empty() && pids.iter().all(|&p| process_gone(p))
+}
+
 /// Activity checks: a new session at most this often, any model request at most every ACTIVE.
 const NEW_SESSION_MIN_GAP: f64 = 30.0;
 const ACTIVE_MIN_GAP: f64 = 120.0;
@@ -83,6 +122,9 @@ pub struct Scheduler {
     changes: Mutex<ChangeRetries>,
     sessions: Mutex<HashSet<String>>,
     wake: tokio::sync::Notify,
+    /// Process sets a waiting pass ran for, so one that fails runs again only
+    /// if its sync never ran, not every poll.
+    acted: Mutex<WaitPasses>,
 }
 
 fn now() -> f64 {
@@ -109,6 +151,7 @@ impl Scheduler {
             changes: Mutex::new(ChangeRetries::default()),
             sessions: Mutex::new(HashSet::new()),
             wake: tokio::sync::Notify::new(),
+            acted: Mutex::new(WaitPasses::default()),
         })
     }
 
@@ -129,13 +172,17 @@ impl Scheduler {
     }
 
     /// Runs forever: a check at start, then whenever the interval has passed on the wall clock
-    /// (so a machine that slept checks as soon as it wakes), or activity asks for one.
+    /// (so a machine that slept checks as soon as it wakes), or activity asks for one. While a
+    /// pass waits for an app to close, its processes are looked at every WAIT_POLL seconds.
     pub async fn run(self: Arc<Self>) {
         loop {
-            let due = now() - *self.last_check.lock().unwrap() >= self.cfg.interval.as_secs_f64();
+            let since = now() - *self.last_check.lock().unwrap();
+            let waiting = self.waiting();
+            let due = since >= self.cfg.interval.as_secs_f64() || (waiting == Some(true) && since >= WAIT_POLL);
+            let pause = if due { 0 } else if waiting.is_some() { WAIT_POLL as u64 } else { 60 };
             let woken = tokio::select! {
                 _ = self.wake.notified() => true,
-                _ = tokio::time::sleep(Duration::from_secs(if due { 0 } else { 60 })) => false,
+                _ = tokio::time::sleep(Duration::from_secs(pause)) => false,
             };
             if due || woken {
                 self.clone().check_and_refresh().await;
@@ -155,6 +202,21 @@ impl Scheduler {
         self.checking.store(false, Ordering::Release);
     }
 
+    /// None when no pass waits for an app to close; else whether one's processes are all gone.
+    fn waiting(&self) -> Option<bool> {
+        let manifest = std::fs::read(&self.cfg.manifest).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())?;
+        let mut waiting = None;
+        let t = now();
+        for (key, _) in WAITS {
+            let wait = wait_pids(&manifest, key);
+            if !wait.is_empty() {
+                let ready = all_gone(&wait) && self.acted.lock().unwrap().due(key, &wait, t);
+                waiting = Some(waiting == Some(true) || ready);
+            }
+        }
+        waiting
+    }
+
     pub async fn decide(&self) -> Decision {
         if self.cfg.opt_out.exists() {
             return Decision::Skipped("opted_out");
@@ -168,11 +230,15 @@ impl Scheduler {
             None => return Decision::Refresh("no_manifest"),
         };
         let t = now();
-        // A Cowork pass waits for Claude Desktop to close: run it once every
-        // process ramp recorded is gone (signal 0 only checks it exists).
-        let wait: Vec<i32> = manifest.get("cowork_wait_pids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_i64).filter_map(|p| i32::try_from(p).ok()).filter(|&p| p > 0).collect();
-        if !wait.is_empty() && wait.iter().all(|&p| process_gone(p)) {
-            return Decision::Refresh("cowork");
+        // A Cowork pass waits for Claude Desktop to close, and a change to
+        // Cursor's model list for Cursor to close: run it once every process
+        // ramp recorded is gone, once per set of processes unless its sync
+        // never ran.
+        for (key, reason) in WAITS {
+            let wait = wait_pids(&manifest, key);
+            if all_gone(&wait) && self.acted.lock().unwrap().should_run(key, wait, t) {
+                return Decision::Refresh(reason);
+            }
         }
         if manifest.get("due_at").and_then(Value::as_f64).is_none_or(|d| t >= d) {
             return Decision::Refresh("due");
@@ -506,6 +572,16 @@ mod tests {
         // Suppressed checks must not slide the next retry forward forever.
         assert!(!changes.should_refresh("sync".into(), "v2".into(), t + 2.0 * CHANGE_RETRY_SECONDS - 1.0));
         assert!(changes.should_refresh("sync".into(), "v2".into(), t + 2.0 * CHANGE_RETRY_SECONDS));
+    }
+
+    #[test]
+    fn a_close_triggered_pass_runs_again_only_if_its_processes_stay_listed() {
+        let mut passes = WaitPasses::default();
+        assert!(passes.should_run("cursor_wait_pids", vec![7], 100.0));
+        assert!(!passes.should_run("cursor_wait_pids", vec![7], 100.0 + WAIT_RETRY_SECONDS - 1.0));
+        // Still listed after the retry window: the sync never ran, so run it.
+        assert!(passes.should_run("cursor_wait_pids", vec![7], 100.0 + WAIT_RETRY_SECONDS));
+        assert!(passes.should_run("cowork_wait_pids", vec![7], 101.0));
     }
 
     #[test]

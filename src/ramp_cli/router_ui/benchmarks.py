@@ -38,6 +38,7 @@ class BenchmarkFields(Vertical):
         self.ready = False
 
     async def configure(self, catalog: dict, selections: list[dict]):
+        page = self.screen
         self.limit = catalog.get("max_selections", 3)
         self.catalog = catalog.get("data") or []
         choices = [(Text(safe_text(b["name"])), b["id"]) for b in self.catalog]
@@ -62,6 +63,9 @@ class BenchmarkFields(Vertical):
             ),
             Static("", id="benchmark-total", markup=False),
         )
+        # A page left mid-mount loses these rows before its unmount cancels us.
+        if not self.app.live(page):
+            return
         self.populate(selections)
         self.ready = True
 

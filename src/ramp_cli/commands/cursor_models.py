@@ -1,37 +1,44 @@
-"""Which Router models Cursor setup lists.
+"""Router's Cursor view: the model names Cursor setup writes.
 
-Cursor gets Router's recommended (compact) list or every model.
+Router computes every Cursor name (``ramp-opus-5-5``, ``ramp-gpt-6-1-sol``,
+``ramp-opus-5-5-xhigh``) and serves them from ``GET /v1/models`` with
+``X-Gateway-Client: cursor``; setup copies the ids and never forms one.
+The choice saved for later runs is which list (Router's recommended list or
+every model) and whether the effort variants come too.
 
-Router also lists the caller's own aliases as rows. An alias isn't a model:
-a base ``ramp-*`` alias row is the Claude model it was made for, a pinned
-effort variant is left to the effort-variant setup, and any other alias
-follows the catalog rows its candidates name for the recommended list.
-Counts never include alias rows.
-
-This module holds the choice and the filtering; the prompts and the command
-output live with the commands in ``router.py``.
+This module holds the choice, reads the view, and reads what an older
+setup left behind; the prompts and output live with the commands in
+``router.py``.
 """
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable
 from dataclasses import dataclass
+from pathlib import Path
 
-from ramp_cli.commands import router_aliases
-from ramp_cli.commands.router_aliases import base_alias_name
+from ramp_cli.config.settings import config_dir
 
+GATEWAY_CLIENT = "cursor"
 VIEW_COMPACT = "compact"
 VIEW_ALL = "all"
+EFFORTS_ON = "on"
+EFFORTS_OFF = "off"
+# Where ramp-cli 0.2.108 kept the effort-variant aliases it created.
+LEGACY_VARIANTS_FILENAME = "router-cursor-variants.json"
 
 
 @dataclass(frozen=True)
 class ModelScope:
-    """Which catalog models Cursor lists: the recommended list, or all."""
+    """Which models Cursor lists: Router's recommended list or all, and
+    whether each model's effort variants come with it."""
 
     view: str = VIEW_ALL
+    efforts: bool = False
 
     def to_json(self) -> dict:
-        return {"view": self.view}
+        return {"view": self.view, "efforts": self.efforts}
 
     @classmethod
     def from_json(cls, raw: object) -> ModelScope | None:
@@ -40,7 +47,7 @@ class ModelScope:
             VIEW_ALL,
         ):
             return None
-        return cls(view=raw["view"])
+        return cls(view=raw["view"], efforts=raw.get("efforts") is True)
 
     def describe(self) -> str:
         if self.view == VIEW_COMPACT:
@@ -48,93 +55,143 @@ class ModelScope:
         return "all available models"
 
 
-def is_alias(model) -> bool:
-    """Whether ``model`` is one of the caller's alias rows."""
-    return model.metadata.alias_candidates is not None
+@dataclass(frozen=True)
+class CursorModel:
+    """One row of Router's Cursor view."""
+
+    # The exact name Cursor lists.
+    id: str
+    base_model: str
+    # The effort a variant pins; "" for a base model.
+    reasoning_effort: str = ""
+    # The id of the base model a variant pins an effort on; "" for a model.
+    variant_of: str = ""
+    recommended: bool = False
+    display_name: str = ""
+
+    @property
+    def is_variant(self) -> bool:
+        return bool(self.variant_of)
 
 
-def models_only(models: Iterable) -> list:
-    return [model for model in models if not is_alias(model)]
+def parse_view(payload: object) -> list[CursorModel] | None:
+    """Router's Cursor view, or None when the response isn't one.
 
-
-def alias_targets(alias, models: Iterable) -> list:
-    """The catalog rows an alias's candidates name."""
-    return router_aliases.routed_models(
-        alias.metadata.alias_candidates or (), models_only(models)
-    )
-
-
-def base_aliases(catalog: list) -> dict[str, str]:
-    """The base ``ramp-*`` alias rows in Router's listing, mapped to the
-    Claude model each one routes: ``{"ramp-opus-5-5": "claude-opus-5-5"}``.
-
-    A row counts only when its name is the Claude model's ``ramp-`` name and
-    every candidate routes that model. An alias the user gave such a name
-    but pointed elsewhere stays an alias of its own.
+    Every row of the view carries ``router.cursor``. A Router that predates
+    the view answers with its usual listing instead, so any row without it
+    means the view isn't served, and nothing may be written from it.
     """
-    models = models_only(catalog)
-    found: dict[str, str] = {}
-    for alias in catalog:
-        candidates = alias.metadata.alias_candidates
-        if not candidates or router_aliases.is_variant(alias):
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or not rows:
+        return None
+    models: list[CursorModel] = []
+    for row in rows:
+        router = row.get("router") if isinstance(row, dict) else None
+        meta = router.get("cursor") if isinstance(router, dict) else None
+        identifier = row.get("id") if isinstance(row, dict) else None
+        if not isinstance(meta, dict) or not isinstance(identifier, str):
+            return None
+        identifier = identifier.strip()
+        if not identifier:
+            return None
+        models.append(
+            CursorModel(
+                id=identifier,
+                base_model=_text(meta.get("base_model")),
+                reasoning_effort=_text(meta.get("reasoning_effort")),
+                variant_of=_text(meta.get("variant_of")),
+                recommended=meta.get("recommended") is True,
+                display_name=_text(router.get("display_name")),
+            )
+        )
+    return models
+
+
+def _text(value: object) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def names(models: Iterable[CursorModel], efforts: bool) -> list[str]:
+    """The names Cursor lists, in Router's order, each variant right after
+    its model; variants only when ``efforts`` is on."""
+    rows = list(models)
+    bases = [model for model in rows if not model.is_variant]
+    variants: dict[str, list[str]] = {}
+    for model in rows:
+        if model.is_variant and efforts:
+            variants.setdefault(model.variant_of, []).append(model.id)
+    listed: list[str] = []
+    for model in bases:
+        for name in (model.id, *variants.pop(model.id, [])):
+            if name not in listed:
+                listed.append(name)
+    # A variant whose model the view left out still pins a model Router serves.
+    for leftover in variants.values():
+        listed.extend(name for name in leftover if name not in listed)
+    return listed
+
+
+# === What ramp-cli 0.2.108 left behind ===
+
+
+def legacy_variants_path() -> Path:
+    return config_dir() / LEGACY_VARIANTS_FILENAME
+
+
+def legacy_variants() -> dict[str, tuple[str, str]]:
+    """The effort variants 0.2.108 recorded as listed in Cursor:
+    ``{name: (model, effort)}``, from its own receipt."""
+    try:
+        receipt = json.loads(legacy_variants_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    accounts = receipt.get("accounts") if isinstance(receipt, dict) else None
+    found: dict[str, tuple[str, str]] = {}
+    for account in accounts if isinstance(accounts, list) else []:
+        if not isinstance(account, dict) or account.get("in_cursor") is False:
             continue
-        for model in models:
-            name = base_alias_name(model.metadata.request_name)
-            if name in (alias.id, alias.metadata.request_name) and all(
-                router_aliases.candidate_routes_model(candidate, model)
-                for candidate in candidates
-            ):
-                found[alias.id] = model.metadata.request_name
-                break
+        variants = account.get("variants")
+        for name, entry in (variants if isinstance(variants, dict) else {}).items():
+            if not isinstance(entry, dict) or entry.get("in_cursor") is False:
+                continue
+            found[name] = (_text(entry.get("model")), _text(entry.get("effort")))
     return found
 
 
-def prepare(catalog: list) -> tuple[list, list[str]]:
-    """(the rows Cursor's list draws from, alias names it must leave alone).
+def legacy_variant_names() -> set[str]:
+    return set(legacy_variants())
 
-    Drops base ``ramp-*`` alias rows (``base_aliases``), since their Claude
-    row already lists that name, and pinned effort variants, which stay
-    where they are.
+
+def renamed(
+    models: Iterable[CursorModel],
+    old_names: Iterable[str],
+    variants: dict[str, tuple[str, str]],
+) -> dict[str, str]:
+    """Each name an older setup wrote, mapped to the view's id for the same
+    model and effort; names the view lists as they are, or not at all, are
+    left out.
+
+    The match is by the view's ``base_model`` and ``reasoning_effort``, never
+    by spelling: 0.2.108 wrote ``ramp-gpt-5.6-sol-high`` where the view lists
+    ``ramp-gpt-5-6-sol-high``. A variant's model and effort come from 0.2.108's
+    variants receipt; any other name it wrote raw is the model itself.
     """
-    namesakes = base_aliases(catalog)
-    rows: list = []
-    untouched: list[str] = []
-    for model in catalog:
-        if not is_alias(model):
-            rows.append(model)
-        elif router_aliases.is_variant(model):
-            untouched.append(model.id)
-        elif model.id not in namesakes:
-            rows.append(model)
-    return rows, untouched
+    rows = list(models)
+    ids = {model.id for model in rows}
+    by_key = {(model.base_model, model.reasoning_effort): model.id for model in rows}
+    mapped: dict[str, str] = {}
+    for name in old_names:
+        if name in ids:
+            continue
+        target = by_key.get(variants.get(name) or (name, ""))
+        if target is not None:
+            mapped[name] = target
+    return mapped
 
 
-def in_scope(models: list, scope: ModelScope, compact_ids: set[str] | None) -> list:
-    """The catalog models ``scope`` keeps, in catalog order."""
-    if scope.view != VIEW_COMPACT or compact_ids is None:
-        return list(models)
-    return [
-        model
-        for model in models
-        if model.id in compact_ids
-        or (
-            is_alias(model)
-            and any(target.id in compact_ids for target in alias_targets(model, models))
-        )
-    ]
-
-
-def cursor_names(models: Iterable) -> list[str]:
-    """Every name Cursor lists for ``models``, in catalog order.
-
-    A Claude model counts under its ``ramp-*`` name whether or not Router
-    has that alias yet, so a run that couldn't create it never takes the
-    name back out of Cursor.
-    """
-    names: list[str] = []
-    for model in models:
-        request_name = model.metadata.request_name
-        name = base_alias_name(request_name) or request_name
-        if name and name not in names:
-            names.append(name)
-    return names
+def clear_legacy_variants() -> None:
+    """Forget 0.2.108's variant receipt; Router owns those aliases now."""
+    try:
+        legacy_variants_path().unlink(missing_ok=True)
+    except OSError:
+        pass

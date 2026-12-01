@@ -5,9 +5,8 @@ import asyncio
 
 import click
 import pytest
-from textual.widgets import Button, DataTable, OptionList, SelectionList
+from textual.widgets import Button, DataTable, OptionList
 
-from ramp_cli.commands.router_user_strategies import ProfileDraft
 from ramp_cli.router_ui import service as service_module
 from ramp_cli.router_ui.app import (
     CellMenu,
@@ -16,12 +15,10 @@ from ramp_cli.router_ui.app import (
     KeysPage,
     RouterApp,
     SecretPage,
-    StrategiesPage,
 )
 from ramp_cli.router_ui.service import RouterService, key_restriction
 from tests.test_router_harness_cells import open_cells as open_harness_cells
 from tests.test_router_key_cells import open_cell
-from tests.test_router_strategy_cells import open_cells as open_strategy_cells
 from tests.test_router_ui import FakeService, settle
 
 
@@ -45,7 +42,6 @@ def locked(reason: str) -> dict:
     ("key", "action", "reason"),
     [
         (MANAGED, "rename", "issued by your organization's admin"),
-        (MANAGED, "set-strategy", "issued by your organization's admin"),
         (locked("member_budget"), "unlock", "organization budget is used up"),
         (locked("workspace_admin_suspended"), "unlock", "suspended by your"),
         (locked("business_access_revoked"), "unlock", "no longer have access"),
@@ -87,31 +83,6 @@ def test_service_refuses_owner_mutations_on_admin_issued_keys(monkeypatch):
     with pytest.raises(click.ClickException, match="organization's admin"):
         service.delete_key("key-1")
     assert sent == []
-
-
-def test_strategy_edits_never_move_admin_issued_keys(monkeypatch):
-    service = RouterService.__new__(RouterService)
-    service.invalidate = lambda: None
-    service.profiles = lambda: [
-        {"id": "default", "is_default": True},
-        {"id": "cheap", "assigned_api_key_ids": ["key-1"]},
-    ]
-    service.keys = lambda: [MANAGED, {"id": "key-2", "name": "Mine"}]
-    for name in ("save_draft", "delete_profile"):
-        monkeypatch.setattr(
-            service_module,
-            name,
-            lambda *args: pytest.fail("nothing is sent when a managed key moves"),
-        )
-    # Saving a strategy that takes the key, before any write...
-    draft = ProfileDraft.new()
-    draft.name = "Cheap"
-    draft.keys = {"key-1", "key-2"}
-    with pytest.raises(click.BadParameter, match="organization's admin"):
-        RouterService.save_profile.__wrapped__(service, draft)
-    # ...and deleting one that holds it, which moves it to the default.
-    with pytest.raises(click.BadParameter, match="Ask your admin to move it"):
-        RouterService.delete_profile.__wrapped__(service, "cheap")
 
 
 def grants_service(pages, claimed=None):
@@ -211,14 +182,14 @@ def test_key_cells_skip_what_cant_be_changed():
             # or the creation date.
             await pilot.press(*["right"] * 6)
             assert table.cursor_coordinate.column == 3
-            # An organization key you can't cap stops at its routing profile.
+            # An organization key you can't cap stops at its status.
             await pilot.press("down", *["right"] * 6)
-            assert table.cursor_coordinate == (1, 2)
+            assert table.cursor_coordinate == (1, 1)
 
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("column", [0, 1, 2])
+@pytest.mark.parametrize("column", [0, 1])
 def test_admin_issued_key_cells_explain_instead_of_offering_changes(column):
     async def run():
         service = managed_service()
@@ -240,7 +211,7 @@ def test_key_page_disables_actions_on_an_admin_issued_key():
             await settle(app, pilot)
             app.screen.open_entry("key-1")
             await settle(app, pilot)
-            for button in ("#rename", "#assignment", "#lock"):
+            for button in ("#rename", "#lock"):
                 assert app.screen.query_one(button, Button).disabled
             assert "issued by your organization's admin" in status(app.screen)
 
@@ -428,32 +399,6 @@ def test_a_failed_reread_still_shows_why_the_claim_failed():
             await pilot.press("enter")
             await settle(app, pilot)
             assert "may have gone through" in status(app.screen)
-
-    asyncio.run(run())
-
-
-def test_strategy_checklist_keeps_admin_issued_keys_where_they_are():
-    async def run():
-        service = FakeService()
-        service.key_rows.append({**MANAGED, "id": "key-2"})
-        app = RouterApp(service, page="strategies")
-        async with app.run_test(size=(120, 32)) as pilot:
-            await settle(app, pilot)
-            await open_strategy_cells(app, pilot, column=4)
-            # The non-default strategy, so only the managed key is locked.
-            await pilot.press("down")
-            await pilot.press("enter")
-            await settle(app, pilot)
-            checklist = app.screen.query_one(SelectionList)
-            options = [
-                checklist.get_option_at_index(i) for i in range(checklist.option_count)
-            ]
-            assert [option.disabled for option in options] == [False, True]
-            assert "Set by your admin" in str(options[1].prompt)
-            await pilot.press("escape")
-            await settle(app, pilot)
-            assert isinstance(app.screen, StrategiesPage)
-            assert not service.calls
 
     asyncio.run(run())
 

@@ -233,6 +233,10 @@ class ProfilePage(FormPage):
             await self.query_one(BenchmarkFields).configure(
                 options.get("benchmarks") or {}, self.saved_benchmarks()
             )
+            # Leaving mid-load removes this page's widgets before its unmount
+            # cancels this worker.
+            if not self.router_app.live(self):
+                return
         self.update_visibility()
         self.remember()
         self.initial = dict(self.values())

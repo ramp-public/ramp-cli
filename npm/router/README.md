@@ -44,11 +44,10 @@ router --agent --no-input configure codex  # key from RAMP_ROUTER_CONFIGURE_API_
 
 ## Manage Router API Keys & Strategies
 
-Run `router login`, then `router keys` to select a key, inspect its usage, rename it, choose a routing strategy, or lock/unlock it:
+Run `router login`, then `router keys` to select a key, inspect its usage, rename it, or lock/unlock it:
 
 ```bash
 router keys rename KEY_ID --name "Coding"
-router keys set-strategy KEY_ID --routing-profile "Cheap"
 router keys lock KEY_ID
 router keys unlock KEY_ID
 ```

@@ -940,34 +940,10 @@ def test_key_picker_back_navigation_returns_to_list_and_exits_cleanly(monkeypatc
     assert detail_calls == ["/client/usage/dashboard"]
 
 
-_PROFILES = [
-    {
-        "id": "11111111-1111-1111-1111-111111111111",
-        "name": "Account default",
-        "is_default": True,
-        "cost_efficient_routing_enabled": False,
-        "switchyard_routing_enabled": False,
-        "auto_routing_enabled": None,
-    },
-    {
-        "id": "22222222-2222-2222-2222-222222222222",
-        "name": "Cheap",
-        "is_default": False,
-        "cost_efficient_routing_enabled": True,
-        "switchyard_routing_enabled": False,
-        "auto_routing_enabled": True,
-    },
-]
-
-
-def _create_client(monkeypatch, profiles=_PROFILES, clipboard=True):
+def _create_client(monkeypatch, clipboard=True):
     posts = []
 
     def get(self, path, **kwargs):
-        if path == "/client/routing-profiles":
-            if profiles is None:
-                raise ApiError(403, '{"error":{"code":"routing_profiles_unavailable"}}')
-            return {"data": profiles}
         if path == "/client/api-keys":
             return {"data": [], "has_more": False}
         raise AssertionError(path)
@@ -989,39 +965,28 @@ def _create_client(monkeypatch, profiles=_PROFILES, clipboard=True):
     return posts
 
 
-def test_create_key_uses_named_profile_and_keeps_secret_off_screen(monkeypatch):
+def test_create_key_sends_only_its_name_and_keeps_secret_off_screen(monkeypatch):
     posts = _create_client(monkeypatch)
     result = CliRunner().invoke(
-        cli,
-        [
-            "--human",
-            "router",
-            "keys",
-            "create",
-            "--name",
-            " Coding ",
-            "--routing-profile",
-            "cheap",
-        ],
+        cli, ["--human", "router", "keys", "create", "--name", " Coding "]
     )
     assert result.exit_code == 0, result.output
     path, body, idempotency_key = posts[0]
     assert path == "/client/api-keys"
-    assert body == {"name": "Coding", "routing_profile_id": _PROFILES[1]["id"]}
+    assert body == {"name": "Coding"}
     assert idempotency_key
-    assert "Routing strategy: Cheap" in result.output
+    assert "Routing strategy" not in result.output
     assert "on the clipboard" in result.output and "sk-secret" not in result.output
 
 
-def test_create_key_outside_profile_rollout_uses_account_strategies(monkeypatch):
-    posts = _create_client(monkeypatch, profiles=None)
+def test_create_key_no_longer_takes_a_routing_profile(monkeypatch):
+    posts = _create_client(monkeypatch)
     result = CliRunner().invoke(
         cli, ["--agent", "router", "keys", "create", "--name", "Coding"]
     )
     assert result.exit_code == 0, result.output
-    assert posts[0][1] == {"name": "Coding"}
     data = json.loads(result.output)["data"][0]
-    assert data["routing_strategy"] == "Account defaults"
+    assert "routing_strategy" not in data
     assert data["api_key_on_clipboard"] is True and "secret" not in data
 
     rejected = CliRunner().invoke(
@@ -1037,7 +1002,7 @@ def test_create_key_outside_profile_rollout_uses_account_strategies(monkeypatch)
             "Cheap",
         ],
     )
-    assert rejected.exit_code != 0 and "aren't available" in rejected.output
+    assert rejected.exit_code == 2 and "No such option" in rejected.output
     assert len(posts) == 1
 
 
@@ -1068,27 +1033,16 @@ def test_create_key_dry_run_sends_nothing(monkeypatch):
     posts = _create_client(monkeypatch)
     result = CliRunner().invoke(
         cli,
-        [
-            "--agent",
-            "router",
-            "keys",
-            "create",
-            "--name",
-            "Coding",
-            "--routing-profile",
-            "Cheap",
-            "--dry-run",
-        ],
+        ["--agent", "router", "keys", "create", "--name", "Coding", "--dry-run"],
     )
     assert result.exit_code == 0, result.output
     data = json.loads(result.output)["data"][0]
-    assert data["body"]["routing_profile_id"] == _PROFILES[1]["id"]
+    assert data["body"] == {"name": "Coding"}
     assert posts == []
 
 
-def test_create_key_interactive_prompts_for_name_and_strategy(monkeypatch):
+def test_create_key_interactive_prompts_only_for_name(monkeypatch):
     posts = _create_client(monkeypatch)
-    seen = {}
 
     class Answer:
         def __init__(self, value):
@@ -1097,24 +1051,18 @@ def test_create_key_interactive_prompts_for_name_and_strategy(monkeypatch):
         def ask(self):
             return self.value
 
-    def select(message, choices, **kwargs):
-        seen["choices"] = [choice.title for choice in choices]
-        seen["default"] = kwargs["default"].value
-        return Answer(_PROFILES[1]["id"])
-
     monkeypatch.setattr(router_user, "_interactive_keys", lambda _ctx: True)
     monkeypatch.setattr(
         router_user.questionary, "text", lambda *a, **k: Answer("Coding")
     )
-    monkeypatch.setattr(router_user.questionary, "select", select)
+    monkeypatch.setattr(
+        router_user.questionary,
+        "select",
+        lambda *a, **k: pytest.fail("Key creation must not pick a strategy"),
+    )
     result = CliRunner().invoke(cli, ["--human", "router", "keys", "create"])
     assert result.exit_code == 0, result.output
-    assert posts[0][1] == {"name": "Coding", "routing_profile_id": _PROFILES[1]["id"]}
-    assert seen["default"] == _PROFILES[0]["id"]
-    assert seen["choices"] == [
-        "Account default (default) · Jev Auto Routing: account default",
-        "Cheap · Flex, Jev Auto Routing",
-    ]
+    assert posts[0][1] == {"name": "Coding"}
 
 
 def test_human_status_login_and_logout_render_account_cards(monkeypatch):

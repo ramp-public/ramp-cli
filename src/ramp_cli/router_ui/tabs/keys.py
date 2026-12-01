@@ -22,7 +22,6 @@ from textual.widgets.data_table import CellDoesNotExist
 
 from ramp_cli.commands import router
 from ramp_cli.commands.router_user import (
-    _match_profile,
     _money,
     _validate_key_name,
 )
@@ -55,11 +54,16 @@ class KeyTable(CellTable):
     """The key's name opens rename and delete, so the cursor can reach it."""
 
     first_cell_column = 0
+    routing_profile_column = 2
     spend_cap_column = 3
 
     def cell_locked(self, coordinate: Coordinate) -> bool:
-        # Spend and creation date are read-only; the cursor skips them.
-        if coordinate.column > self.spend_cap_column:
+        # Routing profile, spend and creation date are read-only; the cursor
+        # skips them.
+        if (
+            coordinate.column == self.routing_profile_column
+            or coordinate.column > self.spend_cap_column
+        ):
             return True
         # Organization keys' caps are set by workspace admins only.
         if coordinate.column != self.spend_cap_column:
@@ -164,7 +168,6 @@ class KeysPage(CellEditing, CollectionPage):
         editor = {
             0: self.edit_name,
             1: self.edit_status,
-            2: self.edit_profile,
             3: self.edit_spend_cap,
         }.get(event.coordinate.column)
         if editor:
@@ -429,57 +432,6 @@ class KeysPage(CellEditing, CollectionPage):
             chosen,
         )
 
-    def edit_profile(self, item: dict, coordinate: Coordinate):
-        if self.restricted(item, "set-strategy"):
-            return
-        name = self.key_label(item)
-
-        def loaded(profiles):
-            self.message(f"{self.query_one('#table', DataTable).row_count} shown")
-            if not profiles:
-                self.message("This account has no routing profiles yet.")
-                return
-            current = next(
-                (
-                    str(p["id"])
-                    for p in profiles
-                    if str(item["id"]) in map(str, p.get("assigned_api_key_ids") or [])
-                ),
-                None,
-            )
-            names = {str(p["id"]): safe_text(p.get("name")) for p in profiles}
-
-            def chosen(profile_id: str):
-                self.router_app.confirm(
-                    f"Move {name} to the “{names[profile_id]}” routing profile?",
-                    lambda: self.run_and_reload(
-                        "Saving routing profile",
-                        lambda: self.service.mutate_key(
-                            str(item["id"]), "set-strategy", profile_id
-                        ),
-                        f"{name} now uses {names[profile_id]}.",
-                    ),
-                    "Move key",
-                )
-
-            self.pick(
-                coordinate,
-                [
-                    (
-                        names[str(p["id"])]
-                        + (" · default" if p.get("is_default") else ""),
-                        str(p["id"]),
-                    )
-                    for p in profiles
-                ],
-                current,
-                chosen,
-            )
-
-        self.run(
-            "Loading routing profiles", self.service.key_profiles, loaded, read=True
-        )
-
     def edit_spend_cap(self, item: dict, coordinate: Coordinate):
         name = self.key_label(item)
         if not item.get("spend_cap_editable"):
@@ -620,7 +572,7 @@ class KeysPage(CellEditing, CollectionPage):
             self.message(message, error=True)
 
         self.router_app.confirm(
-            f"Claim {name}? Your admin chose its name, spend cap and routing profile, "
+            f"Claim {name}? Your admin chose its name and spend cap, "
             "and only they can change them. The secret is shown once.",
             lambda: self.run("Claiming API key", attempt, done),
             "Claim",
@@ -759,7 +711,6 @@ class KeyPage(RouterPage):
 
     def actions(self) -> ComposeResult:
         yield Button("Rename", id="rename")
-        yield Button("Change profile", id="assignment")
         yield Button("Lock", id="lock")
 
     def on_mount(self):
@@ -789,7 +740,6 @@ class KeyPage(RouterPage):
         self.query_one("#lock", Button).label = lock.title()
         for button, action in (
             ("#rename", "rename"),
-            ("#assignment", "set-strategy"),
             ("#lock", lock),
         ):
             self.query_one(button, Button).disabled = bool(
@@ -842,11 +792,7 @@ class KeyPage(RouterPage):
 
     @on(Button.Pressed, "#rename")
     def rename(self):
-        self.router_app.push(KeyEditPage(self.key, "rename"))
-
-    @on(Button.Pressed, "#assignment")
-    def assignment(self):
-        self.router_app.push(KeyEditPage(self.key, "set-strategy"))
+        self.router_app.push(KeyEditPage(self.key))
 
     @on(Button.Pressed, "#lock")
     def lock_key(self):
@@ -869,79 +815,38 @@ class KeyPage(RouterPage):
 class CreateKeyPage(FormPage):
     page_title = "create API key"
 
-    def __init__(
-        self,
-        routing_profile: str | None = None,
-        use_secret: Callable | None = None,
-        key_name: str = "",
-    ):
+    def __init__(self, use_secret: Callable | None = None, key_name: str = ""):
         super().__init__()
         self.request_id = str(uuid4())
-        self.routing_profile = routing_profile
         self.use_secret = use_secret
         self.key_name = key_name
-        self.submitted: tuple | None = None
+        self.submitted: str | None = None
         self.uncertain = False
-        # Set when the --routing-profile given matches no strategy.
-        self.profile_unresolved = False
 
     def content(self) -> ComposeResult:
         yield Label("Key name")
         yield Input(self.key_name, id="name", max_length=128)
-        yield Label("Routing profile")
-        yield Select([], id="profile", prompt="Account defaults")
 
     def actions(self) -> ComposeResult:
         yield Button("Create key", id="save", variant="primary")
 
     def load(self):
-        self.run("Loading routing profiles", self.service.key_profiles, self.loaded)
-
-    def loaded(self, profiles):
-        selector = self.query_one("#profile", Select)
-        selector.set_options(
-            [(Text(safe_text(p.get("name"))), str(p["id"])) for p in profiles]
-        )
-        notice = "The secret is available only when this key is created."
-        default = next((p for p in profiles if p.get("is_default")), None)
-        if self.routing_profile:
-            # Resolved as 'keys create --routing-profile' does: an ID, then one
-            # name in any case. An unknown one picks nothing, so a typo can't
-            # quietly create the key on the account default instead.
-            try:
-                default = _match_profile(profiles, self.routing_profile)
-            except click.BadParameter as error:
-                default = None
-                self.profile_unresolved = True
-                notice = f"{error.format_message()} Choose a routing profile."
-        if default:
-            selector.value = str(default["id"])
         self.remember()
-        self.message(notice, error=self.profile_unresolved)
+        self.message("The secret is available only when this key is created.")
 
     @on(Button.Pressed, "#save")
     def save(self):
-        profile = self.query_one("#profile", Select).value
         name = self.query_one("#name", Input).value
-        if self.profile_unresolved and profile is Select.NULL:
-            self.message(
-                f"No routing profile matches '{self.routing_profile}'. Choose one.",
-                error=True,
-            )
-            return
-        inputs = (name, profile)
-        if self.uncertain and inputs != self.submitted:
+        if self.uncertain and name != self.submitted:
             self.message(
                 "The earlier create may have succeeded. Retry the same inputs to recover it safely, or leave and inspect your keys first.",
                 error=True,
             )
             return
-        self.submitted = inputs
+        self.submitted = name
         self.run(
             "Creating API key",
-            lambda: self.service.create_key(
-                name, None if profile is Select.NULL else str(profile), self.request_id
-            ),
+            lambda: self.service.create_key(name, self.request_id),
             lambda key: self.router_app.replace(
                 SecretPage(key, use_secret=self.use_secret)
             ),
@@ -1027,48 +932,26 @@ class SecretPage(RouterPage):
 class KeyEditPage(FormPage):
     page_title = "edit API key"
 
-    def __init__(self, key: dict, action: str):
+    def __init__(self, key: dict):
         super().__init__()
         self.key = key
-        self.action = action
 
     def content(self) -> ComposeResult:
         yield Static(safe_text(self.key.get("name") or self.key["id"]), markup=False)
-        if self.action == "rename":
-            yield Label("New name")
-            yield Input(str(self.key.get("name") or ""), id="name")
-        else:
-            yield Label("Routing profile")
-            yield Select([], id="profile", prompt="Select a profile")
+        yield Label("New name")
+        yield Input(str(self.key.get("name") or ""), id="name")
 
     def actions(self) -> ComposeResult:
         yield Button("Save", id="save", variant="primary")
 
     def load(self):
-        if self.action == "rename":
-            self.remember()
-        else:
-            self.run("Loading routing profiles", self.service.key_profiles, self.loaded)
-
-    def loaded(self, profiles):
-        self.query_one("#profile", Select).set_options(
-            [(Text(safe_text(p.get("name"))), str(p["id"])) for p in profiles]
-        )
         self.remember()
 
     @on(Button.Pressed, "#save")
     def save(self):
-        if self.action == "rename":
-            value = self.query_one("#name", Input).value
-        else:
-            value = self.query_one("#profile", Select).value
-            if value is Select.NULL:
-                self.message("Select a routing profile.", error=True)
-                return
+        value = self.query_one("#name", Input).value
         self.run(
             "Saving API key",
-            lambda: self.service.mutate_key(
-                str(self.key["id"]), self.action, str(value)
-            ),
+            lambda: self.service.mutate_key(str(self.key["id"]), "rename", value),
             lambda _r: self.router_app.back(force=True),
         )

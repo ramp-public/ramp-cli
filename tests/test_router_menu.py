@@ -6,6 +6,7 @@ import httpx
 import pytest
 from click.testing import CliRunner
 
+from ramp_cli.commands import cursor_models
 from ramp_cli.commands import router as router_module
 from ramp_cli.main import cli
 from ramp_cli.tools.parser import ToolDef
@@ -128,7 +129,13 @@ def test_cursor_keeps_the_legacy_alias_without_network(monkeypatch, path):
     )
     monkeypatch.setattr(router_module, "_copy_to_clipboard", lambda *_a: True)
     monkeypatch.setattr(router_module, "_fetch_models", lambda *_a, **_kw: [])
-    monkeypatch.setattr(router_module, "_ensure_claude_aliases", lambda *_a, **_kw: {})
+    monkeypatch.setattr(
+        router_module,
+        "_fetch_cursor_models",
+        lambda *_a, **_kw: [
+            cursor_models.CursorModel("ramp-opus-5-5", "claude-opus-5-5")
+        ],
+    )
     monkeypatch.setattr(
         router_module, "_fetch_configure_summary", lambda *_a, **_kw: None
     )

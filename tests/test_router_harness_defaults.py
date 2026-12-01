@@ -12,7 +12,7 @@ import tomllib
 import pytest
 
 from ramp_cli import admin_defaults
-from ramp_cli.commands import codex_default, router, router_picks
+from ramp_cli.commands import codex_default, router_picks
 from tests.test_router import (
     _admin_default,
     _choose,
@@ -213,32 +213,6 @@ def test_fallback_model_reads_the_harness_entry_then_default(monkeypatch):
     assert _fallback_model("hermes", "new", "https://router.example") == "gpt-7-sol"
     for key in ("empty", "older", "down"):
         assert _fallback_model("codex", key, "https://router.example") is None
-
-
-def test_cursor_suggests_routers_fallback(world):
-    models = [
-        router.RouterModel(
-            id=name,
-            metadata=router.RouterModelMetadata(
-                request_name=name,
-                provider_model=name,
-                display_name=name,
-                description="",
-                listing_order=0,
-                efforts=(),
-                default_effort="",
-                input_modalities=("text",),
-                context_window=128000,
-                max_output_tokens=16384,
-                tool_calls=True,
-            ),
-        )
-        for name in ("claude-opus-5-5", "gpt-6.1-sol", "gpt-7-sol")
-    ]
-    assert router._cursor_suggested_model(models, "gpt-7-sol") == "gpt-7-sol"
-    assert router._cursor_suggested_model(models, None) == "gpt-6.1-sol"
-    # Cursor's override never serves claude- ids.
-    assert router._cursor_suggested_model(models, "claude-opus-5-5") == "gpt-6.1-sol"
 
 
 def _pick_in_opencode(tmp_path, model, provider="ramp-router"):

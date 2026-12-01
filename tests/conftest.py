@@ -255,7 +255,6 @@ def isolated_config(
         # 'configure --no-skills' sets it for the rest of the process.
         "RAMP_ROUTER_NO_SKILLS",
         "RAMP_ACCESS_TOKEN",
-        "RAMP_AGENT_WALLET_API_URL",
         "RAMP_OPENCODE_MAJOR",
         # Claude Code configure reads the shell's auto-compact window to decide
         # whether the settings file must override it.

@@ -16,7 +16,7 @@ import click
 from ramp_cli.auth.refresh import _refresh_lock
 from ramp_cli.client.router_user import RouterUserClient, _atomic_write, _jwt_account
 from ramp_cli.commands import router_local_auth
-from ramp_cli.commands.router_user import _routing_profiles, create_named_key
+from ramp_cli.commands.router_user import create_named_key
 from ramp_cli.config.settings import config_dir
 from ramp_cli.errors import EXIT_AUTH_REQUIRED, RampCLIError
 
@@ -132,26 +132,19 @@ def _saved_key(client: RouterUserClient, path: Path) -> tuple[str, bool]:
             raise click.ClickException("Invalid saved Router setup key timestamp.")
         return secret, time.time() - created_at < 300
     if not state:
-        profiles = _routing_profiles(client) or []
-        default = next((p for p in profiles if p.get("is_default")), None)
-        state = {"request_id": str(uuid4()), "routing_profile": default}
+        state = {"request_id": str(uuid4())}
         router_local_auth.make_directory(path.parent)
         # Durable idempotency identity precedes the write: retry a lost response
         # with the same key request instead of silently creating another key.
         _atomic_write(path, state)
-    secret = create_key(client, state["request_id"], state.get("routing_profile"))
+    secret = create_key(client, state["request_id"])
     state.update(secret=secret, created_at=time.time())
     _atomic_write(path, state)
     return secret, True
 
 
-def create_key(
-    client: RouterUserClient, request_id: str | None = None, profile: dict | None = None
-) -> str:
-    if request_id is None:
-        profiles = _routing_profiles(client) or []
-        profile = next((p for p in profiles if p.get("is_default")), None)
-    created = create_named_key(client, "Ramp CLI", profile, request_id or str(uuid4()))
+def create_key(client: RouterUserClient, request_id: str | None = None) -> str:
+    created = create_named_key(client, "Ramp CLI", request_id or str(uuid4()))
     secret = created.get("secret")
     if not isinstance(secret, str) or not secret or any(c.isspace() for c in secret):
         raise click.ClickException(

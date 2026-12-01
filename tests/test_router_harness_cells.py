@@ -5,13 +5,11 @@ import copy
 import json
 import sqlite3
 
-import click
 import httpx
 import pytest
 from textual.widgets import DataTable, OptionList
 
 from ramp_cli.commands import cursor, router
-from ramp_cli.router_ui import harness
 from ramp_cli.router_ui.app import (
     CellMenu,
     Confirm,
@@ -118,36 +116,6 @@ def test_key_routing_profiles_reads_with_the_key(monkeypatch):
     assert profiles == [{"id": "p1", "name": "Default", "is_current": True}]
     assert captured["request"][0].endswith("/session-usage/routing-profiles")
     assert captured["request"][1] == "Bearer router-secret"
-
-
-def test_select_routing_profile_requires_router_confirmation(monkeypatch):
-    connection = harness.Connection(
-        "codex", None, "secret", "https://api.router.com/v1"
-    )
-
-    class Current:
-        def __enter__(self):
-            return connection
-
-        def __exit__(self, *args):
-            return False
-
-    monkeypatch.setattr(harness, "connection", lambda client: Current())
-    monkeypatch.setattr(
-        router,
-        "_select_key_routing_profile",
-        lambda key, name, base_url=None: {"routing_profile": {"name": "fast"}},
-    )
-    assert harness.select_routing_profile("codex", "Fast", connection.token)
-    with pytest.raises(click.ClickException, match="changed while you were editing"):
-        harness.select_routing_profile("codex", "Fast", "stale")
-    monkeypatch.setattr(
-        router,
-        "_select_key_routing_profile",
-        lambda key, name, base_url=None: {"routing_profile": {"name": "Default"}},
-    )
-    with pytest.raises(click.ClickException, match="did not confirm"):
-        harness.select_routing_profile("codex", "Fast", connection.token)
 
 
 def write_cursor_state(tmp_path, settings):

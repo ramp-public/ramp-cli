@@ -43,14 +43,6 @@ def management(monkeypatch):
 
     def post(self, path, *, json, **kwargs):
         writes.append(("POST", path, json))
-        if path.endswith("/assignments"):
-            target = next(p for p in profiles if p["id"] == path.split("/")[-2])
-            for profile in profiles:
-                profile["assigned_api_key_ids"] = [
-                    item for item in profile["assigned_api_key_ids"] if item != "one"
-                ]
-            target["assigned_api_key_ids"].append("one")
-            return dict(target)
         key["enabled"] = path.endswith("/unlock")
         return dict(key)
 
@@ -69,22 +61,6 @@ def management(monkeypatch):
         ),
         (["lock", "one"], ("POST", "/client/api-keys/one/lock", {})),
         (["unlock", "one"], ("POST", "/client/api-keys/one/unlock", {})),
-        (
-            ["set-strategy", "one", "--routing-profile", "cHeAp"],
-            (
-                "POST",
-                "/client/routing-profiles/cheap/assignments",
-                {"api_key_ids": ["one"]},
-            ),
-        ),
-        (
-            ["set-strategy", "one", "--routing-profile", "default"],
-            (
-                "POST",
-                "/client/routing-profiles/default/assignments",
-                {"api_key_ids": ["one"]},
-            ),
-        ),
     ],
 )
 def test_key_commands_and_dry_run(management, args, expected):
@@ -111,49 +87,11 @@ def test_key_commands_and_dry_run(management, args, expected):
         ["lock", "missing"],
         ["unlock", "missing"],
         ["lock", "../one"],
-        ["set-strategy", "one", "--routing-profile", "missing"],
     ],
 )
 def test_invalid_management_inputs_do_not_write(management, args):
     result = CliRunner().invoke(cli, ["--agent", "router", "keys", *args])
     assert result.exit_code != 0
-    assert management[2] == []
-
-
-def test_strategy_assignment_preserves_other_keys(management):
-    result = CliRunner().invoke(
-        cli,
-        [
-            "--agent",
-            "router",
-            "keys",
-            "set-strategy",
-            "one",
-            "--routing-profile",
-            "Cheap",
-        ],
-    )
-    assert result.exit_code == 0, result.output
-    assert management[1][0]["assigned_api_key_ids"] == ["two"]
-    assert management[1][1]["assigned_api_key_ids"] == ["three", "one"]
-
-
-def test_unavailable_profiles_do_not_write(management, monkeypatch):
-    monkeypatch.setattr(router_user, "_routing_profiles", lambda _client: None)
-    result = CliRunner().invoke(
-        cli,
-        [
-            "--agent",
-            "router",
-            "keys",
-            "set-strategy",
-            "one",
-            "--routing-profile",
-            "Cheap",
-        ],
-    )
-    assert result.exit_code != 0
-    assert "aren't available" in result.output
     assert management[2] == []
 
 
@@ -213,8 +151,6 @@ def test_picker_manages_and_refreshes_selected_key(management, monkeypatch):
             "one",
             router_user._PICKER_RENAME,
             "Renamed",
-            router_user._PICKER_STRATEGY,
-            "cheap",
             router_user._PICKER_LOCK,
             True,
             router_user._PICKER_UNLOCK,
@@ -225,22 +161,22 @@ def test_picker_manages_and_refreshes_selected_key(management, monkeypatch):
     )
     result = CliRunner().invoke(cli, ["--human", "router", "keys"])
     assert result.exit_code == 0, result.output
-    assert len(management[2]) == 4
+    assert len(management[2]) == 3
     menus = [kwargs for message, kwargs in prompts if message == "What next?"]
-    assert router_user._PICKER_UNLOCK in [c.value for c in menus[3]["choices"]]
-    assert router_user._PICKER_LOCK in [c.value for c in menus[4]["choices"]]
+    assert router_user._PICKER_UNLOCK in [c.value for c in menus[2]["choices"]]
+    assert router_user._PICKER_LOCK in [c.value for c in menus[3]["choices"]]
+    assert "Change routing strategy" not in [c.title for c in menus[0]["choices"]]
     last_keys = [
         kwargs for message, kwargs in prompts if message.startswith("Select an API key")
     ][-1]
     assert "Renamed" in last_keys["choices"][0].title
-    assert "Profile: Cheap" in result.output
+    assert "Profile: Account default" in result.output
 
 
 @pytest.mark.parametrize(
     "action,answer",
     [
         (router_user._PICKER_RENAME, None),
-        (router_user._PICKER_STRATEGY, None),
         (router_user._PICKER_LOCK, False),
         (router_user._PICKER_LOCK, None),
     ],

@@ -10,7 +10,6 @@ from textual.widgets import (
     Input,
     OptionList,
     Select,
-    SelectionList,
 )
 
 from ramp_cli.router_ui.app import (
@@ -127,19 +126,14 @@ def test_saved_pair_edit_preserves_auto_and_clears_both_tiers_when_disabled():
     asyncio.run(run())
 
 
-def test_api_keys_checklist_closed_unchanged_sends_nothing():
+def test_api_keys_cell_is_read_only():
     async def run():
         service = FakeService()
         app = RouterApp(service, page="strategies")
         async with app.run_test(size=(120, 32)) as pilot:
-            await open_cheap(app, pilot, column=4)
-            await pilot.press("enter")
-            await settle(app, pilot)
-            checklist = app.screen.query_one(SelectionList)
-            assert not checklist.get_option_at_index(0).disabled
-            await pilot.press("escape")
-            await settle(app, pilot)
-            assert isinstance(app.screen, StrategiesPage)
+            table = await open_cheap(app, pilot, column=3)
+            await pilot.press("right")
+            assert table.cursor_coordinate == (1, 5)
             assert not service.calls
 
     asyncio.run(run())
@@ -157,7 +151,7 @@ def test_name_cell_deletes_the_strategy_and_says_where_its_keys_go():
             await settle(app, pilot)
             assert isinstance(app.screen, Confirm)
             assert str(app.screen.message) == (
-                "Delete Cheap? Its 2 keys will move to your default routing profile."
+                "Delete Cheap? Its 2 keys will route by your account settings."
             )
             app.screen.query_one("#accept").press()
             await settle(app, pilot)

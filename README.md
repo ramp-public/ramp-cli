@@ -353,21 +353,17 @@ is stateless and does not provide standalone GET/server-push sessions.
 ## Manage Router API keys
 
 Run `ramp router login`, then `ramp router keys` to select a key and inspect
-its usage. The selected-key menu lets you rename it, choose an existing routing
-profile, or lock/unlock it. Locking stops requests without deleting the key;
-unlocking remains subject to account and administrator restrictions.
-Changing profiles moves only that key, without editing the shared profile.
-Profile selection requires routing profiles to be available for your account.
+its usage. The selected-key menu lets you rename it or lock/unlock it. Locking
+stops requests without deleting the key; unlocking remains subject to account and
+administrator restrictions. New keys route by your account settings.
 
 In `ramp router ui`, the **Routing Profiles** tab starts new profiles from the
 dashboard's workload presets: General Purpose Agents, Low latency, Automations,
 and Research & analysis. Profiles have
 an immutable routing slug. Select a profile's name → **Edit strategies** to edit
-the controls supported by its preset, and attach keys using the **API keys** cell. Removing
-a key returns it to the account's default profile. You can also assign a profile
-from the **Routing Profile** cell in **API Keys**, or choose one
-when creating a key. Harnesses sharing a key use the same profile; admin-issued
-keys keep the profile selected by their administrator.
+the controls supported by its preset. Keys can't be attached to a profile; keys
+already attached keep it, and deleting the profile releases them to your account
+settings.
 The **Harnesses** tab holds **Global Coding Settings**: cost-efficient routing
 and cross-provider preference, shared across recognized coding-agent traffic for
 the signed-in Router account. **Experimental models → Configure** adds
@@ -377,7 +373,7 @@ Switchyard requires both an efficient and a frontier model; sensitivity is under
 the first is the default. Untouched inherited settings are preserved when saving.
 Ordinary and Experimental coding settings are separate, one-per-account profiles.
 Neither accepts API-key assignments. Historical assignments remain visible in
-Routing Profiles and can be moved out from API Keys. Model selection stays per
+Routing Profiles. Model selection stays per
 harness; saving Experimental settings does not switch an existing session's model.
 Research & analysis lets you choose benchmarks and weights totaling 100%, or
 turn Benchmark routing off. Saving creates or updates the benchmark alias named
@@ -390,19 +386,18 @@ Existing profiles retain their previously enabled strategies for editing, even
 when their preset no longer offers those strategies for new profiles. Stored
 Switchyard pairs show **Model pair**; turning Switchyard off clears the pair.
 Unrelated edits preserve inherited and advanced settings. Slugless profiles are
-**Legacy**: create a preset profile and move their keys there to change strategies.
+**Legacy** and read-only.
 The Account default profile cannot be renamed or deleted.
 
 For scripts and AI agents:
 
 ```bash
 ramp router keys rename KEY_ID --name "Coding"
-ramp router keys set-strategy KEY_ID --routing-profile "Cheap"
 ramp router keys lock KEY_ID
 ramp router keys unlock KEY_ID
 ```
 
-All four commands support `--dry-run` and the standard `--agent` JSON output.
+All three commands support `--dry-run` and the standard `--agent` JSON output.
 These changes do not rotate the key's secret or rewrite agent configurations.
 
 For routing profiles, `ramp router strategies` opens the account editor in
@@ -413,8 +408,9 @@ explicitly with `ramp --agent router strategies list --account` (or
 combined. Account profiles are changed with `strategies create/edit/delete`;
 `strategies enable/disable` continues to change key-owner settings.
 
-Strategy saves apply settings and key assignments in separate requests. If a save
-partially fails, some changes may already be live. The editor reloads the saved
+Strategy saves apply settings and key removals (`strategies edit --remove-key`)
+in separate requests. If a save partially fails, some changes may already be
+live. The editor reloads the saved
 state and preserves your remaining edits for review; if it cannot reload, editing
 stops until you reopen the strategy. Browser reauthorization that changes the
 user or business stops a pending write so you can review the account and rerun it.

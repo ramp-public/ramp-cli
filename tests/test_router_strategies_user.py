@@ -13,7 +13,6 @@ from textual.widgets import (
     Input,
     OptionList,
     Select,
-    SelectionList,
     Tabs,
 )
 
@@ -23,6 +22,7 @@ from ramp_cli.commands.router_user_strategies import ProfileDraft, save_draft
 from ramp_cli.errors import ApiError, RampCLIError
 from ramp_cli.main import cli
 from ramp_cli.router_ui.app import RouterApp
+from ramp_cli.router_ui.benchmarks import BenchmarkFields
 from ramp_cli.router_ui.service import RouterService
 from ramp_cli.router_ui.tabs.coding import CodingSettings, ExperimentalModelsPage
 from tests.test_router_harness_cells import choose
@@ -71,6 +71,12 @@ def router(monkeypatch):
 
     def find(profile_id):
         return next(p for p in state["profiles"] if p["id"] == profile_id)
+
+    def detach(key_id):
+        for profile in state["profiles"]:
+            profile["assigned_api_key_ids"] = [
+                key for key in profile["assigned_api_key_ids"] if key != key_id
+            ]
 
     def get(self, path, **kwargs):
         state["calls"].append(("GET", path, None))
@@ -122,15 +128,7 @@ def router(monkeypatch):
             }
             state["profiles"].append(created)
             return copy.deepcopy(created)
-        profile_id = path.split("/")[3]
-        for profile in state["profiles"]:
-            profile["assigned_api_key_ids"] = [
-                key
-                for key in profile["assigned_api_key_ids"]
-                if key not in json["api_key_ids"]
-            ]
-        find(profile_id)["assigned_api_key_ids"] += json["api_key_ids"]
-        return copy.deepcopy(find(profile_id))
+        raise AssertionError(path)
 
     def patch(self, path, *, json, **kwargs):
         state["calls"].append(("PATCH", path, json))
@@ -138,8 +136,10 @@ def router(monkeypatch):
         profile.update(json)
         return copy.deepcopy(profile)
 
-    def delete(self, path, *, params=None, **kwargs):
-        state["calls"].append(("DELETE", path, params))
+    def delete(self, path, **kwargs):
+        state["calls"].append(("DELETE", path, None))
+        if path.startswith("/client/api-keys/"):
+            detach(path.split("/")[3])
         return {}
 
     def put(self, path, *, json, **kwargs):
@@ -216,9 +216,6 @@ def test_harness_coding_settings_save_only_account_controls(router, existing):
                 assert writes(router)[0][0] == "POST"
                 assert saved["assigned_api_key_ids"] == []
             assert not page.query_one(CodingSettings).dirty
-            assert all(
-                p.get("preset_type") != "coding-agents" for p in service.key_profiles()
-            )
         service.close()
 
     asyncio.run(run())
@@ -328,7 +325,7 @@ def test_new_coding_defaults_can_be_saved_without_toggling_a_control(router):
     asyncio.run(run())
 
 
-def test_tui_profile_creation_settings_and_key_assignment_survive_tab_changes(router):
+def test_tui_profile_creation_and_settings_survive_tab_changes(router):
     async def run():
         service = RouterService({}, origin="http://localhost:3080")
         app = RouterApp(service, page="strategies")
@@ -369,35 +366,8 @@ def test_tui_profile_creation_settings_and_key_assignment_survive_tab_changes(ro
             assert profile["cost_efficient_routing_enabled"] is False
             assert writes(router)[-1][2] == {"cost_efficient_routing_enabled": False}
 
-            table.focus()
-            table.move_cursor(column=4)
-            await pilot.press("enter")
-            await settle(app, pilot)
-            app.screen.query_one(SelectionList).select("k1")
-            await pilot.press("escape")
-            await settle(app, pilot)
-            app.screen.query_one("#accept").press()
-            await settle(app, pilot)
-            assert profile["assigned_api_key_ids"] == ["k1"]
-            assert str(table.get_row(profile["id"])[4]) == "1"
-
             await pilot.click("#nav-keys")
             await settle(app, pilot)
-            table = app.screen.query_one("#table", DataTable)
-            row = table.get_row_index("k1")
-            assert "Coding profile" in str(table.get_row("k1")[2])
-            table.move_cursor(row=row)
-            table.focus()
-            await pilot.press("enter")
-            table.move_cursor(column=2)
-            await pilot.press("enter")
-            await choose(app, pilot, "Account default · default")
-            app.screen.query_one("#accept").press()
-            await settle(app, pilot)
-            assert profile["assigned_api_key_ids"] == []
-            assert "k1" in router["profiles"][0]["assigned_api_key_ids"]
-            assert router["profiles"][1]["assigned_api_key_ids"] == ["k3"]
-
             await pilot.click("#nav-strategies")
             await settle(app, pilot)
             assert (
@@ -422,12 +392,30 @@ def test_draft_tracks_changes_and_keeps_switchyard_and_auto_routing_exclusive():
     assert draft.changes() == [] and draft.patch_body() == {}
     draft.set_setting("switchyard_routing_enabled", True)
     assert draft.settings["auto_routing_enabled"] is False
-    draft.keys.add("k1")
+    draft.keys.discard("k3")
     assert draft.patch_body() == {
         "switchyard_routing_enabled": True,
         "auto_routing_enabled": False,
     }
     assert draft.changes() == ["NVIDIA NeMo Switchyard", "Jev Auto Routing", "API keys"]
+
+
+async def open_experimental(app, pilot):
+    """Open Experimental models and wait until its staged load has finished.
+
+    The load runs from a refresh callback, then a read, then a worker that
+    mounts the Auto rows. settle() runs a fixed number of rounds, which a slow
+    runner can exhaust before the last stage starts.
+    """
+    app.screen.query_one("#experimental").press()
+    for _ in range(1000):
+        form = app.screen
+        # Nothing awaits after the baseline is set, so the load has finished.
+        if isinstance(form, ExperimentalModelsPage) and form.baseline is not None:
+            await settle(app, pilot)
+            return form
+        await pilot.pause(0.01)
+    raise AssertionError("Experimental models never finished loading")
 
 
 def test_experimental_preset_saves_model_pair_and_auto_without_legacy_toggle(router):
@@ -462,9 +450,7 @@ def test_experimental_preset_saves_model_pair_and_auto_without_legacy_toggle(rou
         app = RouterApp(service, page="harnesses")
         async with app.run_test(size=(120, 40)) as pilot:
             await settle(app, pilot)
-            app.screen.query_one("#experimental").press()
-            await settle(app, pilot)
-            form = app.screen
+            form = await open_experimental(app, pilot)
             assert form.query_one("#switchyard", Select).value is True
             assert form.query_one("#auto", Select).value is True
             form.query_one(Tabs).active = "auto-tab"
@@ -521,8 +507,7 @@ def test_experimental_preset_saves_model_pair_and_auto_without_legacy_toggle(rou
             service.invalidate()
 
             # Reopening resolves the saved singleton, without a key-assignment flow.
-            app.screen.query_one("#experimental").press()
-            await settle(app, pilot)
+            await open_experimental(app, pilot)
             # Switching the V2 control off withdraws the stored pair, leaving Auto on.
             app.screen.query_one("#switchyard", Select).value = False
             await pilot.pause()
@@ -541,8 +526,7 @@ def test_experimental_preset_saves_model_pair_and_auto_without_legacy_toggle(rou
             assert profile["auto_routing_settings"] is None
 
             assert len(writes(router)) == 2
-            app.screen.query_one("#experimental").press()
-            await settle(app, pilot)
+            await open_experimental(app, pilot)
             app.screen.query_one("#experimental-tabs", Tabs).active = "auto-tab"
             await settle(app, pilot)
             app.screen.query_one("#up-1").press()
@@ -580,15 +564,100 @@ def test_experimental_resize_callback_ignores_dialog_teardown(router, monkeypatc
         try:
             async with app.run_test(size=(120, 40)) as pilot:
                 await settle(app, pilot)
-                app.screen.query_one("#experimental").press()
-                await settle(app, pilot)
-                form = app.screen
+                # Teardown, not a load cut short, is what this test closes into.
+                form = await open_experimental(app, pilot)
                 form.fit_body()
                 form.dismiss(None)
                 await settle(app, pilot)
                 assert resized_during_teardown == [form]
                 assert app.screen is not form
                 form.fit_body()
+        finally:
+            service.close()
+
+    asyncio.run(run())
+
+
+def test_closing_experimental_models_mid_load_stops_the_load(router, monkeypatch):
+    held = asyncio.Event()
+    populate = ExperimentalModelsPage.populate_candidates
+
+    async def populate_across_close(self, candidates):
+        container = self.query_one("#candidates")
+        remove_children = container.remove_children
+
+        async def remove_until_closed():
+            await remove_children()
+            held.set()
+            # Resume once closing has torn the Auto rows down, which is before
+            # the dialog's own unmount would cancel this load.
+            await container._task
+
+        container.remove_children = remove_until_closed
+        await populate(self, candidates)
+
+    monkeypatch.setattr(
+        ExperimentalModelsPage, "populate_candidates", populate_across_close
+    )
+
+    async def run():
+        service = RouterService({}, origin="http://localhost:3080")
+        service.harnesses = lambda: []
+        app = RouterApp(service, page="harnesses")
+        try:
+            async with app.run_test(size=(120, 40)) as pilot:
+                await settle(app, pilot)
+                app.screen.query_one("#experimental").press()
+                await asyncio.wait_for(held.wait(), 10)
+                form = app.screen
+                assert isinstance(form, ExperimentalModelsPage)
+                form.dismiss(None)
+                # A worker failing here is re-raised, and fails the app too.
+                await settle(app, pilot)
+                assert app.screen is not form
+                assert form.baseline is None
+        finally:
+            service.close()
+
+    asyncio.run(run())
+
+
+def test_leaving_a_profile_mid_benchmark_load_stops_the_load(router, monkeypatch):
+    held = asyncio.Event()
+    configure = BenchmarkFields.configure
+
+    async def configure_across_leave(self, catalog, selections):
+        mount = self.mount
+
+        async def mount_until_left(*widgets):
+            await mount(*widgets)
+            held.set()
+            # Resume once leaving has torn the benchmark rows down, which is
+            # before the page's own unmount would cancel this load.
+            await self._task
+
+        self.mount = mount_until_left
+        await configure(self, catalog, selections)
+
+    monkeypatch.setattr(BenchmarkFields, "configure", configure_across_leave)
+
+    async def run():
+        service = RouterService({}, origin="http://localhost:3080")
+        app = RouterApp(service, page="strategies")
+        try:
+            async with app.run_test(size=(120, 40)) as pilot:
+                await settle(app, pilot)
+                app.screen.query_one("#create").press()
+                await settle(app, pilot)
+                app.screen.query_one(OptionList).highlighted = 3
+                await pilot.press("enter")
+                await asyncio.wait_for(held.wait(), 10)
+                page = app.screen
+                fields = page.query_one(BenchmarkFields)
+                app.back()
+                await settle(app, pilot)
+                assert app.screen is not page
+                assert not fields.ready
         finally:
             service.close()
 
@@ -1019,38 +1088,29 @@ def test_benchmark_slug_collision_and_unchanged_ratio_reuse(router):
     [
         ({"k3"}, {"k2", "k3"}, {"k2", "k3"}),
         ({"k3"}, set(), set()),
-        ({"k1"}, {"k2", "k3"}, {"k1", "k2"}),
-        ({"k1", "k3"}, {"k1", "k2", "k3"}, {"k1", "k2", "k3"}),
+        (set(), {"k2", "k3"}, {"k2"}),
         (set(), {"k2"}, {"k2"}),
     ],
-    ids=[
-        "untouched-addition",
-        "untouched-removal",
-        "local-add-and-remove",
-        "addition-already-applied",
-        "removal-already-applied",
-    ],
+    ids=["remote-addition", "remote-removal", "local-removal", "removal-applied"],
 )
-def test_rebase_merges_only_local_key_edits(desired, server_keys, expected):
+def test_rebase_merges_only_local_key_removals(desired, server_keys, expected):
     profile = _profiles()[1]
     draft = ProfileDraft.from_profile(profile)
     draft.keys = desired
     draft.rebase({**profile, "assigned_api_key_ids": list(server_keys)})
     assert draft.original_keys == server_keys
     assert draft.keys == expected
-    assert draft.added_keys == expected - server_keys
     assert draft.removed_keys == server_keys - expected
 
 
 def test_repeated_rebase_does_not_turn_remote_key_changes_into_local_edits():
     profile = _profiles()[1]
     draft = ProfileDraft.from_profile(profile)
-    draft.keys.add("k1")
+    draft.keys.discard("k3")
     draft.rebase({**profile, "assigned_api_key_ids": ["k2", "k3"]})
     draft.rebase({**profile, "assigned_api_key_ids": ["k3"]})
-    assert draft.keys == {"k1", "k3"}
-    assert draft.added_keys == {"k1"}
-    assert draft.removed_keys == set()
+    assert draft.keys == set()
+    assert draft.removed_keys == {"k3"}
 
 
 def test_rebase_preserves_unedited_dashboard_settings_after_a_partial_save():
@@ -1075,49 +1135,46 @@ def test_rebase_preserves_unedited_dashboard_settings_after_a_partial_save():
     assert draft.patch_body() == {"cost_efficient_routing_enabled": False}
 
 
-def test_save_sends_settings_then_key_moves_and_returns_fresh_profile(router):
+def _detach(key_id):
+    return ("DELETE", f"/client/api-keys/{key_id}/routing-profile", None)
+
+
+def test_save_sends_settings_then_key_removals_and_returns_fresh_profile(router):
     draft = ProfileDraft.from_profile(_profiles()[1])
     draft.set_setting("cost_efficient_routing_enabled", False)
-    draft.keys = {"k1"}  # add k1, remove k3 (back to default)
-    saved = save_draft(RouterUserClient.__new__(RouterUserClient), draft, DEFAULT)
+    draft.keys = set()
+    saved = save_draft(RouterUserClient.__new__(RouterUserClient), draft)
     assert writes(router) == [
         (
             "PATCH",
             f"/client/routing-profiles/{CHEAP}",
             {"cost_efficient_routing_enabled": False},
         ),
-        (
-            "POST",
-            f"/client/routing-profiles/{CHEAP}/assignments",
-            {"api_key_ids": ["k1"]},
-        ),
-        (
-            "POST",
-            f"/client/routing-profiles/{DEFAULT}/assignments",
-            {"api_key_ids": ["k3"]},
-        ),
+        _detach("k3"),
     ]
-    assert saved["assigned_api_key_ids"] == ["k1"]
+    assert saved["assigned_api_key_ids"] == []
+    # Removed keys route by the account settings, not the default profile.
+    assert router["profiles"][0]["assigned_api_key_ids"] == ["k1", "k2"]
 
 
 def test_partial_save_rebases_settings_before_user_reverts(router, monkeypatch):
     client = RouterUserClient.__new__(RouterUserClient)
     draft = ProfileDraft.from_profile(_profiles()[1])
     draft.set_setting("cost_efficient_routing_enabled", False)
-    draft.keys.add("k1")
-    post = client.post
+    draft.keys.discard("k3")
+    delete = client.delete
 
     def fail(*_a, **_k):
-        raise ApiError(503, "assignment failed")
+        raise ApiError(503, "removal failed")
 
-    monkeypatch.setattr(client, "post", fail)
+    monkeypatch.setattr(client, "delete", fail)
     with pytest.raises(ApiError):
-        save_draft(client, draft, DEFAULT)
+        save_draft(client, draft)
     assert draft.original_settings["cost_efficient_routing_enabled"] is False
-    assert draft.added_keys == {"k1"}
+    assert draft.removed_keys == {"k3"}
     draft.set_setting("cost_efficient_routing_enabled", True)
-    monkeypatch.setattr(client, "post", post)
-    saved = save_draft(client, draft, DEFAULT)
+    monkeypatch.setattr(client, "delete", delete)
+    saved = save_draft(client, draft)
     assert saved["cost_efficient_routing_enabled"] is True
     assert [call[2] for call in writes(router) if call[0] == "PATCH"] == [
         {"cost_efficient_routing_enabled": False},
@@ -1127,152 +1184,81 @@ def test_partial_save_rebases_settings_before_user_reverts(router, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "remote_profile,remote_key,desired,expected",
-    [
-        (CHEAP, "k2", {"k1", "k3"}, {"k1", "k2", "k3"}),
-        (DEFAULT, "k3", {"k1", "k3"}, {"k1"}),
-        (CHEAP, "k2", {"k1"}, {"k1", "k2"}),
-    ],
-    ids=["preserve-remote-add", "preserve-remote-remove", "preserve-local-remove"],
+    "remote_keys,expected",
+    [(["k2", "k3"], {"k2"}), ([], set())],
+    ids=["preserve-remote-add", "preserve-remote-remove"],
 )
 def test_failed_save_retry_preserves_concurrent_key_changes(
-    router, monkeypatch, remote_profile, remote_key, desired, expected
+    router, monkeypatch, remote_keys, expected
 ):
     client = RouterUserClient.__new__(RouterUserClient)
     draft = ProfileDraft.from_profile(_profiles()[1])
     draft.set_setting("cost_efficient_routing_enabled", False)
-    draft.keys = desired
-    post = client.post
+    draft.keys = set()
+    delete = client.delete
 
-    def fail_after_concurrent_assignment(*_a, **_k):
-        post(
-            f"/client/routing-profiles/{remote_profile}/assignments",
-            json={"api_key_ids": [remote_key]},
-        )
-        raise ApiError(503, "assignment failed")
+    def fail_after_concurrent_change(*_a, **_k):
+        router["profiles"][1]["assigned_api_key_ids"] = list(remote_keys)
+        raise ApiError(503, "removal failed")
 
-    monkeypatch.setattr(client, "post", fail_after_concurrent_assignment)
+    monkeypatch.setattr(client, "delete", fail_after_concurrent_change)
     with pytest.raises(ApiError):
-        save_draft(client, draft, DEFAULT)
+        save_draft(client, draft)
     assert draft.keys == expected
     before_retry = len(writes(router))
-    monkeypatch.setattr(client, "post", post)
-    saved = save_draft(client, draft, DEFAULT)
+    monkeypatch.setattr(client, "delete", delete)
+    saved = save_draft(client, draft)
     assert set(saved["assigned_api_key_ids"]) == expected
-    expected_writes = [
-        (
-            "POST",
-            f"/client/routing-profiles/{CHEAP}/assignments",
-            {"api_key_ids": ["k1"]},
-        )
-    ]
-    if "k3" not in desired:
-        expected_writes.append(
-            (
-                "POST",
-                f"/client/routing-profiles/{DEFAULT}/assignments",
-                {"api_key_ids": ["k3"]},
-            )
-        )
-    assert writes(router)[before_retry:] == expected_writes
-    assert draft.changes() == []
-
-
-def test_partial_create_retry_reuses_created_profile(router, monkeypatch):
-    client = RouterUserClient.__new__(RouterUserClient)
-    draft = ProfileDraft.new()
-    draft.name = "New"
-    draft.keys = {"k1"}
-    post = client.post
-
-    def fail_assignment(path, **kwargs):
-        if path.endswith("/assignments"):
-            raise ApiError(503, "assignment failed")
-        return post(path, **kwargs)
-
-    monkeypatch.setattr(client, "post", fail_assignment)
-    with pytest.raises(ApiError):
-        save_draft(client, draft, DEFAULT)
-    created_id = draft.profile_id
-    assert created_id is not None
-    assert draft.original_name == "New"
-    assert draft.added_keys == {"k1"}
-    monkeypatch.setattr(client, "post", post)
-    saved = save_draft(client, draft, DEFAULT)
-    assert saved["id"] == created_id
-    assert sum(call[1] == "/client/routing-profiles" for call in writes(router)) == 1
+    assert writes(router)[before_retry:] == (
+        [_detach("k3")] if "k3" in remote_keys else []
+    )
     assert draft.changes() == []
 
 
 @pytest.mark.parametrize("applied_before_failure", [False, True])
-def test_partial_assignment_batches_retry_only_remaining_keys(
+def test_partial_removal_retries_only_remaining_keys(
     router, monkeypatch, applied_before_failure
 ):
-    monkeypatch.setattr(router_profiles, "_ASSIGN_BATCH", 1)
     client = RouterUserClient.__new__(RouterUserClient)
-    draft = ProfileDraft.from_profile(_profiles()[1])
-    draft.keys.update({"k1", "k2"})
-    post = client.post
+    profile = router["profiles"][1]
+    profile["assigned_api_key_ids"] = ["k1", "k2", "k3"]
+    draft = ProfileDraft.from_profile(profile)
+    draft.keys = {"k3"}
+    delete = client.delete
 
-    def fail_second_batch(path, **kwargs):
-        if kwargs["json"]["api_key_ids"] == ["k2"]:
+    def fail_second_removal(path, **kwargs):
+        if path == _detach("k2")[1]:
             if applied_before_failure:
-                post(path, **kwargs)
-            raise ApiError(503, "assignment failed")
-        return post(path, **kwargs)
+                delete(path, **kwargs)
+            raise ApiError(503, "removal failed")
+        return delete(path, **kwargs)
 
-    monkeypatch.setattr(client, "post", fail_second_batch)
+    monkeypatch.setattr(client, "delete", fail_second_removal)
     with pytest.raises(ApiError):
-        save_draft(client, draft, DEFAULT)
-    assert draft.added_keys == (set() if applied_before_failure else {"k2"})
-    monkeypatch.setattr(client, "post", post)
-    saved = save_draft(client, draft, DEFAULT)
-    assert set(saved["assigned_api_key_ids"]) == {"k1", "k2", "k3"}
-    assert sum(call[2] == {"api_key_ids": ["k1"]} for call in writes(router)) == 1
+        save_draft(client, draft)
+    assert draft.removed_keys == (set() if applied_before_failure else {"k2"})
+    monkeypatch.setattr(client, "delete", delete)
+    saved = save_draft(client, draft)
+    assert saved["assigned_api_key_ids"] == ["k3"]
+    assert writes(router).count(_detach("k1")) == 1
 
 
 def test_partial_save_stops_when_server_state_cannot_be_reloaded(router, monkeypatch):
     client = RouterUserClient.__new__(RouterUserClient)
     draft = ProfileDraft.from_profile(_profiles()[1])
     draft.set_setting("cost_efficient_routing_enabled", False)
-    draft.keys.add("k1")
+    draft.keys.discard("k3")
 
     def fail(*_a, **_k):
         raise ApiError(503, "unavailable")
 
-    monkeypatch.setattr(client, "post", fail)
+    monkeypatch.setattr(client, "delete", fail)
     monkeypatch.setattr(client, "get", fail)
     with pytest.raises(RampCLIError, match="Editing stopped"):
-        save_draft(client, draft, DEFAULT)
+        save_draft(client, draft)
 
 
-def test_partial_removal_rebases_key_assignments(router, monkeypatch):
-    client = RouterUserClient.__new__(RouterUserClient)
-    # Exercise non-default removal using a profile with multiple assigned keys.
-    profile = router["profiles"][1]
-    profile["assigned_api_key_ids"] = ["k1", "k2", "k3"]
-    router["profiles"][0]["assigned_api_key_ids"] = []
-    draft = ProfileDraft.from_profile(profile)
-    draft.keys = {"k3"}
-    monkeypatch.setattr(router_profiles, "_ASSIGN_BATCH", 1)
-    post = client.post
-
-    def fail_second_removal(path, **kwargs):
-        if kwargs["json"]["api_key_ids"] == ["k2"]:
-            raise ApiError(503, "assignment failed")
-        return post(path, **kwargs)
-
-    monkeypatch.setattr(client, "post", fail_second_removal)
-    with pytest.raises(ApiError):
-        save_draft(client, draft, DEFAULT)
-    assert draft.removed_keys == {"k2"}
-    monkeypatch.setattr(client, "post", post)
-    saved = save_draft(client, draft, DEFAULT)
-    assert saved["assigned_api_key_ids"] == ["k3"]
-    assert sum(call[2] == {"api_key_ids": ["k1"]} for call in writes(router)) == 1
-
-
-def test_create_command_creates_strategy_and_moves_keys(router):
+def test_create_command_creates_strategy_without_keys(router):
     result = CliRunner().invoke(
         cli,
         [
@@ -1283,8 +1269,6 @@ def test_create_command_creates_strategy_and_moves_keys(router):
             "--name",
             "Fast",
             "--switchyard",
-            "--key",
-            "k2",
         ],
     )
     assert result.exit_code == 0, result.output
@@ -1298,23 +1282,18 @@ def test_create_command_creates_strategy_and_moves_keys(router):
                 "switchyard_routing_enabled": True,
             },
         ),
-        (
-            "POST",
-            "/client/routing-profiles/33333333-3333-3333-3333-333333333333/assignments",
-            {"api_key_ids": ["k2"]},
-        ),
     ]
     data = json.loads(result.output)["data"][0]
-    assert data["name"] == "Fast" and data["assigned_api_key_ids"] == ["k2"]
+    assert data["name"] == "Fast" and data["assigned_api_key_ids"] == []
 
 
-def test_create_rejects_unowned_keys_conflicts_and_reserved_names(router):
+def test_create_rejects_keys_conflicts_and_reserved_names(router):
     runner = CliRunner()
-    unowned = runner.invoke(
+    keys = runner.invoke(
         cli,
-        ["--agent", "router", "strategies", "create", "--name", "X", "--key", "nope"],
+        ["--agent", "router", "strategies", "create", "--name", "X", "--key", "k1"],
     )
-    assert unowned.exit_code != 0 and "Not one of your API keys" in unowned.output
+    assert keys.exit_code == 2 and "No such option" in keys.output
     both = runner.invoke(
         cli,
         [
@@ -1339,7 +1318,7 @@ def test_create_rejects_unowned_keys_conflicts_and_reserved_names(router):
     assert writes(router) == []
 
 
-def test_default_strategy_cannot_be_renamed_lose_keys_or_be_deleted(router):
+def test_default_strategy_cannot_be_renamed_or_deleted(router):
     runner = CliRunner()
     rename = runner.invoke(
         cli,
@@ -1354,10 +1333,6 @@ def test_default_strategy_cannot_be_renamed_lose_keys_or_be_deleted(router):
         ],
     )
     assert rename.exit_code != 0 and "can't be renamed" in rename.output
-    remove = runner.invoke(
-        cli, ["--agent", "router", "strategies", "edit", DEFAULT, "--remove-key", "k1"]
-    )
-    assert remove.exit_code != 0 and "joining another strategy" in remove.output
     delete = runner.invoke(
         cli, ["--agent", "router", "strategies", "delete", "account default", "--yes"]
     )
@@ -1365,34 +1340,35 @@ def test_default_strategy_cannot_be_renamed_lose_keys_or_be_deleted(router):
     assert writes(router) == []
 
 
-def test_edit_moves_keys_between_strategies(router):
-    result = CliRunner().invoke(
-        cli,
-        [
-            "--agent",
-            "router",
-            "strategies",
-            "edit",
-            "cheap",
-            "--add-key",
-            "k1",
-            "--remove-key",
-            "k3",
-        ],
+def test_edit_remove_key_detaches_it(router):
+    runner = CliRunner()
+    added = runner.invoke(
+        cli, ["--agent", "router", "strategies", "edit", "cheap", "--add-key", "k1"]
     )
-    assert result.exit_code == 0, result.output
-    assert writes(router) == [
-        (
-            "POST",
-            f"/client/routing-profiles/{CHEAP}/assignments",
-            {"api_key_ids": ["k1"]},
-        ),
-        (
-            "POST",
-            f"/client/routing-profiles/{DEFAULT}/assignments",
-            {"api_key_ids": ["k3"]},
-        ),
+    assert added.exit_code == 2 and "No such option" in added.output
+    unowned = runner.invoke(
+        cli, ["--agent", "router", "strategies", "edit", "cheap", "--remove-key", "x"]
+    )
+    assert unowned.exit_code != 0 and "Not one of your API keys" in unowned.output
+    dry = runner.invoke(
+        cli,
+        ["--agent", "router", "strategies", "edit", "cheap", "--remove-key", "k3"]
+        + ["--dry-run"],
+    )
+    assert dry.exit_code == 0, dry.output
+    assert json.loads(dry.output)["data"] == [
+        {"method": "DELETE", "path": "/client/api-keys/k3/routing-profile"}
     ]
+    assert writes(router) == []
+    # The default strategy's keys can leave it too.
+    for profile, key in (("cheap", "k3"), (DEFAULT, "k1")):
+        result = runner.invoke(
+            cli,
+            ["--agent", "router", "strategies", "edit", profile, "--remove-key", key],
+        )
+        assert result.exit_code == 0, result.output
+    assert writes(router) == [_detach("k3"), _detach("k1")]
+    assert router["profiles"][0]["assigned_api_key_ids"] == ["k2"]
 
 
 def test_edit_dry_run_lists_requests_without_sending(router):
@@ -1419,7 +1395,7 @@ def test_edit_dry_run_lists_requests_without_sending(router):
     assert writes(router) == []
 
 
-def test_delete_moves_keys_to_default_and_requires_confirmation(router):
+def test_delete_releases_keys_and_requires_confirmation(router):
     runner = CliRunner()
     unconfirmed = runner.invoke(
         cli, ["--no-input", "router", "strategies", "delete", "Cheap"]
@@ -1429,9 +1405,7 @@ def test_delete_moves_keys_to_default_and_requires_confirmation(router):
         cli, ["--agent", "router", "strategies", "delete", "Cheap", "--yes"]
     )
     assert result.exit_code == 0, result.output
-    assert writes(router) == [
-        ("DELETE", f"/client/routing-profiles/{CHEAP}", {"reassign_to": DEFAULT})
-    ]
+    assert writes(router) == [("DELETE", f"/client/routing-profiles/{CHEAP}", None)]
 
 
 def test_accounts_without_strategies_get_a_friendly_message(router):
@@ -1472,8 +1446,7 @@ def test_interactive_editor_requires_explicit_save_and_guards_unsaved_changes(
             CHEAP,  # choose the Cheap strategy
             "cost_efficient_routing_enabled",  # toggle it off (unsaved)
             router_profiles._BACK,  # try to leave: asked to discard
-            router_profiles._KEYS,  # stay; edit keys
-            router_profiles._SAVE,  # explicitly save
+            router_profiles._SAVE,  # stay; explicitly save
             router_profiles._BACK,  # leave the strategy list
         ]
     )
@@ -1496,9 +1469,6 @@ def test_interactive_editor_requires_explicit_save_and_guards_unsaved_changes(
     monkeypatch.setattr(
         router_profiles.questionary, "confirm", lambda *a, **k: _Answer(next(confirms))
     )
-    monkeypatch.setattr(
-        router_profiles.questionary, "checkbox", lambda *a, **k: _Answer(["k3", "k1"])
-    )
     result = CliRunner().invoke(cli, ["--human", "router", "strategies", "--account"])
     assert result.exit_code == 0, result.output
     editor = [options for message, options in prompts if message == "Edit Cheap"]
@@ -1509,11 +1479,6 @@ def test_interactive_editor_requires_explicit_save_and_guards_unsaved_changes(
             "PATCH",
             f"/client/routing-profiles/{CHEAP}",
             {"cost_efficient_routing_enabled": False},
-        ),
-        (
-            "POST",
-            f"/client/routing-profiles/{CHEAP}/assignments",
-            {"api_key_ids": ["k1"]},
         ),
     ]
     assert "Saved Cheap." in result.output

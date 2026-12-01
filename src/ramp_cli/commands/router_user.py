@@ -564,7 +564,6 @@ _PICKER_BACK = "__router_keys_back__"
 _PICKER_DONE = "__router_keys_done__"
 _PICKER_CREATE = "__router_keys_create__"
 _PICKER_RENAME = "__router_keys_rename__"
-_PICKER_STRATEGY = "__router_keys_strategy__"
 _PICKER_LOCK = "__router_keys_lock__"
 _PICKER_UNLOCK = "__router_keys_unlock__"
 _KEY_NAME_MAX = 32
@@ -580,47 +579,6 @@ def _routing_profiles(client: RouterUserClient) -> list[dict] | None:
         raise
 
 
-def _profile_strategy_summary(profile: dict) -> str:
-    enabled = [
-        label
-        for label, field in (
-            ("Flex", "cost_efficient_routing_enabled"),
-            ("Switchyard", "switchyard_routing_enabled"),
-            ("Jev Auto Routing", "auto_routing_enabled"),
-        )
-        if profile.get(field)
-    ]
-    if profile.get("auto_routing_enabled") is None:
-        enabled.append("Jev Auto Routing: account default")
-    return ", ".join(enabled) if enabled else "No strategies"
-
-
-def _profile_label(profile: dict) -> str:
-    name = _single_line(profile.get("name") or "(unnamed)")
-    if profile.get("is_default"):
-        name += " (default)"
-    return f"{name} · {_profile_strategy_summary(profile)}"
-
-
-def _match_profile(profiles: list[dict], reference: str) -> dict:
-    wanted = reference.strip()
-    for profile in profiles:
-        if str(profile.get("id")) == wanted:
-            return profile
-    matches = [
-        profile
-        for profile in profiles
-        if str(profile.get("name") or "").casefold() == wanted.casefold()
-    ]
-    if len(matches) == 1:
-        return matches[0]
-    names = ", ".join(_single_line(p.get("name")) for p in profiles) or "none"
-    raise click.BadParameter(
-        f"No routing profile named '{wanted}'. Available: {names}.",
-        param_hint="--routing-profile",
-    )
-
-
 def _validate_key_name(value: str) -> str | bool:
     name = value.strip()
     if not name:
@@ -630,17 +588,14 @@ def _validate_key_name(value: str) -> str | bool:
     return True
 
 
-def create_named_key(
-    client: RouterUserClient, name: str, profile: dict | None, request_id: str
-) -> dict:
+def create_named_key(client: RouterUserClient, name: str, request_id: str) -> dict:
     """One shared write operation, independent of prompts and output."""
     valid = _validate_key_name(name)
     if valid is not True:
         raise click.BadParameter(str(valid), param_hint="--name")
-    body = {"name": name.strip()}
-    if profile is not None:
-        body["routing_profile_id"] = str(profile["id"])
-    return client.post("/client/api-keys", json=body, idempotency_key=request_id)
+    return client.post(
+        "/client/api-keys", json={"name": name.strip()}, idempotency_key=request_id
+    )
 
 
 def _create_key(
@@ -648,12 +603,10 @@ def _create_key(
     client: RouterUserClient,
     *,
     name: str | None,
-    routing_profile: str | None,
     show_key: bool,
     dry_run: bool,
     copy_to_clipboard: Callable[[str], bool],
     picker_style: PickerStyle,
-    picker_pointer: str,
 ) -> dict | None:
     interactive = _interactive_keys(ctx)
     if name is None:
@@ -673,45 +626,12 @@ def _create_key(
         raise click.BadParameter(str(valid), param_hint="--name")
     name = name.strip()
 
-    profiles = _routing_profiles(client)
-    profile: dict | None = None
-    if routing_profile is not None:
-        if profiles is None:
-            raise click.UsageError(
-                "Routing profiles aren't available for your account yet; "
-                "omit --routing-profile to use your account's strategies."
-            )
-        profile = _match_profile(profiles, routing_profile)
-    elif interactive and profiles:
-        default = next((p for p in profiles if p.get("is_default")), profiles[0])
-        choices = [
-            questionary.Choice(_profile_label(p), value=str(p.get("id")))
-            for p in profiles
-        ]
-        chosen = _ask(
-            questionary.select(
-                "Routing strategy",
-                choices=choices,
-                default=next(c for c in choices if c.value == str(default.get("id"))),
-                style=resolve_picker_style(picker_style),
-                pointer=picker_pointer,
-                instruction="(↑/↓ choose, enter select, Esc cancel)",
-            )
-        )
-        if chosen is None:
-            return None
-        profile = next(p for p in profiles if str(p.get("id")) == chosen)
-    elif profiles:
-        profile = next((p for p in profiles if p.get("is_default")), None)
-
     body: dict = {"name": name}
-    if profile is not None:
-        body["routing_profile_id"] = str(profile.get("id"))
     if dry_run:
         _output(ctx, {"method": "POST", "path": "/client/api-keys", "body": body})
         return None
 
-    created = create_named_key(client, name, profile, str(uuid4()))
+    created = create_named_key(client, name, str(uuid4()))
     secret = created.get("secret")
     on_clipboard = bool(secret) and not show_key and copy_to_clipboard(secret)
     # A secret reaches the terminal only by consent: --show-key, or a yes
@@ -740,16 +660,12 @@ def _create_key(
         f"Lock it with 'ramp router keys lock {key_id}' and create another "
         "with --show-key."
     )
-    strategy = (
-        _single_line(profile.get("name")) if profile is not None else "Account defaults"
-    )
     if (
         ctx.obj.get("agent_mode")
         or resolve_format(ctx.obj.get("format"), ctx.obj.get("config_format", ""))
         != "table"
     ):
         payload = {key: value for key, value in created.items() if key != "secret"}
-        payload["routing_strategy"] = strategy
         payload["api_key_on_clipboard"] = on_clipboard
         if reveal:
             payload["secret"] = secret
@@ -760,7 +676,6 @@ def _create_key(
     click.echo(
         f"Created {_single_line(created.get('name') or name)} · {created.get('id')}"
     )
-    click.echo(f"Routing strategy: {strategy}")
     if on_clipboard:
         click.echo("Your new API key is on the clipboard. It won't be shown again.")
     elif reveal:
@@ -836,12 +751,7 @@ def _owned_key(client: RouterUserClient, key_id: str) -> dict:
 
 
 def key_mutation_request(
-    client: RouterUserClient,
-    key: dict,
-    action: str,
-    *,
-    name: str | None = None,
-    routing_profile: str | None = None,
+    key: dict, action: str, *, name: str | None = None
 ) -> tuple[str, str, dict]:
     """Validate and plan a key mutation for both front ends."""
     path = f"/client/api-keys/{key['id']}"
@@ -851,15 +761,6 @@ def key_mutation_request(
         if valid is not True:
             raise click.BadParameter(str(valid), param_hint="--name")
         method, body = "PATCH", {"name": name.strip()}
-    elif action == "set-strategy":
-        profiles = _routing_profiles(client)
-        if not profiles:
-            raise click.UsageError(
-                "Routing profiles aren't available for your account."
-            )
-        profile = _match_profile(profiles, routing_profile or "")
-        path = f"/client/routing-profiles/{profile['id']}/assignments"
-        body = {"api_key_ids": [key["id"]]}
     elif action in ("lock", "unlock"):
         path += f"/{action}"
     else:
@@ -874,19 +775,12 @@ def _mutate_key(
     action: str,
     *,
     name: str | None = None,
-    routing_profile: str | None = None,
     dry_run: bool = False,
-    transition: tuple[str, str] | None = None,
 ) -> None:
     """Change only the selected key; leave shared profile settings untouched."""
-    method, path, body = key_mutation_request(
-        client, key, action, name=name, routing_profile=routing_profile
-    )
+    method, path, body = key_mutation_request(key, action, name=name)
     if dry_run:
-        request = {"method": method, "path": path, "body": body}
-        if transition is not None:
-            request["transition"] = _transition_json(transition)
-        _output(ctx, request)
+        _output(ctx, {"method": method, "path": path, "body": body})
         return
     if method == "PATCH":
         result = client.patch(path, json=body)
@@ -897,7 +791,6 @@ def _mutate_key(
         return
     messages = {
         "rename": f"Renamed API key to {_single_line(name)}.",
-        "set-strategy": _strategy_message(transition),
         "lock": "Locked API key. It can no longer make requests.",
         "unlock": "Unlocked API key.",
     }
@@ -921,9 +814,6 @@ def _manage_key(
                 "What next?",
                 choices=[
                     questionary.Choice("Rename key", value=_PICKER_RENAME),
-                    questionary.Choice(
-                        "Change routing strategy", value=_PICKER_STRATEGY
-                    ),
                     questionary.Choice("Lock key", value=_PICKER_LOCK)
                     if key.get("enabled")
                     else questionary.Choice("Unlock key", value=_PICKER_UNLOCK),
@@ -952,35 +842,6 @@ def _manage_key(
             if name is None:
                 continue
             _mutate_key(ctx, client, key, "rename", name=name)
-        elif after == _PICKER_STRATEGY:
-            profiles = _routing_profiles(client)
-            if not profiles:
-                click.echo("Routing profiles aren't available for your account.")
-                continue
-            current = next(
-                (
-                    p
-                    for p in profiles
-                    if key["id"] in (p.get("assigned_api_key_ids") or [])
-                ),
-                next((p for p in profiles if p.get("is_default")), profiles[0]),
-            )
-            selected = _ask(
-                questionary.select(
-                    "Routing strategy",
-                    choices=[
-                        questionary.Choice(_profile_label(p), value=str(p["id"]))
-                        for p in profiles
-                    ],
-                    default=str(current["id"]),
-                    style=style,
-                    pointer=pointer,
-                    instruction="(↑/↓ choose, enter select, Esc cancel)",
-                )
-            )
-            if selected is None:
-                continue
-            _mutate_key(ctx, client, key, "set-strategy", routing_profile=selected)
         elif after in (_PICKER_LOCK, _PICKER_UNLOCK):
             action = "lock" if after == _PICKER_LOCK else "unlock"
             if (
@@ -1183,8 +1044,6 @@ def _harness_strategies(
     return result
 
 
-_ACCOUNT_DEFAULTS = "account defaults"
-
 # Router's names for the harnesses whose model `configure model` can set. Router
 # decides everything else: what applies and which workloads are offered.
 _CODING_ROUTING_CLIENTS = {
@@ -1301,77 +1160,6 @@ def _show_workload(client: RouterUserClient, workload_id: str, company: bool) ->
         if str(workload.get("id")) == workload_id:
             return workload
     raise RampCLIError(f"No company workload {workload_id}.", code=4)
-
-
-def _profile_title(profile: dict | None) -> str:
-    if profile is None:
-        return _ACCOUNT_DEFAULTS
-    return _single_line(str(profile.get("name") or profile.get("id")))
-
-
-def _transition_json(transition: tuple[str, str]) -> dict[str, str]:
-    return {"from": transition[0], "to": transition[1]}
-
-
-def _strategy_message(transition: tuple[str, str] | None) -> str:
-    if transition is None:
-        return "Updated this key's routing strategy."
-    return f"Routing strategy changed from '{transition[0]}' to '{transition[1]}'."
-
-
-def _check_from_profile(current: dict | None, expected: str) -> None:
-    """Refuse a change when the key's profile is not the one --from names.
-
-    Best-effort: the assignment endpoints take no expected source profile, so
-    a change landing between this read and the write is not detected.
-    """
-    wanted = expected.strip()
-    if wanted.casefold() == "none":
-        matches = current is None
-    else:
-        matches = current is not None and (
-            str(current.get("id")) == wanted
-            or str(current.get("name") or "").casefold() == wanted.casefold()
-        )
-    if not matches:
-        raise click.ClickException(
-            f"This key now uses '{_profile_title(current)}', not "
-            f"'{_single_line(wanted)}'. Nothing was changed."
-        )
-
-
-def _set_harness_strategy(
-    ctx: click.Context,
-    harness_client: str,
-    routing_profile: str,
-    from_profile: str,
-    dry_run: bool,
-) -> None:
-    from ramp_cli.commands import router  # noqa: PLC0415
-
-    current, profiles = _harness_profiles(harness_client)
-    profile = _match_profile(profiles, routing_profile)
-    selected = next((p for p in profiles if p.get("is_current")), None)
-    _check_from_profile(selected, from_profile)
-    transition = (_profile_title(selected), _profile_title(profile))
-    if dry_run:
-        _output(
-            ctx,
-            {
-                "method": "PUT",
-                "path": "/session-usage/routing-profile",
-                "body": {"name": profile["name"]},
-                "transition": _transition_json(transition),
-            },
-        )
-        return
-    result = router._select_key_routing_profile(
-        current.key, profile["name"], base_url=current.base_url
-    )
-    if not _human(ctx):
-        _output(ctx, result)
-        return
-    click.echo(_strategy_message(transition))
 
 
 def _strategy_source(strategies: dict) -> str:
@@ -1773,7 +1561,7 @@ def register_router_user_commands(
         invoke_without_command=True,
         no_args_is_help=False,
         help=(
-            "Create, rename, and show API keys, and set a key's strategy. "
+            "Create, rename, and show API keys. "
             "Uses your Router login (ramp router account login) and calls Router directly."
         ),
     )
@@ -1828,12 +1616,10 @@ def register_router_user_commands(
                     ctx,
                     client,
                     name=None,
-                    routing_profile=None,
                     show_key=False,
                     dry_run=False,
                     copy_to_clipboard=copy_to_clipboard,
                     picker_style=resolve_picker_style(picker_style),
-                    picker_pointer=picker_pointer,
                 )
                 if created is not None:
                     entries = _all_keys(client)
@@ -1874,80 +1660,6 @@ def register_router_user_commands(
             dry_run=dry_run,
         )
 
-    @keys.command(
-        "set-strategy",
-        help=(
-            "Move one key from its current routing strategy to another: assign "
-            "only this key to an existing routing profile. Name the key with "
-            "KEY_ID, or with --harness for the key a connected harness uses. "
-            "--from names the strategy you are changing away from; the change "
-            "is refused if the key has already moved to another one. The check "
-            "runs just before the write, so it catches a stale view, not a "
-            "change racing this command."
-        ),
-    )
-    @click.argument("key_id", required=False)
-    @harness_option
-    @click.option(
-        "--from",
-        "from_profile",
-        metavar="CURRENT",
-        help=(
-            "The routing profile the key uses now (name or ID, or 'none' for "
-            "account defaults). Nothing changes if the key uses another one "
-            "when the command checks, just before it writes. Required with "
-            "--harness; optional with KEY_ID."
-        ),
-    )
-    @click.option(
-        "--to",
-        "--routing-profile",
-        "routing_profile",
-        required=True,
-        metavar="PROFILE",
-        help="Routing profile to move the key to (name or ID).",
-    )
-    @click.option(
-        "--dry-run", is_flag=True, help="Print the request without sending it."
-    )
-    @click.pass_context
-    def set_key_strategy(
-        ctx, key_id, harness_client, from_profile, routing_profile, dry_run
-    ):
-        _require_one_target(key_id, harness_client)
-        if harness_client is not None:
-            if from_profile is None:
-                raise click.UsageError(
-                    "With --harness, --from is required: name the strategy you "
-                    "are changing away from so a stale view can't overwrite "
-                    "someone else's change."
-                )
-            _set_harness_strategy(
-                ctx, harness_client, routing_profile, from_profile, dry_run
-            )
-            return
-        client = _client(ctx)
-        key = _owned_key(client, key_id)
-        transition = None
-        if from_profile is not None:
-            current = _key_strategies(client, key["id"])["routing_profile"]
-            _check_from_profile(current, from_profile)
-            profiles = _routing_profiles(client)
-            if profiles:
-                transition = (
-                    _profile_title(current),
-                    _profile_title(_match_profile(profiles, routing_profile)),
-                )
-        _mutate_key(
-            ctx,
-            client,
-            key,
-            "set-strategy",
-            routing_profile=routing_profile,
-            dry_run=dry_run,
-            transition=transition,
-        )
-
     def register_key_lock_command(action: str) -> None:
         @keys.command(action, help=f"{action.title()} an API key without deleting it.")
         @click.argument("key_id")
@@ -1974,12 +1686,10 @@ def register_router_user_commands(
         client = _client(ctx)
         _output_key_details(ctx, _key_details(client, _owned_key(client, key_id), days))
 
-    @keys.command("create", help="Create an API key and choose its routing strategy.")
-    @click.option("--name", help=f"Key name (1-{_KEY_NAME_MAX} characters).")
-    @click.option(
-        "--routing-profile",
-        help="Routing profile name or ID. Defaults to your default profile.",
+    @keys.command(
+        "create", help="Create an API key. It routes by your account settings."
     )
+    @click.option("--name", help=f"Key name (1-{_KEY_NAME_MAX} characters).")
     @click.option(
         "--show-key",
         is_flag=True,
@@ -1989,23 +1699,17 @@ def register_router_user_commands(
         "--dry-run", is_flag=True, help="Print the request without sending it."
     )
     @click.pass_context
-    def create_key(ctx, name, routing_profile, show_key, dry_run):
-        if (
-            name is None
-            and not dry_run
-            and router_ui.launch(ctx, "create-key", routing_profile=routing_profile)
-        ):
+    def create_key(ctx, name, show_key, dry_run):
+        if name is None and not dry_run and router_ui.launch(ctx, "create-key"):
             return
         _create_key(
             ctx,
             _client(ctx),
             name=name,
-            routing_profile=routing_profile,
             show_key=show_key,
             dry_run=dry_run,
             copy_to_clipboard=copy_to_clipboard,
             picker_style=resolve_picker_style(picker_style),
-            picker_pointer=picker_pointer,
         )
 
     @keys.command("list")

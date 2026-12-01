@@ -38,7 +38,6 @@ from ramp_cli.router_ui.tabs.coding import ExperimentalModelsPage
 from ramp_cli.router_ui.tabs.profile import ProfilePage
 from ramp_cli.router_ui.widgets import (
     Button,
-    CellChecklist,
     CellInput,
     CellTable,
 )
@@ -59,8 +58,11 @@ class StrategyTable(CellTable):
     """A strategy's name opens rename and delete, except the default's."""
 
     first_cell_column = 0
+    api_keys_column = 4
 
     def cell_locked(self, coordinate: Coordinate) -> bool:
+        if coordinate.column == self.api_keys_column:
+            return True
         if coordinate.column != 0:
             return False
         try:
@@ -99,8 +101,6 @@ class StrategiesPage(CellEditing, CollectionPage):
         self.target = target
         self.intent = intent
         self.auto_default: bool | None = None
-        # None when the keys couldn't be listed; the page still works without.
-        self.keys: list[dict] | None = []
         # A just-created strategy, selected once the reload lists it.
         self.select_name: str | None = None
 
@@ -121,10 +121,7 @@ class StrategiesPage(CellEditing, CollectionPage):
         profile = next((p for p in self.entries if str(p["id"]) == key), None)
         if profile is None or self.router_app.busy:
             return
-        if (
-            profile.get("preset_type") in CODING_PRESETS
-            and event.coordinate.column != 4
-        ):
+        if profile.get("preset_type") in CODING_PRESETS:
             self.edit_profile(profile)
             return
         editor = {
@@ -132,7 +129,6 @@ class StrategiesPage(CellEditing, CollectionPage):
             1: self.edit_setting,
             2: self.edit_setting,
             3: self.edit_setting,
-            4: self.edit_keys,
             5: self.edit_provider,
             6: lambda profile, _coordinate: self.edit_profile(profile),
         }.get(event.coordinate.column)
@@ -168,7 +164,7 @@ class StrategiesPage(CellEditing, CollectionPage):
     def can_edit(self, profile: dict, setting: str) -> bool:
         if not profile.get("slug"):
             self.message(
-                "Legacy profiles are read-only. Create a preset routing profile and move its keys there."
+                "Legacy profiles are read-only. Create a preset routing profile instead."
             )
             return False
         if setting not in controls_for(profile):
@@ -220,75 +216,6 @@ class StrategiesPage(CellEditing, CollectionPage):
             "Save",
             focus_accept=True,
         )
-
-    def edit_keys(self, profile: dict, coordinate: Coordinate):
-        if profile.get("preset_type") in CODING_PRESETS:
-            self.message(
-                "Coding settings are account-wide and can't receive keys. Move historical assignments to another profile from API Keys."
-            )
-            return
-        if not profile.get("slug"):
-            self.message(
-                "Legacy profiles can't receive keys. Move their keys to a preset profile from API Keys or the destination profile's key list."
-            )
-            return
-        if self.keys is None:
-            self.message(
-                "Couldn't list your API keys. Refresh to try again.", error=True
-            )
-            return
-        if not self.keys:
-            self.message("You don't have any API keys yet.")
-            return
-        draft = ProfileDraft.from_profile(profile)
-        name = self.strategy_label(profile)
-        owners = {
-            str(key_id): (str(p["id"]), safe_text(p.get("name")))
-            for p in self.entries
-            for key_id in p.get("assigned_api_key_ids") or []
-        }
-        choices = []
-        for key in self.keys:
-            key_id = str(key["id"])
-            label = safe_text(key.get("name") or key_id)
-            if key.get("enabled") is False:
-                label += " · Disabled"
-            owner = owners.get(key_id)
-            if owner and owner[0] != str(profile["id"]):
-                label += f" · on {owner[1]}"
-            # Admin-issued keys stay where their admin put them.
-            managed = bool(key.get("managed_by_workspace_admin"))
-            if managed:
-                label += " · Set by your admin"
-            # Keys leave the default strategy only by joining another one.
-            locked = managed or (draft.is_default and key_id in draft.keys)
-            choices.append((label, key_id, key_id in draft.keys, locked))
-
-        def done(chosen: set[str] | None):
-            if chosen is None or chosen == draft.keys:
-                return
-            added, removed = chosen - draft.keys, draft.keys - chosen
-            draft.keys = set(chosen)
-            moves = []
-            if added:
-                moves.append(f"move {key_count(len(added))} to {name}")
-            if removed:
-                moves.append(
-                    f"return {key_count(len(removed))} to your default routing profile"
-                )
-            message = " and ".join(moves)
-            self.confirm_draft(profile, draft, f"{message[0].upper()}{message[1:]}?")
-
-        def show():
-            if self.is_mounted and self.app.screen is self:
-                self.app.push_screen(
-                    CellChecklist(
-                        choices, self.cell_anchor(coordinate), f"API keys using {name}"
-                    ),
-                    done,
-                )
-
-        self.call_after_refresh(show)
 
     def edit_name(self, profile: dict, coordinate: Coordinate):
         def chosen(value: str):
@@ -352,9 +279,8 @@ class StrategiesPage(CellEditing, CollectionPage):
     def delete_strategy(self, profile: dict):
         name = self.strategy_label(profile)
         moved = len(profile.get("assigned_api_key_ids") or [])
-        # Router moves a deleted strategy's keys to the default one.
         note = (
-            f" Its {key_count(moved)} will move to your default routing profile."
+            f" Its {key_count(moved)} will route by your account settings."
             if moved
             else ""
         )
@@ -369,14 +295,8 @@ class StrategiesPage(CellEditing, CollectionPage):
         )
 
     def load(self):
-        def keys():
-            try:
-                return self.service.keys()
-            except Exception:
-                return None
-
         def loaded(result):
-            entries, self.auto_default, self.keys = result
+            entries, self.auto_default = result
             self.loaded(entries)
             self.select_created()
             self.open_target()
@@ -386,7 +306,6 @@ class StrategiesPage(CellEditing, CollectionPage):
             lambda: (
                 self.service.profiles(),
                 self.service.auto_routing_default(),
-                keys(),
             ),
             loaded,
         )

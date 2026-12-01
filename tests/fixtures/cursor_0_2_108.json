@@ -1,0 +1,66 @@
+{
+ "source": "ramp-cli v0.2.108's cursor.configure run against a simulated Cursor, then Cursor's launch (custom names matching its own models deleted, their toggles kept), plus the variants receipt from v0.2.108's cursor_variants: an xhigh Claude variant and a dotted high GPT variant",
+ "before": {
+  "src.vs.platform.reactivestorage.browser.reactiveStorageServiceImpl.persistentStorage.applicationUser": "{\"aiSettings\":{\"userAddedModels\":[\"mine\"],\"modelOverrideEnabled\":[\"mine\",\"gpt-6.1-sol\",\"default\"]},\"availableDefaultModels2\":[{\"name\":\"default\",\"vendor\":{\"id\":1,\"displayName\":\"Cursor\"},\"idAliases\":[],\"legacySlugs\":[],\"defaultOn\":true},{\"name\":\"composer-3\",\"vendor\":{\"id\":1,\"displayName\":\"Cursor\"},\"idAliases\":[\"composer-3-fast\"],\"legacySlugs\":[],\"defaultOn\":true},{\"name\":\"gpt-6.1-sol\",\"vendor\":{\"id\":1,\"displayName\":\"OpenAI\"},\"idAliases\":[],\"legacySlugs\":[],\"defaultOn\":true},{\"name\":\"gpt-5.5\",\"vendor\":{\"id\":1,\"displayName\":\"OpenAI\"},\"idAliases\":[],\"legacySlugs\":[],\"defaultOn\":true},{\"name\":\"gemini-4-argon\",\"vendor\":{\"id\":1,\"displayName\":\"Google\"},\"idAliases\":[],\"legacySlugs\":[\"gemini-4-argon-preview\"],\"defaultOn\":true},{\"name\":\"grok-4.7\",\"vendor\":{\"id\":1,\"displayName\":\"Cursor\"},\"idAliases\":[],\"legacySlugs\":[],\"defaultOn\":true},{\"name\":\"glm-5p3\",\"vendor\":{\"id\":1,\"displayName\":\"ZAI\"},\"idAliases\":[],\"legacySlugs\":[],\"defaultOn\":true},{\"name\":\"mine\",\"vendor\":null,\"idAliases\":[],\"legacySlugs\":[],\"defaultOn\":false}],\"theme\":\"dark\"}",
+  "secret://cursorAuth/openAIKey": "{\"type\":\"Buffer\",\"data\":[9]}",
+  "secret://storage": "{\"secret://cursorAuth/openAIKey\":1}",
+  "unrelated": "kept"
+ },
+ "after_0_2_108": {
+  "src.vs.platform.reactivestorage.browser.reactiveStorageServiceImpl.persistentStorage.applicationUser": "{\"aiSettings\":{\"userAddedModels\":[\"mine\",\"ramp-opus-5-5\",\"ramp-sonnet-5-5\",\"ramp-opus-5-5-xhigh\",\"ramp-gpt-6.1-sol-high\"],\"modelOverrideEnabled\":[\"mine\",\"gpt-6.1-sol\",\"default\",\"ramp-opus-5-5\",\"ramp-sonnet-5-5\",\"gemini-4-argon\",\"grok-4.7\",\"glm-5p3\",\"ramp-opus-5-5-xhigh\",\"ramp-gpt-6.1-sol-high\"]},\"availableDefaultModels2\":[{\"name\":\"default\",\"vendor\":{\"id\":1,\"displayName\":\"Cursor\"},\"idAliases\":[],\"legacySlugs\":[],\"defaultOn\":true},{\"name\":\"composer-3\",\"vendor\":{\"id\":1,\"displayName\":\"Cursor\"},\"idAliases\":[\"composer-3-fast\"],\"legacySlugs\":[],\"defaultOn\":true},{\"name\":\"gpt-6.1-sol\",\"vendor\":{\"id\":1,\"displayName\":\"OpenAI\"},\"idAliases\":[],\"legacySlugs\":[],\"defaultOn\":true},{\"name\":\"gpt-5.5\",\"vendor\":{\"id\":1,\"displayName\":\"OpenAI\"},\"idAliases\":[],\"legacySlugs\":[],\"defaultOn\":true},{\"name\":\"gemini-4-argon\",\"vendor\":{\"id\":1,\"displayName\":\"Google\"},\"idAliases\":[],\"legacySlugs\":[\"gemini-4-argon-preview\"],\"defaultOn\":true},{\"name\":\"grok-4.7\",\"vendor\":{\"id\":1,\"displayName\":\"Cursor\"},\"idAliases\":[],\"legacySlugs\":[],\"defaultOn\":true},{\"name\":\"glm-5p3\",\"vendor\":{\"id\":1,\"displayName\":\"ZAI\"},\"idAliases\":[],\"legacySlugs\":[],\"defaultOn\":true},{\"name\":\"mine\",\"vendor\":null,\"idAliases\":[],\"legacySlugs\":[],\"defaultOn\":false}],\"theme\":\"dark\",\"openAIBaseUrl\":\"https://api.router.com/v1\",\"useOpenAIKey\":true}",
+  "secret://cursorAuth/openAIKey": "{\"type\":\"Buffer\",\"data\":[1]}",
+  "secret://storage": "{\"secret://cursorAuth/openAIKey\": 1}",
+  "unrelated": "kept"
+ },
+ "receipt": {
+  "models_added": [
+   "gpt-6.1-sol",
+   "ramp-opus-5-5",
+   "ramp-sonnet-5-5",
+   "gemini-4-argon",
+   "grok-4.7",
+   "glm-5p3",
+   "ramp-opus-5-5-xhigh",
+   "ramp-gpt-6.1-sol-high"
+  ],
+  "enabled_added": [
+   "ramp-opus-5-5",
+   "ramp-sonnet-5-5",
+   "gemini-4-argon",
+   "grok-4.7",
+   "glm-5p3",
+   "ramp-opus-5-5-xhigh",
+   "ramp-gpt-6.1-sol-high"
+  ],
+  "previous": {
+   "openAIBaseUrl": null,
+   "useOpenAIKey": null,
+   "openAIKeySecret": "{\"type\":\"Buffer\",\"data\":[9]}"
+  },
+  "model_scope": {
+   "view": "compact"
+  }
+ },
+ "variants_receipt": {
+  "accounts": [
+   {
+    "base_url": "https://api.router.com/v1",
+    "origin": "https://app.router.com",
+    "owner": "user_0123",
+    "variants": {
+     "ramp-gpt-6.1-sol-high": {
+      "created": true,
+      "effort": "high",
+      "model": "gpt-6.1-sol"
+     },
+     "ramp-opus-5-5-xhigh": {
+      "created": true,
+      "effort": "xhigh",
+      "model": "claude-opus-5-5"
+     }
+    }
+   }
+  ],
+  "version": 1
+ }
+}

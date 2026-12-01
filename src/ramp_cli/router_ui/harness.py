@@ -450,20 +450,3 @@ def routing_profiles(client: str) -> dict:
         "shared_with": _sharing(client, key),
         "connection_token": token,
     }
-
-
-def select_routing_profile(client: str, name: str, expected: str) -> dict:
-    with connection(client) as current:
-        check_connection(current, expected)
-        result = router._select_key_routing_profile(
-            current.key, name, base_url=current.base_url
-        )
-    profile = result.get("routing_profile")
-    if (
-        not isinstance(profile, dict)
-        or str(profile.get("name", "")).casefold() != name.casefold()
-    ):
-        raise click.ClickException(
-            "Router did not confirm the new routing strategy. Reload before retrying."
-        )
-    return result

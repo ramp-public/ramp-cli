@@ -104,6 +104,24 @@ def _extract_category(tags: list[str]) -> str:
     return tags[-1] if tags else ""
 
 
+def _is_retired_operation(path: str, operation: dict) -> bool:
+    """Keep the retired Agent Wallet surface out of bundled and refreshed specs.
+
+    This is a CLI product decision, not an upstream availability flag. Match
+    both the service namespace and tags so retagging a wallet endpoint or
+    exposing a wallet tool through the agent-tools namespace cannot restore it.
+    Agent Cards, funds, and standalone agent identities remain supported.
+    """
+    return (
+        path == "/developer/v1/agent-wallet"
+        or path.startswith("/developer/v1/agent-wallet/")
+        or any(
+            tag.casefold().replace("_", "-").replace(" ", "-") == "agent-wallet"
+            for tag in operation.get("tags", [])
+        )
+    )
+
+
 def _operation_name(
     path: str,
     method: str,
@@ -187,6 +205,7 @@ def parse_spec_dict(
             if method in _HTTP_METHODS
             and isinstance(method_def, dict)
             and _supports_cli(method_def)
+            and not _is_retired_operation(path, method_def)
             and (not require_alias or method_def.get("x-alias"))
         ]
         for method, method_def in operations:
@@ -748,6 +767,8 @@ def extract_all_scopes(spec_path: Path) -> list[str]:
             if not isinstance(method_def, dict):
                 continue
             if not _supports_cli(method_def):
+                continue
+            if _is_retired_operation(path, method_def):
                 continue
             scopes.update(_extract_scopes(method_def))
 

@@ -339,7 +339,7 @@ def test_accepting_quits_cursor_before_sign_in_sets_it_up_and_reopens_it(
     assert "Enter your Mac password if asked, then click Allow." in result.output
     assert "Force quit it?" not in result.output
     assert (
-        "Cursor: set up and reopened. In a new chat on This Mac, pick gpt-5.6-sol."
+        "Cursor: set up and reopened. In a new chat on This Mac, pick ramp-gpt-5-6-sol."
     ) in result.output.splitlines()
     assert fake.calls == ["keychain", "quit", "sign-in", "reopen"]
     assert _settings(mac)["openAIBaseUrl"] == "https://api.router.com/v1"
@@ -390,13 +390,13 @@ def test_a_cursor_opened_again_during_setup_is_left_alone(
     mac, monkeypatch, interactive
 ):
     fake = FakeCursor(monkeypatch)
-    fetch = router_module._fetch_models
+    fetch = router_module._fetch_cursor_models
 
     def reopened_meanwhile(*args, **kwargs):
         fake.running = True
         return fetch(*args, **kwargs)
 
-    monkeypatch.setattr(router_module, "_fetch_models", reopened_meanwhile)
+    monkeypatch.setattr(router_module, "_fetch_cursor_models", reopened_meanwhile)
     result = _run(input="y\n")
     # Setup quit Cursor and found it open again: no wait, nothing written.
     assert result.exit_code == 1, result.output
@@ -416,7 +416,7 @@ def test_a_cursor_that_cannot_be_reopened_says_so(mac, monkeypatch, interactive)
     assert fake.calls == ["keychain", "quit", "reopen"]
 
 
-FETCH = "ramp_cli.commands.router._fetch_models"
+FETCH = "ramp_cli.commands.router._fetch_cursor_models"
 UNREADABLE = cursor.CursorSettingsError("Cursor's settings could not be read.")
 
 
@@ -460,7 +460,7 @@ def test_a_failed_quit_offers_a_force_quit_that_sets_cursor_up(
     assert "Cursor: force quitting." in result.output
     assert (
         "Cursor: force quit, set up, and reopened. In a new chat on This Mac, "
-        "pick gpt-5.6-sol."
+        "pick ramp-gpt-5-6-sol."
     ) in result.output.splitlines()
     assert fake.calls == ["keychain", "quit", "force", "reopen"]
     assert _settings(mac)["openAIBaseUrl"] == "https://api.router.com/v1"

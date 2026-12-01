@@ -39,7 +39,6 @@ from ramp_cli.commands.router_user import (
 )
 from ramp_cli.commands.router_user_strategies import (
     ProfileDraft,
-    _default_profile,
     _profiles,
     _validate_name,
     delete_profile,
@@ -480,7 +479,7 @@ def _key_label(secret: str | None, keys: list[dict]) -> str:
 def key_restriction(key: dict, action: str) -> str | None:
     """Why Router won't let the owner take ``action`` on ``key``, or None.
 
-    ``action`` is rename, delete, set-strategy, lock or unlock. Keys a
+    ``action`` is rename, delete, lock or unlock. Keys a
     workspace admin issued, suspended or budget-locked answer the owner with a
     409/403, so the reason is given up front rather than after a confirm.
     """
@@ -931,30 +930,12 @@ class RouterService:
             _key_details(self.client, _owned_key(self.client, key_id), days)
         )
 
-    @cached
-    def key_profiles(self) -> list[dict]:
-        return [
-            p
-            for p in (_routing_profiles(self.client) or [])
-            if p.get("preset_type") not in CODING_PRESETS
-        ]
-
     @mutation
-    def create_key(self, name: str, profile_id: str | None, request_id: str) -> dict:
+    def create_key(self, name: str, request_id: str) -> dict:
         valid = _validate_key_name(name)
         if valid is not True:
             raise click.BadParameter(str(valid), param_hint="name")
-        profiles = self.key_profiles()
-        profile = None
-        if profile_id:
-            profile = next((p for p in profiles if str(p["id"]) == profile_id), None)
-            if profile is None:
-                raise click.BadParameter(
-                    "The selected routing profile no longer exists."
-                )
-        elif profiles:
-            profile = next((p for p in profiles if p.get("is_default")), None)
-        return create_named_key(self.client, name, profile, request_id)
+        return create_named_key(self.client, name, request_id)
 
     @mutation
     def mutate_key(self, key_id: str, action: str, value: str = ""):
@@ -962,11 +943,7 @@ class RouterService:
         if blocked := key_restriction(key, action):
             raise click.ClickException(blocked)
         method, path, body = key_mutation_request(
-            self.client,
-            key,
-            action,
-            name=value if action == "rename" else None,
-            routing_profile=value if action == "set-strategy" else None,
+            key, action, name=value if action == "rename" else None
         )
         return (self.client.patch if method == "PATCH" else self.client.post)(
             path, json=body
@@ -1100,49 +1077,14 @@ class RouterService:
         valid = _validate_name(draft.name)
         if valid is not True and not draft.is_default:
             raise click.BadParameter(str(valid), param_hint="name")
-        profiles = self.profiles()
-        default_id = str(_default_profile(profiles)["id"])
-        keys = {str(key["id"]): key for key in self.keys()}
-        if draft.keys - set(keys):
-            raise click.BadParameter(
-                "Some selected keys are no longer in your account."
-            )
-        # Router refuses to move an admin-issued key; catch it before any write
-        # so a save never stops halfway through.
-        managed = [
-            keys[key_id]
-            for key_id in sorted(draft.added_keys | draft.removed_keys)
-            if keys.get(key_id, {}).get("managed_by_workspace_admin")
-        ]
-        if managed:
-            raise click.BadParameter(key_restriction(managed[0], "set-strategy"))
-        return save_draft(self.client, draft, default_id)
+        return save_draft(self.client, draft)
 
     @mutation
     def delete_profile(self, profile_id: str):
-        profiles = self.profiles()
-        target = next((p for p in profiles if str(p["id"]) == profile_id), None)
+        target = next((p for p in self.profiles() if str(p["id"]) == profile_id), None)
         if target is None or target.get("is_default"):
             raise click.BadParameter("The default routing profile cannot be deleted.")
-        # Router won't move an admin-issued key to the default strategy, which
-        # deleting this one would do.
-        assigned = set(map(str, target.get("assigned_api_key_ids") or []))
-        managed = [
-            key
-            for key in self.keys()
-            if str(key["id"]) in assigned and key.get("managed_by_workspace_admin")
-        ]
-        if managed:
-            raise click.BadParameter(
-                f"{key_restriction(managed[0], 'set-strategy')} "
-                "Ask your admin to move it before deleting this routing profile."
-            )
-        delete_profile(
-            self.client,
-            profile_id,
-            str(_default_profile(profiles)["id"]),
-            len(target.get("assigned_api_key_ids") or []),
-        )
+        delete_profile(self.client, profile_id)
 
     @cached
     def harnesses(self) -> list[dict]:
@@ -1311,14 +1253,10 @@ class RouterService:
         return harness.routing_profiles(client)
 
     @mutation
-    def select_harness_profile(self, client: str, name: str, expected: str) -> dict:
-        return harness.select_routing_profile(client, name, expected)
-
-    @mutation
     def connect_with_new_key(
         self, clients: list[str], name: str, request_id: str, **options
     ) -> str:
-        """Create a key on the account's default strategy, then connect with it.
+        """Create a key, then connect with it.
 
         Raises KeyHandoffFailed, carrying the new key, when Cursor's clipboard
         handoff fails after creation, so the app can offer it explicitly.
@@ -1337,7 +1275,7 @@ class RouterService:
                 "clipboard tool was found. Paste an existing key instead, or run "
                 "'ramp router cursor --show-key' in a terminal."
             )
-        key = self.create_key(name, None, request_id)
+        key = self.create_key(name, request_id)
         secret = str(key.get("secret") or "")
         if not secret:
             raise click.ClickException(

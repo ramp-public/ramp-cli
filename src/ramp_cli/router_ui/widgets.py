@@ -36,11 +36,9 @@ from textual.widgets import (
     Input,
     OptionList,
     Select,
-    SelectionList,
     Static,
     Tabs,
 )
-from textual.widgets.selection_list import Selection
 
 from ramp_cli import __version__
 from ramp_cli.router_ui import border
@@ -534,65 +532,6 @@ class CellMenu(InlineModal[str | None]):
 
     def action_cancel(self):
         self.dismiss(None)
-
-
-class CellChecklist(InlineModal[set[str] | None]):
-    """A scrolling checklist under a table cell: Enter or Space toggles, Esc is done.
-
-    Done dismisses with the checked values; nothing changes until then.
-    """
-
-    BINDINGS = [Binding("escape", "done", "Done")]
-
-    def __init__(
-        self,
-        choices: list[tuple[str, str, bool, bool]],
-        anchor: Region,
-        title: str = "",
-    ):
-        # Each choice is (label, value, checked, locked).
-        super().__init__()
-        self.choices = choices
-        self.anchor = anchor
-        self.title_text = title
-
-    def compose(self) -> ComposeResult:
-        yield SelectionList[str](
-            *(
-                Selection(Text(label), value, checked, disabled=locked)
-                for label, value, checked, locked in self.choices
-            ),
-            id="cell-checklist",
-        )
-
-    def on_mount(self):
-        checklist = self.query_one("#cell-checklist", SelectionList)
-        checklist.border_title = self.title_text
-        checklist.border_subtitle = "↵ toggle · esc done"
-        size = self.size if self.size.height else self.app.size
-        # Labels, the checkbox, border, and padding; at least the subtitle.
-        width = max(
-            24,
-            cell_len(self.title_text) + 4,
-            8 + max((cell_len(label) for label, *_ in self.choices), default=0),
-        )
-        width = min(width, max(1, size.width))
-        height = min(len(self.choices), 10) + 2
-        x = max(0, min(self.anchor.x, size.width - width))
-        y = self.anchor.bottom
-        if y + height > size.height and self.anchor.y >= height:
-            y = self.anchor.y - height
-        checklist.styles.width = width
-        checklist.styles.max_height = height
-        checklist.styles.offset = (x, y)
-        checklist.focus()
-
-    def on_click(self, event: events.Click):
-        if event.widget is self:
-            self.action_done()
-
-    def action_done(self):
-        self.dismiss(set(self.query_one("#cell-checklist", SelectionList).selected))
 
 
 ARROW_BINDINGS = [

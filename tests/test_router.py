@@ -344,12 +344,11 @@ def connector_setup(monkeypatch, tmp_path):
         return client.status()
 
     def get(client, path, **kwargs):
-        assert path == "/client/routing-profiles"
-        return {"data": [{"id": "default-profile", "is_default": True}]}
+        pytest.fail(f"Key setup must not read {path}")
 
     def post(client, path, **kwargs):
         assert path == "/client/api-keys"
-        assert kwargs["json"]["routing_profile_id"] == "default-profile"
+        assert kwargs["json"] == {"name": "Ramp CLI"}
         assert kwargs["idempotency_key"]
         calls.append(("create", kwargs["json"]))
         return {"id": "created-key", "secret": "router-secret"}

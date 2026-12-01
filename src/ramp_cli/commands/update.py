@@ -13,8 +13,12 @@ from pathlib import Path
 import click
 
 from ramp_cli import __version__
-from ramp_cli.commands import router_repo, router_schedule
-from ramp_cli.commands.router import CLIENT_NAMES, configured_router_clients
+from ramp_cli.commands import cursor, router_repo, router_schedule
+from ramp_cli.commands.router import (
+    CLIENT_NAMES,
+    _in_bound_cursor_dir,
+    configured_router_clients,
+)
 from ramp_cli.errors import EXIT_AUTH_REQUIRED
 from ramp_cli.install_record import (
     npm_install_record,
@@ -235,6 +239,15 @@ def _cursor_agent_installed() -> bool:
         return False
 
 
+@_in_bound_cursor_dir
+def _cursor_list_kept() -> bool:
+    """Whether setup wrote Cursor's settings, so refresh keeps its model list."""
+    try:
+        return sys.platform == "darwin" and cursor.has_receipt()
+    except Exception:
+        return False
+
+
 def _is_homebrew_install() -> bool:
     """Return True if the running binary lives in the ramp-cli Homebrew Cellar.
 
@@ -298,7 +311,8 @@ def update_cmd(_npm_validate: bool = False) -> None:
     click.echo(f"Update available: v{current} → v{latest}")
 
     router_clients = configured_router_clients()
-    refresh_router = bool(router_clients) or _cursor_agent_installed()
+    cursor_listed = _cursor_list_kept()
+    refresh_router = bool(router_clients) or cursor_listed or _cursor_agent_installed()
     if _is_homebrew_install():
         click.echo("This ramp was installed via Homebrew. Run:")
         command = "brew update && brew upgrade ramp-cli"
@@ -358,8 +372,13 @@ def update_cmd(_npm_validate: bool = False) -> None:
     _warn_if_shadowed(installed_executable)
 
     if refresh_router:
-        if router_clients:
-            names = ", ".join(CLIENT_NAMES[client] for client in router_clients)
+        if router_clients or cursor_listed:
+            names = ", ".join(
+                [
+                    *(CLIENT_NAMES[client] for client in router_clients),
+                    *(["Cursor"] if cursor_listed else []),
+                ]
+            )
             click.echo(f"Refreshing Router setup for configured agents only: {names}.")
         # Invoke the CLI after installation instead of teaching the separately
         # hosted installer a new flag. Refresh is receipt-scoped and reads the

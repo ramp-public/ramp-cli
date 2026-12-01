@@ -8,6 +8,7 @@ the settings from before the first write so ``unconfigure`` can restore them.
 """
 
 import base64
+import contextlib
 import copy
 import csv
 import ctypes
@@ -24,6 +25,7 @@ import threading
 import time
 from collections.abc import Iterable
 from ctypes import wintypes
+from dataclasses import dataclass, field
 from pathlib import Path
 
 # Redirects Cursor's user-data directory. Tests set it so detection never
@@ -197,18 +199,31 @@ def state_db_path(user: Path | None = None) -> Path:
     return (user or user_dir()) / "globalStorage" / "state.vscdb"
 
 
-def model_names_to_add(model_names: list[str], aliases: dict[str, str]) -> list[str]:
-    """Names Cursor's OpenAI override can serve, in catalog order.
+# Cursor's model list in its settings: rows of availableDefaultModels2 (and
+# any later availableDefaultModels* key). Cursor's own models carry a
+# ``vendor``; the names the user added have ``vendor: null``. An own row's
+# ``idAliases`` and ``legacySlugs`` are names Cursor claims too.
+_BUILTIN_LIST_PREFIX = "availableDefaultModels"
 
-    Cursor sends any ``claude-`` id to its Anthropic key, which cannot point
-    at Router, so Claude models are listed by their Router alias instead.
+
+def builtin_names(settings: dict) -> set[str]:
+    """Names Cursor ships as its own models, from its cached model list.
+
+    Cursor deletes a name the user added that matches one of these as it
+    starts, then serves its own model under it, so setup never writes one.
+    Empty when Cursor hasn't cached its list.
     """
-    by_model = {model: alias for alias, model in aliases.items()}
-    names: list[str] = []
-    for name in model_names:
-        name = by_model.get(name, name)
-        if name and not name.startswith("claude-") and name not in names:
-            names.append(name)
+    names: set[str] = set()
+    for key, value in settings.items():
+        if not key.startswith(_BUILTIN_LIST_PREFIX) or not isinstance(value, list):
+            continue
+        for row in value:
+            if not isinstance(row, dict) or row.get("vendor") is None:
+                continue
+            if isinstance(row.get("name"), str):
+                names.add(row["name"])
+            for key_name in ("idAliases", "legacySlugs"):
+                names.update(_names(row.get(key_name)))
     return names
 
 
@@ -611,22 +626,18 @@ def configure(
     *,
     encrypt=None,
     prompt: bool = True,
-    remove: Iterable[str] = (),
-    remove_owned: Iterable[str] = (),
     model_scope: dict | None = None,
 ) -> dict:
-    """Point Cursor's OpenAI override at Router. Cursor must be quit.
+    """Point Cursor's OpenAI override at Router and list ``model_names``.
+    Cursor must be quit.
 
     ``prompt=False`` never shows the macOS permission dialog: the write then
     succeeds only if the Keychain item was already allowed.
 
-    ``remove`` names models to take back out, from ``planned_removals``. Only
-    what the receipt says setup added or turned on is touched: a row setup
-    added goes, and a row the user added that setup only turned on is turned
-    off again. ``remove_owned`` names go wherever they are, as setup owns
-    them elsewhere: effort-variant names, which the steps may have had the
-    user add by hand. ``model_scope`` is saved in the receipt for the next
-    run.
+    ``model_names`` is the whole list setup wants in Cursor, from Router's
+    Cursor view. Anything setup put in Cursor earlier that isn't in it goes
+    (see ``_sync_lists``); what the user added or turned on stays.
+    ``model_scope`` is saved in the receipt for the next run.
 
     The key is encrypted first, since the keychain dialog can stay open for
     minutes. Only then is Cursor checked, and the settings read and written
@@ -637,7 +648,11 @@ def configure(
         raise CursorSettingsError("Quit Cursor before configuring it.")
     path = state_db_path()
     settings, secret, index = _read(path)
-    receipt = _read_receipt() or {
+    receipt = _read_receipt()
+    # A receipt from before Router computed Cursor's names: what this run
+    # takes out is 0.2.108's, said once.
+    migrated = receipt is not None and receipt.get("version") != RECEIPT_VERSION
+    receipt = receipt or {
         "models_added": [],
         "enabled_added": [],
         "previous": {
@@ -646,39 +661,11 @@ def configure(
             "openAIKeySecret": secret,
         },
     }
-    ai_settings = settings.setdefault("aiSettings", {})
-    added = ai_settings.setdefault("userAddedModels", [])
-    enabled = ai_settings.setdefault("modelOverrideEnabled", [])
-    added_now = []
-    for name in model_names:
-        if name not in added:
-            added.append(name)
-            added_now.append(name)
-            if name not in receipt["models_added"]:
-                receipt["models_added"].append(name)
-        if name not in enabled:
-            enabled.append(name)
-            enabled_added = receipt.setdefault("enabled_added", [])
-            if name not in enabled_added:
-                enabled_added.append(name)
-    # The choice is saved with the first write, so it holds even if the
-    # pruning below can't be saved.
     if model_scope is not None:
         receipt["model_scope"] = model_scope
-    # Everything setup has put in Cursor, removals included: what the
-    # receipt holds until Cursor's database has the new lists.
-    everything = copy.deepcopy(receipt)
-    removed_now = _remove(receipt, added, enabled, set(remove) - set(model_names))
-    for name in dict.fromkeys(remove_owned):
-        if name in model_names:
-            continue
-        present = name in added or name in enabled
-        while name in added:
-            added.remove(name)
-        while name in enabled:
-            enabled.remove(name)
-        if present and name not in removed_now:
-            removed_now.append(name)
+    receipt["version"] = RECEIPT_VERSION
+    receipt["base_url"] = base_url.rstrip("/")
+    change = _sync_lists(receipt, settings, model_names)
     settings["openAIBaseUrl"] = base_url.rstrip("/")
     settings["useOpenAIKey"] = True
     index[_OPENAI_KEY_SECRET] = 1
@@ -686,29 +673,314 @@ def configure(
     # still be undone and a retry cannot record Router's values as previous.
     # Names this run removes stay in it until the write lands, so a failed
     # write never leaves them in Cursor with nothing to undo them.
-    _write_receipt(everything)
+    _write_receipt(change.everything)
     _write(path, settings, encrypted, index)
     if is_running():
         # Cursor may have loaded the settings from before the write, and
         # would then save those back over Router's on quit.
         raise CursorSettingsError("Cursor was opened while setup wrote its settings.")
-    if receipt != everything:
-        # Cursor already has the new lists, so pruning the receipt is cleanup:
-        # if it fails, the receipt still names every row setup added, which
-        # unconfigure and the next run handle the same way.
+    # What Cursor holds now, for the background pass to tell what Cursor
+    # dropped after it starts. A full setup lists every name again.
+    receipt["applied"] = change.listed
+    receipt.pop("dropped", None)
+    _prune_receipt(receipt, change.everything)
+    return {**receipt, **change.report(), "migrated": migrated}
+
+
+class CursorRunningError(CursorSettingsError):
+    """Cursor is open, or opened during the write: its lists wait for it to quit."""
+
+
+class CursorSetupChangedError(CursorSettingsError):
+    """A configure changed Cursor's setup while a background pass ran."""
+
+
+def router_base_url() -> str | None:
+    """The Router URL Cursor sends to, while it is the one setup wrote.
+
+    None when setup never wrote Cursor's settings, or the user has since
+    pointed Cursor elsewhere or turned the key off: Cursor isn't using
+    Router through setup any more, so its list is left alone.
+    """
+    receipt = _read_receipt()
+    if receipt is None:
+        return None
+    try:
+        settings = _read_settings(state_db_path())
+    except CursorSettingsError:
+        return None
+    current = settings.get("openAIBaseUrl")
+    if not isinstance(current, str) or settings.get("useOpenAIKey") is not True:
+        return None
+    recorded = receipt.get("base_url")
+    if isinstance(recorded, str) and recorded.rstrip("/") != current.rstrip("/"):
+        return None
+    return current.rstrip("/")
+
+
+def apply_model_list(
+    base_url: str,
+    model_names: list[str],
+    *,
+    model_scope: dict | None = None,
+    expected_scope: object = None,
+) -> dict:
+    """Bring Cursor's model lists in line with ``model_names``, and nothing else.
+
+    The background's writer: only ``aiSettings.userAddedModels`` and
+    ``modelOverrideEnabled`` change. The URL, the key, its secret row and the
+    Keychain are never read or written, so it never shows a dialog, and it
+    never quits Cursor.
+
+    The change is worked out from what Cursor's database holds, not from what
+    setup last wrote. Names setup listed that Cursor has since dropped (it
+    deletes names that clash with its own models as it starts) are reported
+    in ``dropped_now`` and not added back until the next full setup.
+
+    ``expected_scope`` is the saved model-list choice ``model_names`` was
+    read for; a configure that saved another one meanwhile wins, and this
+    raises CursorSetupChangedError with nothing written.
+
+    Returns ``{"changed": False}`` when the lists already match. Raises
+    CursorRunningError, with nothing written, while Cursor runs and there is
+    something to write, or after the write when Cursor started meanwhile.
+    """
+    path = state_db_path()
+    receipt = _read_receipt()
+    if receipt is None:
+        raise CursorSettingsError("Cursor isn't set up for Router.")
+    settings = _read_settings(path)
+    if not _uses_router(settings, base_url):
+        raise CursorSettingsError("Cursor no longer uses this Router.")
+    migrated = receipt.get("version") != RECEIPT_VERSION
+    plan = copy.deepcopy(receipt)
+    wanted, dropped_now = _without_dropped(plan, settings, model_names)
+    change = _sync_lists(plan, copy.deepcopy(settings), wanted, enable_existing=False)
+    scope_changed = (
+        model_scope is not None and receipt.get("model_scope") != model_scope
+    )
+    if not (change.added or change.removed or dropped_now or migrated or scope_changed):
+        # Nothing to write, but a name Cursor dropped since is remembered
+        # even when Router doesn't list it now, so it stays out if it returns.
+        updated = {**receipt, "applied": change.listed}
+        if plan.get("dropped"):
+            updated["dropped"] = plan["dropped"]
+        else:
+            updated.pop("dropped", None)
+        _prune_receipt(updated, receipt)
+        return {"changed": False, **change.report(), "dropped_now": []}
+    if is_running():
+        raise CursorRunningError("Cursor is open.")
+    with _settings_transaction(path) as (current, save):
+        # Read again under the write lock: what Cursor's database holds now.
+        if not _uses_router(current, base_url):
+            raise CursorSettingsError("Cursor no longer uses this Router.")
+        receipt = _read_receipt()
+        if receipt is None or receipt.get("model_scope") != expected_scope:
+            raise CursorSetupChangedError("Cursor was set up again meanwhile.")
+        wanted, dropped_now = _without_dropped(receipt, current, model_names)
+        if model_scope is not None:
+            receipt["model_scope"] = model_scope
+        receipt["version"] = RECEIPT_VERSION
+        receipt["base_url"] = base_url.rstrip("/")
+        change = _sync_lists(receipt, current, wanted, enable_existing=False)
+        # As in configure: the receipt names every row before the write.
+        _write_receipt(change.everything)
+        save(current)
+    if is_running():
+        raise CursorRunningError("Cursor was opened while its model list was written.")
+    receipt["applied"] = change.listed
+    _prune_receipt(receipt, change.everything)
+    return {
+        "changed": True,
+        **change.report(),
+        "dropped_now": dropped_now,
+        "migrated": migrated,
+    }
+
+
+def _without_dropped(
+    receipt: dict, settings: dict, model_names: Iterable[str]
+) -> tuple[list[str], list[str]]:
+    """``model_names`` less what Cursor dropped after setup listed it; also
+    returns the names first seen dropped now. Edits ``receipt["dropped"]``.
+
+    A name counts as dropped when setup wrote it (``applied``) and Cursor's
+    list no longer has it. Cursor or the user took it out; either way adding
+    it back would only be undone again.
+    """
+    ai_settings = settings.get("aiSettings")
+    added = (
+        (ai_settings or {}).get("userAddedModels")
+        if isinstance(ai_settings, dict)
+        else None
+    )
+    present = set(added) if isinstance(added, list) else set()
+    names = list(dict.fromkeys(model_names))
+    applied = receipt.get("applied")
+    previous = set(receipt.get("dropped") or [])
+    gone = {
+        name
+        for name in (applied if isinstance(applied, list) else [])
+        if name not in present
+    }
+    # Kept whether or not Router still lists them, so a name that leaves the
+    # catalog and comes back stays out; only a full configure resets this.
+    # One the user added back themselves is theirs again.
+    dropped = sorted((previous | gone) - present)
+    if dropped:
+        receipt["dropped"] = dropped
+    else:
+        receipt.pop("dropped", None)
+    return (
+        [name for name in names if name not in dropped],
+        [name for name in names if name in gone - previous],
+    )
+
+
+@contextlib.contextmanager
+def _settings_transaction(path: Path):
+    """Cursor's settings row under SQLite's write lock: yields the settings
+    and a ``save`` that writes them back in the same transaction. Only that
+    one row is read or written."""
+    try:
+        connection = sqlite3.connect(
+            path.as_uri() + "?mode=rw", uri=True, timeout=5, isolation_level=None
+        )
+    except sqlite3.Error as exc:
+        raise CursorSettingsError("Cursor's settings could not be read.") from exc
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            "SELECT value FROM ItemTable WHERE key = ?", (_SETTINGS_KEY,)
+        ).fetchone()
         try:
-            _write_receipt(receipt)
-        except CursorSettingsError:
-            pass
-    return {**receipt, "added_now": added_now, "removed_now": removed_now}
+            settings = json.loads(row[0]) if row else None
+        except (UnicodeError, ValueError):
+            settings = None
+        if not isinstance(settings, dict):
+            raise CursorSettingsError("Cursor's settings could not be read.")
+
+        def save(updated: dict) -> None:
+            connection.execute(
+                "UPDATE ItemTable SET value = ? WHERE key = ?",
+                (_stringify(updated), _SETTINGS_KEY),
+            )
+
+        yield settings, save
+        connection.execute("COMMIT")
+    except BaseException as exc:
+        if connection.in_transaction:
+            connection.execute("ROLLBACK")
+        if isinstance(exc, sqlite3.Error):
+            raise CursorSettingsError(
+                "Cursor's settings could not be written."
+            ) from exc
+        raise
+    finally:
+        connection.close()
 
 
-def _remove(receipt: dict, added: list, enabled: list, names: set[str]) -> list[str]:
-    """Take ``names`` out where setup put them; edits all three in place."""
+# The receipt's shape since Router computes Cursor's names. Version 1, from
+# 0.2.108, has the same fields bar these two and model_scope's efforts.
+RECEIPT_VERSION = 2
+
+
+@dataclass
+class ListChange:
+    """What one write does to Cursor's model lists."""
+
+    # The receipt as it must stand until Cursor's database has the new lists:
+    # every row setup ever put there, removals included.
+    everything: dict
+    added: list[str] = field(default_factory=list)
+    removed: list[str] = field(default_factory=list)
+    # Names Router listed that are Cursor's own models, so never written.
+    builtin: list[str] = field(default_factory=list)
+    # The names Cursor lists once written: the wanted ones, less built-ins.
+    listed: list[str] = field(default_factory=list)
+
+    def report(self) -> dict:
+        return {
+            "added_now": self.added,
+            "removed_now": self.removed,
+            "builtin_collisions": self.builtin,
+        }
+
+
+def _sync_lists(
+    receipt: dict,
+    settings: dict,
+    model_names: Iterable[str],
+    *,
+    enable_existing: bool = True,
+) -> ListChange:
+    """Make Cursor's lists hold ``model_names``; edits receipt and settings.
+
+    Setup's rows are the ones the receipt says it added (``models_added``)
+    or turned on (``enabled_added``). A wanted name is added and turned on;
+    one of setup's rows that isn't wanted goes, and a row the user added
+    that setup only turned on is turned off again. Nothing else changes, so
+    the user's own models and toggles stay as they are. A name Cursor ships
+    as its own is never written: Cursor would delete it and serve its own.
+
+    Without ``enable_existing`` (the background's pass), only names added now
+    are turned on: one already listed that the user turned off stays off.
+    """
+    ai_settings = settings.setdefault("aiSettings", {})
+    if not isinstance(ai_settings, dict):
+        ai_settings = settings["aiSettings"] = {}
+    added = _list(ai_settings, "userAddedModels")
+    enabled = _list(ai_settings, "modelOverrideEnabled")
+    models_added = receipt.setdefault("models_added", [])
+    enabled_added = receipt.setdefault("enabled_added", list(models_added))
+    builtin = builtin_names(settings)
+    wanted = list(dict.fromkeys(model_names))
+    change = ListChange(everything={}, builtin=[n for n in wanted if n in builtin])
+    wanted = [name for name in wanted if name not in builtin]
+    change.listed = list(wanted)
+    for name in wanted:
+        if name not in added:
+            added.append(name)
+            change.added.append(name)
+            if name not in models_added:
+                models_added.append(name)
+        if name not in enabled and (enable_existing or name in change.added):
+            enabled.append(name)
+            if name not in enabled_added:
+                enabled_added.append(name)
+    change.everything = copy.deepcopy(receipt)
+    change.removed = _remove(receipt, added, enabled, set(wanted))
+    return change
+
+
+def _list(ai_settings: dict, key: str) -> list:
+    value = ai_settings.get(key)
+    if not isinstance(value, list):
+        value = ai_settings[key] = []
+    return value
+
+
+def _prune_receipt(receipt: dict, everything: dict) -> None:
+    """Drop removed names from the receipt once Cursor's lists are written.
+
+    Cleanup only: if it fails, the receipt still names every row setup
+    added, which unconfigure and the next run handle the same way.
+    """
+    if receipt == everything:
+        return
+    try:
+        _write_receipt(receipt)
+    except CursorSettingsError:
+        pass
+
+
+def _remove(receipt: dict, added: list, enabled: list, keep: set[str]) -> list[str]:
+    """Take setup's rows that aren't in ``keep`` out; edits all three in place."""
     models_added = receipt.setdefault("models_added", [])
     enabled_added = receipt.setdefault("enabled_added", list(models_added))
     removed: list[str] = []
-    for name in [name for name in models_added if name in names]:
+    for name in [name for name in models_added if name not in keep]:
         # Setup added the row, so the row goes, and its toggle with it when
         # setup turned that on. A toggle the user had on already stays theirs.
         present = name in added or name in enabled
@@ -721,7 +993,7 @@ def _remove(receipt: dict, added: list, enabled: list, names: set[str]) -> list[
         models_added.remove(name)
         if present:
             removed.append(name)
-    for name in [name for name in enabled_added if name in names]:
+    for name in [name for name in enabled_added if name not in keep]:
         # The user added the row and setup only turned it on: turn it off.
         present = name in enabled
         while name in enabled:
@@ -730,48 +1002,6 @@ def _remove(receipt: dict, added: list, enabled: list, names: set[str]) -> list[
         if present:
             removed.append(name)
     return removed
-
-
-def planned_removals(wanted: Iterable[str]) -> list[str]:
-    """Names configure would take out of Cursor's list to keep only ``wanted``.
-
-    Only names the receipt says setup added or turned on, and that Cursor
-    still lists; never a model the user added and turned on themselves.
-    Empty when this CLI never wrote Cursor's settings.
-    """
-    receipt = _read_receipt()
-    if receipt is None:
-        return []
-    wanted = set(wanted)
-    models_added = [n for n in receipt.get("models_added") or [] if isinstance(n, str)]
-    enabled_added = [
-        n
-        for n in receipt.get("enabled_added", models_added) or []
-        if isinstance(n, str)
-    ]
-    listed: set[str] | None = None
-    turned_on: set[str] | None = None
-    if running_pids() == []:
-        try:
-            settings, _, _ = _read(state_db_path())
-        except CursorSettingsError:
-            pass
-        else:
-            ai_settings = settings.get("aiSettings") or {}
-            if isinstance(ai_settings, dict):
-                listed = set(_names(ai_settings.get("userAddedModels")))
-                turned_on = set(_names(ai_settings.get("modelOverrideEnabled")))
-    removals: list[str] = []
-    for name in [*models_added, *enabled_added]:
-        if name in wanted or name in removals:
-            continue
-        if name in models_added:
-            present = listed is None or name in listed or name in (turned_on or ())
-        else:
-            present = turned_on is None or name in turned_on
-        if present:
-            removals.append(name)
-    return removals
 
 
 def _names(value: object) -> list[str]:
@@ -1071,6 +1301,32 @@ def _keychain_password(prompt: bool) -> bytes:
         security.SecKeychainItemFreeContent(None, data)
 
 
+def _read_settings(path: Path) -> dict:
+    """Cursor's settings row alone, read the way ``_connect_to_read`` opens
+    the file: read-only while Cursor may be running."""
+    try:
+        connection = _connect_to_read(path)
+        try:
+            row = connection.execute(
+                "SELECT value FROM ItemTable WHERE key = ?", (_SETTINGS_KEY,)
+            ).fetchone()
+        finally:
+            connection.close()
+        settings = json.loads(row[0]) if row else {}
+    except (sqlite3.Error, OSError, UnicodeError, ValueError) as exc:
+        raise CursorSettingsError("Cursor's settings could not be read.") from exc
+    if not isinstance(settings, dict):
+        raise CursorSettingsError("Cursor's settings could not be read.")
+    return settings
+
+
+def _uses_router(settings: dict, base_url: str) -> bool:
+    return (
+        settings.get("openAIBaseUrl") == base_url.rstrip("/")
+        and settings.get("useOpenAIKey") is True
+    )
+
+
 def _read(path: Path) -> tuple[dict, str | None, dict]:
     """Return Cursor's settings, the encrypted OpenAI key, and the secret index.
 
@@ -1105,8 +1361,8 @@ def _write(path: Path, settings: dict, secret: str | None, index: dict) -> None:
     )
     try:
         with sqlite3.connect(path, timeout=5) as connection:
-            connection.execute(upsert, (_SETTINGS_KEY, json.dumps(settings)))
-            connection.execute(upsert, (_SECRET_INDEX_KEY, json.dumps(index)))
+            connection.execute(upsert, (_SETTINGS_KEY, _stringify(settings)))
+            connection.execute(upsert, (_SECRET_INDEX_KEY, _stringify(index)))
             if secret is None:
                 connection.execute(
                     "DELETE FROM ItemTable WHERE key = ?", (_OPENAI_KEY_SECRET,)
@@ -1129,6 +1385,24 @@ def _read_receipt() -> dict | None:
     if not isinstance(receipt, dict) or not isinstance(receipt.get("previous"), dict):
         return None
     return receipt
+
+
+def _stringify(value: object) -> str:
+    """JSON as Cursor writes it (JSON.stringify), so a restore is byte-exact."""
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
+
+def legacy_model_names() -> list[str]:
+    """The names a receipt from before Router named Cursor's models says
+    setup added or turned on; empty once a run has migrated it."""
+    receipt = _read_receipt()
+    if receipt is None or receipt.get("version") == RECEIPT_VERSION:
+        return []
+    names = [
+        *(receipt.get("models_added") or []),
+        *(receipt.get("enabled_added") or []),
+    ]
+    return list(dict.fromkeys(name for name in names if isinstance(name, str)))
 
 
 def has_receipt() -> bool:

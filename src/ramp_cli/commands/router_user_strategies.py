@@ -1,8 +1,8 @@
 """User-level Router routing profiles over the same endpoints Router web uses.
 
-Profiles are a named set of routing settings
-and the keys that route by it. Every key always belongs to exactly one profile,
-so removing a key from a profile moves it back to the account default.
+Profiles are a named set of routing settings and the keys that route by it.
+Keys can't be added to a profile; a key removed from one routes by the
+account settings.
 """
 
 from __future__ import annotations
@@ -47,13 +47,11 @@ _EXCLUSIVE = {
     "auto_routing_enabled": "switchyard_routing_enabled",
 }
 _NAME_MAX = 64
-_ASSIGN_BATCH = 100
 _BACK = "__profiles_back__"
 _CREATE = "__profiles_create__"
 _SAVE = "__profiles_save__"
 _DELETE = "__profiles_delete__"
 _NAME = "__profiles_name__"
-_KEYS = "__profiles_keys__"
 AUTO_ROUTING_CHOICES = {"on": True, "off": False, "account": None}
 
 
@@ -130,7 +128,7 @@ class ProfileDraft:
 
     def rebase(self, profile: dict) -> None:
         """Refresh the saved baseline without discarding the user's desired edits."""
-        added, removed = self.added_keys, self.removed_keys
+        removed = self.removed_keys
         settings_edits = {
             name: deepcopy(value)
             for name, value in self.settings.items()
@@ -138,9 +136,9 @@ class ProfileDraft:
         }
         renamed = self.name != self.original_name
         saved = self.from_profile(profile)
-        # Carry only the user's membership edits onto the fresh server state.
-        # Untouched keys may have been moved by another command while editing.
-        self.keys = (saved.keys | added) - removed
+        # Carry only the user's removals onto the fresh server state.
+        # Untouched keys may have been removed by another command while editing.
+        self.keys = saved.keys - removed
         self.profile_id = saved.profile_id
         self.is_default = saved.is_default
         if not renamed:
@@ -149,10 +147,6 @@ class ProfileDraft:
         self.original_name = saved.name
         self.original_settings = saved.settings
         self.original_keys = saved.keys
-
-    @property
-    def added_keys(self) -> set[str]:
-        return self.keys - self.original_keys
 
     @property
     def removed_keys(self) -> set[str]:
@@ -189,7 +183,7 @@ class ProfileDraft:
             for field_name, title in PROFILE_SETTINGS
             if self.settings[field_name] != self.original_settings.get(field_name)
         ]
-        if self.added_keys or self.removed_keys:
+        if self.removed_keys:
             described.append("API keys")
         return described
 
@@ -245,13 +239,6 @@ def _match(profiles: list[dict], reference: str, *, param: str) -> dict:
     )
 
 
-def _default_profile(profiles: list[dict]) -> dict:
-    default = next((p for p in profiles if p.get("is_default")), None)
-    if default is None:
-        raise RampCLIError("Router did not return a default strategy.")
-    return default
-
-
 def _validate_name(value: str) -> str | bool:
     name = value.strip()
     if not name:
@@ -263,10 +250,13 @@ def _validate_name(value: str) -> str | bool:
     return True
 
 
-def plan_requests(draft: ProfileDraft, default_id: str | None) -> list[dict]:
+def _detach_path(key_id: str) -> str:
+    return f"/client/api-keys/{key_id}/routing-profile"
+
+
+def plan_requests(draft: ProfileDraft) -> list[dict]:
     """Every request a save sends, in order; also the --dry-run output."""
     requests: list[dict] = []
-    target = draft.profile_id or "{new_profile_id}"
     if draft.profile_id is None:
         requests.append(
             {
@@ -279,66 +269,31 @@ def plan_requests(draft: ProfileDraft, default_id: str | None) -> list[dict]:
         requests.append(
             {
                 "method": "PATCH",
-                "path": f"/client/routing-profiles/{target}",
+                "path": f"/client/routing-profiles/{draft.profile_id}",
                 "body": body,
             }
         )
-    added = sorted(draft.added_keys)
-    for start in range(0, len(added), _ASSIGN_BATCH):
-        requests.append(
-            {
-                "method": "POST",
-                "path": f"/client/routing-profiles/{target}/assignments",
-                "body": {"api_key_ids": added[start : start + _ASSIGN_BATCH]},
-            }
-        )
-    removed = sorted(draft.removed_keys)
-    if removed and default_id is None:
-        raise RampCLIError("Router did not return a default strategy.")
-    for start in range(0, len(removed), _ASSIGN_BATCH):
-        requests.append(
-            {
-                "method": "POST",
-                "path": f"/client/routing-profiles/{default_id}/assignments",
-                "body": {"api_key_ids": removed[start : start + _ASSIGN_BATCH]},
-            }
-        )
+    for key_id in sorted(draft.removed_keys):
+        requests.append({"method": "DELETE", "path": _detach_path(key_id)})
     return requests
 
 
-def save_draft(
-    client: RouterUserClient, draft: ProfileDraft, default_id: str | None
-) -> dict:
-    """Send the draft: settings first, then key moves. Returns the saved profile."""
-    if draft.is_default and draft.removed_keys:
-        raise click.UsageError(
-            "Keys leave the default strategy by joining another strategy."
-        )
+def save_draft(client: RouterUserClient, draft: ProfileDraft) -> dict:
+    """Send the draft: settings first, then key removals. Returns the saved profile."""
     removed = sorted(draft.removed_keys)
-    if removed and default_id is None:
-        raise RampCLIError("Router did not return a default strategy.")
     profile: dict | None = None
     try:
         if draft.profile_id is None:
             profile = client.post("/client/routing-profiles", json=draft.create_body())
-            # A later assignment failure must never turn a retry into another
+            # A later request failure must never turn a retry into another
             # create. Retain the ID as soon as creation is confirmed.
             draft.profile_id = str(profile["id"])
         elif body := draft.patch_body():
             profile = client.patch(
                 f"/client/routing-profiles/{draft.profile_id}", json=body
             )
-        added = sorted(draft.added_keys)
-        for start in range(0, len(added), _ASSIGN_BATCH):
-            profile = client.post(
-                f"/client/routing-profiles/{draft.profile_id}/assignments",
-                json={"api_key_ids": added[start : start + _ASSIGN_BATCH]},
-            )
-        for start in range(0, len(removed), _ASSIGN_BATCH):
-            client.post(
-                f"/client/routing-profiles/{default_id}/assignments",
-                json={"api_key_ids": removed[start : start + _ASSIGN_BATCH]},
-            )
+        for key_id in removed:
+            client.delete(_detach_path(key_id))
         if removed or profile is None:
             profile = client.get(f"/client/routing-profiles/{draft.profile_id}")
     except (ApiError, httpx.TransportError):
@@ -359,75 +314,13 @@ def save_draft(
 # --- Interactive editor ----------------------------------------------------
 
 
-def _key_label(key: dict, owner: str | None) -> str:
-    name = str(key.get("name") or "(unnamed)")
-    status = "" if key.get("enabled") else " · Disabled"
-    suffix = f" · now on {owner}" if owner else ""
-    return f"{name} · {key['id']}{status}{suffix}"
-
-
-def _other_owner(
-    owners: dict[str, tuple[str, str]], key_id: str, profile_id: str | None
-) -> str | None:
-    """The strategy a key would move away from, if it's not this one."""
-    owner = owners.get(key_id)
-    return owner[1] if owner and owner[0] != profile_id else None
-
-
-def _pick_keys(
-    draft: ProfileDraft,
-    keys: list[dict],
-    owners: dict[str, tuple[str, str]],
-    *,
-    style: questionary.Style | None,
-    pointer: str,
-) -> None:
-    if not keys:
-        click.echo("You don't have any API keys yet.")
-        return
-    selected = _ask(
-        questionary.checkbox(
-            f"API keys using {draft.name or 'this strategy'}",
-            choices=[
-                questionary.Choice(
-                    _key_label(key, _other_owner(owners, key["id"], draft.profile_id)),
-                    value=key["id"],
-                    checked=key["id"] in draft.keys,
-                )
-                for key in keys
-            ],
-            style=style,
-            pointer=pointer,
-            instruction="(space to toggle, enter to confirm, Esc to cancel)",
-        )
-    )
-    if selected is None:
-        return
-    chosen = set(selected)
-    if draft.is_default and not draft.original_keys <= chosen:
-        click.echo(
-            "Keys leave the default strategy by joining another strategy; "
-            "kept them selected."
-        )
-        chosen |= draft.original_keys
-    draft.keys = chosen
-
-
 def _edit_profile(
     client: RouterUserClient,
     draft: ProfileDraft,
-    keys: list[dict],
-    profiles: list[dict],
     *,
     style: questionary.Style | None,
     pointer: str,
 ) -> None:
-    default_id = str(_default_profile(profiles)["id"]) if profiles else None
-    owners = {
-        key_id: (str(p["id"]), str(p.get("name") or ""))
-        for p in profiles
-        for key_id in p.get("assigned_api_key_ids") or []
-    }
     if draft.profile_id is None:
         name = _ask(
             questionary.text("Strategy name", validate=_validate_name, style=style)
@@ -454,12 +347,6 @@ def _edit_profile(
             )
             for field_name, label in PROFILE_SETTINGS
         ]
-        count = len(draft.keys)
-        choices.append(
-            questionary.Choice(
-                f"API keys: {count} {'key' if count == 1 else 'keys'}", value=_KEYS
-            )
-        )
         choices.append(questionary.Separator())
         choices.append(
             questionary.Choice(
@@ -518,11 +405,9 @@ def _edit_profile(
                 draft.set_setting(action, AUTO_ROUTING_CHOICES[chosen])
         elif action in dict(PROFILE_SETTINGS):
             draft.set_setting(action, not draft.settings[action])
-        elif action == _KEYS:
-            _pick_keys(draft, keys, owners, style=style, pointer=pointer)
         elif action == _SAVE:
             try:
-                saved = save_draft(client, draft, default_id)
+                saved = save_draft(client, draft)
             except ApiError as error:
                 click.secho(f"Couldn't save: {api_error_message(error)}", fg="red")
                 if draft.profile_id is not None:
@@ -536,8 +421,8 @@ def _edit_profile(
         elif action == _DELETE:
             moved = len(draft.original_keys)
             note = (
-                f" Its {moved} {'key' if moved == 1 else 'keys'} will move to your "
-                "default strategy."
+                f" Its {moved} {'key' if moved == 1 else 'keys'} will route by your "
+                "account settings."
                 if moved
                 else ""
             )
@@ -548,7 +433,7 @@ def _edit_profile(
             ):
                 continue
             try:
-                delete_profile(client, draft.profile_id, default_id, moved)
+                delete_profile(client, draft.profile_id)
             except ApiError as error:
                 click.secho(f"Couldn't delete: {api_error_message(error)}", fg="red")
                 continue
@@ -556,23 +441,18 @@ def _edit_profile(
             return
 
 
-def delete_profile(
-    client: RouterUserClient, profile_id: str, default_id: str | None, assigned: int
-) -> None:
-    params = {"reassign_to": default_id} if assigned and default_id else None
-    client.delete(f"/client/routing-profiles/{profile_id}", params=params)
+def delete_profile(client: RouterUserClient, profile_id: str) -> None:
+    client.delete(f"/client/routing-profiles/{profile_id}")
 
 
 def run_profiles_picker(
     client: RouterUserClient,
-    all_keys: Callable[[RouterUserClient], list[dict]],
     *,
     style: questionary.Style | None,
     pointer: str,
 ) -> None:
     while True:
         profiles = _profiles(client)
-        keys = all_keys(client)
         choice = _ask(
             questionary.select(
                 "Choose a strategy",
@@ -604,7 +484,7 @@ def run_profiles_picker(
                 next(p for p in profiles if str(p["id"]) == choice)
             )
         )
-        _edit_profile(client, draft, keys, profiles, style=style, pointer=pointer)
+        _edit_profile(client, draft, style=style, pointer=pointer)
         click.echo()
 
 
@@ -713,11 +593,8 @@ def output_profile(
         _output(ctx, profile)
 
 
-def dry_run_output(
-    ctx: click.Context, draft: ProfileDraft, profiles: list[dict]
-) -> None:
-    default_id = str(_default_profile(profiles)["id"]) if profiles else None
-    requests = plan_requests(draft, default_id)
+def dry_run_output(ctx: click.Context, draft: ProfileDraft) -> None:
+    requests = plan_requests(draft)
     if ctx.obj.get("agent_mode"):
         print_agent_json(requests)
     else:
@@ -749,7 +626,7 @@ def run_user_strategies(
     if not _interactive_keys(ctx):
         output_profiles(ctx, _profiles(client))
         return
-    run_profiles_picker(client, _all_keys, style=style, pointer=pointer)
+    run_profiles_picker(client, style=style, pointer=pointer)
 
 
 def output_user_strategies(ctx: click.Context) -> None:
@@ -790,13 +667,10 @@ def register_user_strategy_commands(
     @click.option("--name", help=f"Strategy name (1-{_NAME_MAX} characters).")
     @_setting_options
     @click.option(
-        "--key", "keys", multiple=True, help="API key ID to move onto it (repeatable)."
-    )
-    @click.option(
         "--dry-run", is_flag=True, help="Print the requests without sending them."
     )
     @click.pass_context
-    def create(ctx, name, cost_efficient, switchyard, auto_routing, keys, dry_run):
+    def create(ctx, name, cost_efficient, switchyard, auto_routing, dry_run):
         _reject_key_selectors(ctx, "create")
         if not any(
             (
@@ -804,22 +678,18 @@ def register_user_strategy_commands(
                 cost_efficient is not None,
                 switchyard is not None,
                 auto_routing is not None,
-                keys,
                 dry_run,
             )
         ) and router_ui.launch(ctx, "profile"):
             return
         client = _client(ctx)
-        profiles = _profiles(client)
         flags_given = any(
             value is not None for value in (cost_efficient, switchyard, auto_routing)
-        ) or bool(keys)
+        )
         if name is None and not flags_given and not dry_run and _interactive_keys(ctx):
             _edit_profile(
                 client,
                 ProfileDraft.new(),
-                _all_keys(client),
-                profiles,
                 style=resolve_picker_style(picker_style),
                 pointer=picker_pointer,
             )
@@ -837,28 +707,20 @@ def register_user_strategy_commands(
             switchyard=switchyard,
             auto_routing=auto_routing,
         )
-        if keys:
-            draft.keys = _owned_key_ids(_all_keys(client), keys, "--key")
         if dry_run:
-            dry_run_output(ctx, draft, profiles)
+            dry_run_output(ctx, draft)
             return
-        default_id = str(_default_profile(profiles)["id"])
-        output_profile(
-            ctx, save_draft(client, draft, default_id), f"Created {draft.name}."
-        )
+        output_profile(ctx, save_draft(client, draft), f"Created {draft.name}.")
 
-    @group.command("edit", help="Change a routing strategy or which keys use it.")
+    @group.command("edit", help="Change a routing strategy or remove keys from it.")
     @click.argument("profile", metavar="STRATEGY")
     @click.option("--name", help="Rename the strategy.")
     @_setting_options
     @click.option(
-        "--add-key", "add_keys", multiple=True, help="API key ID to move onto it."
-    )
-    @click.option(
         "--remove-key",
         "remove_keys",
         multiple=True,
-        help="API key ID to move back to your default strategy.",
+        help="API key ID to remove; it then routes by your account settings.",
     )
     @click.option(
         "--dry-run", is_flag=True, help="Print the requests without sending them."
@@ -871,7 +733,6 @@ def register_user_strategy_commands(
         cost_efficient,
         switchyard,
         auto_routing,
-        add_keys,
         remove_keys,
         dry_run,
     ):
@@ -881,7 +742,7 @@ def register_user_strategy_commands(
                 value is not None
                 for value in (name, cost_efficient, switchyard, auto_routing)
             )
-            and not (add_keys or remove_keys or dry_run)
+            and not (remove_keys or dry_run)
             and router_ui.launch(ctx, "profile", profile_id=profile)
         ):
             return
@@ -891,7 +752,7 @@ def register_user_strategy_commands(
         flags_given = any(
             value is not None
             for value in (name, cost_efficient, switchyard, auto_routing)
-        ) or bool(add_keys or remove_keys)
+        ) or bool(remove_keys)
         if not flags_given and not dry_run:
             if not _interactive_keys(ctx):
                 raise click.UsageError(
@@ -900,8 +761,6 @@ def register_user_strategy_commands(
             _edit_profile(
                 client,
                 draft,
-                _all_keys(client),
-                profiles,
                 style=resolve_picker_style(picker_style),
                 pointer=picker_pointer,
             )
@@ -919,29 +778,21 @@ def register_user_strategy_commands(
             switchyard=switchyard,
             auto_routing=auto_routing,
         )
-        if add_keys or remove_keys:
-            owned = _all_keys(client)
-            draft.keys |= _owned_key_ids(owned, add_keys, "--add-key")
-            removing = _owned_key_ids(owned, remove_keys, "--remove-key")
-            if draft.is_default and removing & draft.keys:
-                raise click.UsageError(
-                    "Keys leave the default strategy by joining another strategy."
-                )
-            draft.keys -= removing
+        if remove_keys:
+            draft.keys -= _owned_key_ids(_all_keys(client), remove_keys, "--remove-key")
         if dry_run:
-            dry_run_output(ctx, draft, profiles)
+            dry_run_output(ctx, draft)
             return
         if not draft.changes():
             output_profile(
                 ctx, _match(profiles, profile, param="strategy"), "No changes."
             )
             return
-        default_id = str(_default_profile(profiles)["id"])
-        output_profile(
-            ctx, save_draft(client, draft, default_id), f"Saved {draft.name}."
-        )
+        output_profile(ctx, save_draft(client, draft), f"Saved {draft.name}.")
 
-    @group.command("delete", help="Delete a strategy; its keys move to your default.")
+    @group.command(
+        "delete", help="Delete a strategy; its keys route by your account settings."
+    )
     @click.argument("profile", metavar="STRATEGY")
     @click.option("--yes", is_flag=True, help="Delete without asking for confirmation.")
     @click.pass_context
@@ -961,7 +812,7 @@ def register_user_strategy_commands(
             if not _interactive_keys(ctx):
                 raise click.UsageError("Pass --yes to delete without a prompt.")
             note = (
-                f" Its {assigned} keys will move to your default strategy."
+                f" Its {assigned} keys will route by your account settings."
                 if assigned
                 else ""
             )
@@ -974,9 +825,7 @@ def register_user_strategy_commands(
             ):
                 click.echo("Nothing deleted.")
                 return
-        delete_profile(
-            client, str(target["id"]), str(_default_profile(profiles)["id"]), assigned
-        )
+        delete_profile(client, str(target["id"]))
         if _human(ctx):
             click.echo(f"Deleted {target.get('name')}.")
         else:

@@ -37,6 +37,41 @@ class TestSpecLoading:
         names = [t.name for t in tools]
         assert names == sorted(names)
 
+    def test_agent_wallet_is_retired_but_agent_cards_remain(self, tool_map):
+        assert "post_agent_wallet_policy_publication_resource" not in tool_map
+        assert not any(tool.category == "agent-wallet" for tool in tool_map.values())
+        assert "get-agent-card-creds" in tool_map
+        assert "get-funds" in tool_map
+
+    @pytest.mark.parametrize(
+        ("path", "tags"),
+        [
+            ("/developer/v1/agent-wallet/agents/{agent_id}/policies", ["agent"]),
+            ("/developer/v1/agent-wallet/operations", ["payments"]),
+            ("/developer/v1/agent-wallet/pay", []),
+            ("/developer/v1/agent-tools/publish-policy", ["agent-wallet"]),
+            ("/developer/v1/agent-tools/publish-policy", ["agent_wallet"]),
+            ("/developer/v1/agent-tools/publish-policy", ["Agent Wallet", "agent"]),
+        ],
+    )
+    def test_retired_wallet_operations_and_scopes_are_excluded(
+        self, path, tags, tmp_path
+    ):
+        operation = {
+            "operationId": "retired-wallet-operation",
+            "tags": tags,
+            "x-alias": "policy",
+            "security": [{"oauth2": ["agent_wallet_policy:write"]}],
+            "responses": {"200": {"description": "OK"}},
+        }
+        spec = {"paths": {path: {"get": operation}}}
+        spec_path = tmp_path / "agent-tool-production.json"
+        spec_path.write_text(json.dumps(spec))
+
+        assert parse_spec_dict(spec) == []
+        assert parse_spec(spec_path) == []
+        assert extract_all_scopes(spec_path) == []
+
     def test_all_tools_have_names(self, tools: list[ToolDef]):
         for tool in tools:
             assert tool.name, "Tool has empty name"

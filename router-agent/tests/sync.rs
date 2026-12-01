@@ -181,6 +181,15 @@ async fn decisions() {
     gone.wait().unwrap();
     write(json!(["v7", "none"]), json!({"cowork_wait_pids": [pid]}));
     assert_eq!(s.decide().await, Decision::Refresh("cowork"));
+    // once per set of processes: a pass that failed waits for the next close
+    assert_eq!(s.decide().await, Decision::Idle);
+
+    // a change to Cursor's model list is written once Cursor's processes are gone
+    write(json!(["v7", "none"]), json!({"cursor_wait_pids": [std::process::id()]}));
+    assert_eq!(s.decide().await, Decision::Idle);
+    write(json!(["v7", "none"]), json!({"cursor_wait_pids": [pid]}));
+    assert_eq!(s.decide().await, Decision::Refresh("cursor"));
+    assert_eq!(s.decide().await, Decision::Idle);
 
     // never applied: any answer is a change
     write(serde_json::Value::Null, json!({}));

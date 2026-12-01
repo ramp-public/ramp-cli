@@ -754,7 +754,7 @@ class TestCallbackHtml:
 class TestResolveScopes:
     """Verify _resolve_scopes uses env-specific cached spec when available."""
 
-    def test_does_not_inject_agent_wallet_scope(self, monkeypatch):
+    def test_empty_specs_do_not_inject_scopes(self, monkeypatch):
         monkeypatch.setattr(oauth_module, "configured_scopes", lambda: "")
         monkeypatch.setattr(oauth_module, "_resolve_scope_spec_paths", lambda env: ())
 

@@ -119,9 +119,6 @@ class FakeService:
         self.key_rows.append(key)
         return {**key, "secret": "test-claimed-secret"}
 
-    def key_profiles(self):
-        return self.profiles()
-
     def profiles(self):
         return copy.deepcopy(self.profile_rows)
 
@@ -217,8 +214,8 @@ class FakeService:
             ],
         }
 
-    def create_key(self, name, profile, request_id):
-        self.calls.append(("create", name, profile, request_id))
+    def create_key(self, name, request_id):
+        self.calls.append(("create", name, request_id))
         return {"id": "key-new", "name": name, "secret": "test-once-secret"}
 
     def mutate_key(self, key_id, action, value=""):
@@ -296,10 +293,6 @@ class FakeService:
             "shared_with": ["claude-code"],
             "connection_token": "connection",
         }
-
-    def select_harness_profile(self, client, name, expected):
-        self.calls.append(("profile", client, name, expected))
-        return {"routing_profile": {"id": "p2", "name": name}}
 
     def command(self, arguments, **kwargs):
         self.calls.append(("command", arguments))
@@ -412,7 +405,7 @@ def test_key_creation_secret_is_masked_and_cleared_on_leaving():
             assert isinstance(secret_page, SecretPage)
             assert secret_page.query_one("#secret", Input).password
             assert "secret" not in secret_page.key
-            assert service.calls[0][:3] == ("create", "New key", "default")
+            assert service.calls[0][:2] == ("create", "New key")
             secret_page.reveal()
             assert not secret_page.query_one("#secret", Input).password
             app.back()
@@ -429,11 +422,7 @@ def test_unsaved_changes_require_discard_on_back_navigation_and_quit():
         app = RouterApp(FakeService())
         async with app.run_test(size=(100, 35)) as pilot:
             await settle(app, pilot)
-            app.push(
-                KeyEditPage(
-                    {"id": "key-1", "name": "Coding", "enabled": True}, "rename"
-                )
-            )
+            app.push(KeyEditPage({"id": "key-1", "name": "Coding", "enabled": True}))
             await settle(app, pilot)
             page = app.screen
             page.query_one("#name", Input).value = "Unsaved"
@@ -607,16 +596,17 @@ def test_command_adapter_uses_same_interpreter_noninteractive_and_env_secret(
     assert "test-secret" not in output
 
 
-def test_service_reuses_profile_save_and_validates_ownership(monkeypatch):
+def test_service_reuses_profile_save(monkeypatch):
     service = RouterService({})
-    fake = FakeService()
-    monkeypatch.setattr(service, "profiles", fake.profiles)
-    monkeypatch.setattr(service, "keys", fake.keys)
+    sent = []
+    monkeypatch.setattr(
+        "ramp_cli.router_ui.service.save_draft",
+        lambda client, draft: sent.append(draft) or {"id": "saved"},
+    )
     draft = ProfileDraft.new()
     draft.name = "New"
-    draft.keys = {"foreign"}
-    with pytest.raises(click.BadParameter, match="no longer"):
-        service.save_profile(draft)
+    assert service.save_profile(draft) == {"id": "saved"}
+    assert sent == [draft]
 
 
 def test_data_is_plain_terminal_text_and_credentials_are_removed():
@@ -648,8 +638,8 @@ def test_unknown_key_create_retries_same_inputs_with_same_id_only():
         service = FakeService()
         attempts = []
 
-        def create(name, profile, request_id):
-            attempts.append((name, profile, request_id))
+        def create(name, request_id):
+            attempts.append((name, request_id))
             raise httpx.ReadTimeout("Response lost")
 
         service.create_key = create

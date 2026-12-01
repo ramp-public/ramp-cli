@@ -44,7 +44,7 @@ It is stdlib-only, and every subcommand takes `-h`.
 AR="<this skill's dir>/scripts/add_router.py"
 python3 "$AR" check                         # ramp CLI, Router login, key present, .env gitignored, /v1/models
 python3 "$AR" scan [path] [--json]          # SDKs, call sites (tagged/UNTAGGED), provider keys, base URLs
-python3 "$AR" key-create --name <app>-<env> [--env-file .env] [--routing-profile P] [--add-gitignore]
+python3 "$AR" key-create --name <app>-<env> [--env-file .env] [--add-gitignore]
 python3 "$AR" models                        # model IDs this key can call
 python3 "$AR" smoke --meta feature=x --meta environment=development [--workload slug]
 ```

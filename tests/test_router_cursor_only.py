@@ -255,7 +255,7 @@ def test_configure_cursor_enable_agent_says_when_cursor_is_done(service, monkeyp
     assert result.output.count("Cursor: set up") == 1
     assert result.output.rstrip().splitlines()[-1] == (
         "Cursor: set up, with repository tagging on. Open Cursor, and in a new "
-        "chat on This Mac, pick gpt-5.6-sol. If you sign in to a different "
+        "chat on This Mac, pick ramp-gpt-5-6-sol. If you sign in to a different "
         "Cursor account, run 'ramp router configure cursor' again."
     )
 
@@ -366,7 +366,7 @@ def test_refresh_keeps_the_agent_for_cursor_only(monkeypatch):
     _bind()
     result = CliRunner().invoke(cli, ["--human", "router", "refresh"])
     assert result.exit_code == 0, result.output
-    assert "Cursor keeps its Router settings in Cursor" in result.output
+    assert "Cursor was set up by hand" in result.output
     install.assert_called_once_with()
     result = CliRunner().invoke(cli, ["--agent", "router", "refresh"])
     assert result.exit_code == 0, result.output
