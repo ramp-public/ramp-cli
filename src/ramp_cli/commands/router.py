@@ -336,6 +336,9 @@ class RouterModelMetadata:
     max_output_tokens: int
     tool_calls: bool | None
     long_context_token_threshold: int | None = None
+    # The window Router wants Claude Code to auto-compact at, below the
+    # listed context window; None when Router caps nothing for the caller.
+    auto_compact_window: int | None = None
 
 
 def _model_metadata(raw: object, identifier: str) -> RouterModelMetadata:
@@ -392,7 +395,14 @@ def _model_metadata(raw: object, identifier: str) -> RouterModelMetadata:
         if isinstance(tools.get("supported"), bool)
         else None,
         long_context_token_threshold=_long_context_threshold(raw.get("pricing")),
+        auto_compact_window=_optional_token_limit(limits.get("auto_compact_window")),
     )
+
+
+def _optional_token_limit(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
 
 
 def _long_context_threshold(pricing: object) -> int | None:
@@ -10120,6 +10130,8 @@ def _configure_claude_code(
             statusline=statusline,
             model_view_all=model_view == "all",
             shell_environment=os.environ,
+            auto_compact_window=_router_auto_compact_window(models, model),
+            previous_state=previous_state,
         )
         if not router_settings.harness_widget_enabled():
             updated = claude_code.without_router_statusline(updated, path)
@@ -10199,6 +10211,20 @@ def _configure_claude_code(
     # config, not the settings file the lock guards.
     _scrub_stale_fable_verdict()
     return model
+
+
+def _router_auto_compact_window(
+    models: list[RouterModel], model: str | None
+) -> int | None:
+    """Router's auto-compact window for the saved model.
+
+    With no saved model (or one Router no longer lists), Claude Code may run
+    any listed model, so the tightest window Router states applies.
+    """
+    windows = {listed.id: listed.metadata.auto_compact_window for listed in models}
+    if model in windows:
+        return windows[model]
+    return min((w for w in windows.values() if w is not None), default=None)
 
 
 def _prepare_claude_original_settings(
@@ -12489,9 +12515,11 @@ def _refresh_client_models(
     """Write only one setup's model list and default model; return the default.
 
     The background refresh mode. Every other setting (endpoint, key, headers,
-    hooks, status line, auto-compact window, plugin entries) stays as the user
-    has it; configure and `ramp router refresh` are what rewrite those. Only a
-    selection Router made is moved, never one the user chose outside Router.
+    hooks, status line, plugin entries) stays as the user has it; configure
+    and `ramp router refresh` are what rewrite those. Claude Code's
+    auto-compact window moves here only to follow a limit Router lists (see
+    claude_code.plan_auto_compact_update). Only a selection Router made is
+    moved, never one the user chose outside Router.
     Refresh already holds the Hermes and Conductor locks around this call.
     """
     if client == "claude-code":
@@ -12652,6 +12680,12 @@ def _refresh_claude_code_model(
             updated, new_state = claude_code.plan_model_picker_update(
                 updated, new_state, picker_options
             )
+        updated, new_state = claude_code.plan_auto_compact_update(
+            updated,
+            path,
+            new_state,
+            _router_auto_compact_window(models, model),
+        )
         if not router_settings.harness_widget_enabled():
             updated = claude_code.without_router_statusline(updated, path)
         if updated == settings and new_state == state:

@@ -15534,6 +15534,103 @@ def test_full_refresh_still_repairs_the_whole_setup(tmp_path, monkeypatch):
     assert after["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "900000"
 
 
+def _with_auto_compact_window(identifier, window):
+    limits = {"context_window": 1_000_000, "max_output_tokens": 16384}
+    if window is not None:
+        limits["auto_compact_window"] = window
+    return {"id": identifier, "router": _router_metadata(identifier, limits=limits)}
+
+
+def _auto_compact_env(settings_path):
+    return json.loads(settings_path.read_text())["env"].get(
+        "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+    )
+
+
+def test_claude_code_setup_follows_routers_listed_auto_compact_window(
+    tmp_path, monkeypatch
+):
+    settings_path = _configure_claude_for_subagents(
+        monkeypatch, tmp_path, [_with_auto_compact_window("gpt-5.4", 600_000)]
+    )
+    assert _auto_compact_env(settings_path) == "600000"
+
+    # Flag off or the workspace opted out: the field is gone, and Router's
+    # own lowered value goes back to the default cap.
+    _mock_models(monkeypatch, [{"id": "gpt-5.4"}])
+    _refresh_agents()
+    assert _auto_compact_env(settings_path) == "900000"
+
+
+def test_background_refresh_follows_routers_listed_auto_compact_window(
+    tmp_path, monkeypatch
+):
+    settings_path = _configure_claude_for_subagents(
+        monkeypatch, tmp_path, [{"id": "gpt-5.4"}]
+    )
+    assert _auto_compact_env(settings_path) == "900000"
+
+    # The session hook and scheduled job take the background path; a cap
+    # Router turns on must still reach the next session.
+    _mock_models(monkeypatch, [_with_auto_compact_window("gpt-5.4", 600_000)])
+    _background_refresh(monkeypatch)
+    assert _auto_compact_env(settings_path) == "600000"
+
+    _mock_models(monkeypatch, [{"id": "gpt-5.4"}])
+    _background_refresh(monkeypatch)
+    assert _auto_compact_env(settings_path) == "900000"
+
+
+def test_a_missing_listed_window_leaves_the_users_window_alone(tmp_path, monkeypatch):
+    settings_path = _configure_claude_for_subagents(
+        monkeypatch, tmp_path, [{"id": "gpt-5.4"}]
+    )
+    settings = json.loads(settings_path.read_text())
+    settings["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = "800000"
+    settings_path.write_text(json.dumps(settings))
+
+    _refresh_agents()
+
+    assert _auto_compact_env(settings_path) == "800000"
+
+
+def test_a_failed_listing_leaves_the_auto_compact_window_alone(tmp_path, monkeypatch):
+    settings_path = _configure_claude_for_subagents(
+        monkeypatch, tmp_path, [_with_auto_compact_window("gpt-5.4", 600_000)]
+    )
+    before = settings_path.read_text()
+
+    def unreachable(url, **_kwargs):
+        raise httpx.ConnectTimeout("timed out", request=httpx.Request("GET", url))
+
+    monkeypatch.setattr("ramp_cli.commands.router.httpx.get", unreachable)
+    CliRunner().invoke(cli, ["--human", "router", "refresh"])
+
+    assert settings_path.read_text() == before
+
+
+def test_listed_auto_compact_window_is_the_saved_models_or_the_tightest():
+    models = [
+        router_module.RouterModel(
+            id=row["id"],
+            metadata=router_module._model_metadata(row["router"], row["id"]),
+        )
+        for row in (
+            _with_auto_compact_window("claude-opus-5-5[1m]", 600_000),
+            _with_auto_compact_window("claude-sonnet-5[1m]", 500_000),
+            _with_auto_compact_window("gpt-5.4", None),
+        )
+    ]
+
+    window = router_module._router_auto_compact_window
+    assert window(models, "claude-opus-5-5[1m]") == 600_000
+    # The saved model is uncapped: Router asks for nothing.
+    assert window(models, "gpt-5.4") is None
+    # No single model: the tightest window Router lists.
+    assert window(models, None) == 500_000
+    assert window(models[2:], None) is None
+
+
 def test_with_root_model_changes_only_the_root_model_line():
     config = (
         'approval_policy = "never"\nmodel = "a"\nmodel_provider = "ramp-router"\n\n'

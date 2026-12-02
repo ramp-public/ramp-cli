@@ -398,6 +398,9 @@ def _apply_auto_compact_cap(
     environment: dict,
     updated: dict,
     inherited: str | None,
+    cap: int = AUTO_COMPACT_WINDOW_TOKENS,
+    previous: str | None = None,
+    displaced: str | None = None,
 ) -> bool:
     """Pin Claude Code's auto-compact window under the provider input limit.
 
@@ -406,6 +409,13 @@ def _apply_auto_compact_cap(
     Code reads the variable from the settings file first and the shell
     second, and either outranks the ``autoCompactWindow`` setting, so a
     tighter setting counts only where no variable defeats it.
+
+    ``previous`` is the value Router last wrote and ``displaced`` the file
+    value that write replaced. A file entry still holding ``previous`` is
+    Router's, not a user window, so it follows ``cap`` both ways. Off the
+    current cap, it becomes the window the user would run without it, the
+    displaced value or else their ``autoCompactWindow`` setting, when that is
+    within the cap, and the cap otherwise. One already at the cap is left.
 
     The variable is never withdrawn, only left alone or written. The
     session-start refresh runs inside Claude Code, whose environment already
@@ -422,19 +432,29 @@ def _apply_auto_compact_cap(
     snapshot over it, while Router's own earlier write keeps its claim in
     the merged receipt for as long as the value still matches it.
     """
-    ours = str(AUTO_COMPACT_WINDOW_TOKENS)
+    ours = str(cap)
     current = environment.get(AUTO_COMPACT_WINDOW_ENV)
+    setting_window = setting_auto_compact_window(settings.get("autoCompactWindow"))
+    if current is not None and current == previous:
+        if current == ours:
+            return False
+        user_value, user_window = displaced, env_auto_compact_window(displaced)
+        if user_window is None and setting_window is not None:
+            user_value, user_window = str(setting_window), setting_window
+        updated[AUTO_COMPACT_WINDOW_ENV] = (
+            user_value if user_window is not None and user_window <= cap else ours
+        )
+        return True
     current_window = env_auto_compact_window(current)
     inherited_window = env_auto_compact_window(inherited)
     env_window = current_window if current is not None else inherited_window
-    setting_window = setting_auto_compact_window(settings.get("autoCompactWindow"))
     user_windows = [w for w in (env_window, setting_window) if w is not None]
-    if not user_windows or min(user_windows) > AUTO_COMPACT_WINDOW_TOKENS:
+    if not user_windows or min(user_windows) > cap:
         updated[AUTO_COMPACT_WINDOW_ENV] = ours
         return True
 
     def safe(window: int | None) -> bool:
-        return window is not None and window <= AUTO_COMPACT_WINDOW_TOKENS
+        return window is not None and window <= cap
 
     if current is not None:
         if safe(current_window):
@@ -443,6 +463,79 @@ def _apply_auto_compact_cap(
         return False
     updated[AUTO_COMPACT_WINDOW_ENV] = ours
     return True
+
+
+def _auto_compact_cap(router_window: int | None) -> int:
+    """Router's listed window can only lower the default cap."""
+    if router_window is None:
+        return AUTO_COMPACT_WINDOW_TOKENS
+    return min(AUTO_COMPACT_WINDOW_TOKENS, router_window)
+
+
+def _router_auto_compact_record(state: dict | None) -> tuple[str | None, str | None]:
+    """The value Router last wrote and the file value that write displaced."""
+    if not state:
+        return None, None
+    written = state.get("written", {}).get("env", {}).get(AUTO_COMPACT_WINDOW_ENV)
+    captured = state.get("env", {}).get(AUTO_COMPACT_WINDOW_ENV)
+    displaced = (
+        captured.get("value")
+        if isinstance(captured, dict) and captured.get("present")
+        else None
+    )
+    return written, displaced
+
+
+def _snapshots_displaced_window(
+    current: str | None, previous: str | None, written: str
+) -> bool:
+    """Whether a write of the variable records the file value it replaces.
+
+    A first claim always does. So does a listed cap below the default
+    written over a value the user set since Router's last write: lifting
+    that cap, and unconfigure, must give back their window, not an older one.
+    """
+    return previous is None or (
+        current != previous and written != str(AUTO_COMPACT_WINDOW_TOKENS)
+    )
+
+
+def plan_auto_compact_update(
+    settings: dict, path: Path, state: dict, router_window: int | None
+) -> tuple[dict, dict]:
+    """Apply Router's listed auto-compact window in a background refresh.
+
+    Background refreshes otherwise leave the variable to configure and
+    ``ramp router refresh``. They act here only on a file entry, and only
+    when Router lists a window below the default or the entry is still
+    Router's own write, so a cap Router sets, changes or lifts reaches the
+    next session without touching a user's own value while Router sets
+    none. With no file entry they stand down: the scheduled job does not
+    carry the shell's variable, so a tighter export there is invisible.
+    """
+    environment = _environment(settings, path)
+    previous, displaced = _router_auto_compact_record(state)
+    current = environment.get(AUTO_COMPACT_WINDOW_ENV)
+    cap = _auto_compact_cap(router_window)
+    if current is None or (cap == AUTO_COMPACT_WINDOW_TOKENS and current != previous):
+        return settings, state
+    updated_environment = dict(environment)
+    if not _apply_auto_compact_cap(
+        settings, environment, updated_environment, None, cap, previous, displaced
+    ):
+        return settings, state
+    written = updated_environment[AUTO_COMPACT_WINDOW_ENV]
+    snapshots = dict(state["env"])
+    if _snapshots_displaced_window(current, previous, written):
+        snapshots[AUTO_COMPACT_WINDOW_ENV] = {"present": True, "value": current}
+    return {**settings, "env": updated_environment}, {
+        **state,
+        "env": snapshots,
+        "written": {
+            **state["written"],
+            "env": {**state["written"]["env"], AUTO_COMPACT_WINDOW_ENV: written},
+        },
+    }
 
 
 def _environment(settings: dict, path: Path) -> dict:
@@ -833,6 +926,8 @@ def plan_configuration(
     statusline: str | None = None,
     model_view_all: bool = False,
     shell_environment: Mapping[str, str] | None = None,
+    auto_compact_window: int | None = None,
+    previous_state: dict | None = None,
 ) -> tuple[dict, dict]:
     """Return the settings to write and the state needed to undo them.
 
@@ -850,7 +945,10 @@ def plan_configuration(
 
     ``shell_environment`` is the environment Claude Code will inherit beneath
     the settings file; it decides whether the auto-compact cap must override
-    a variable exported there.
+    a variable exported there. ``auto_compact_window`` is the window Router's
+    listing asks Claude Code to compact at; it can only lower the cap.
+    ``previous_state`` is the receipt this configure replaces, which says
+    what Router last wrote there and what that write displaced.
     """
     environment = _environment(settings, path)
     top_level = {}
@@ -908,7 +1006,12 @@ def plan_configuration(
         updated["env"]["ROUTER_API_KEY"] = usage_api_key
     inherited = (shell_environment or {}).get(AUTO_COMPACT_WINDOW_ENV)
     cap_claimed = _apply_auto_compact_cap(
-        settings, environment, updated["env"], inherited
+        settings,
+        environment,
+        updated["env"],
+        inherited,
+        _auto_compact_cap(auto_compact_window),
+        *_router_auto_compact_record(previous_state),
     )
     if model is None:
         updated.pop("model", None)
@@ -1339,6 +1442,14 @@ def merge_states(
     for key, value in fresh["env"].items():
         if key in fresh["written"]["env"] and key not in previous["written"]["env"]:
             environment[key] = value
+    if AUTO_COMPACT_WINDOW_ENV in fresh["written"]["env"]:
+        captured = fresh["env"].get(AUTO_COMPACT_WINDOW_ENV, {})
+        if _snapshots_displaced_window(
+            captured.get("value") if captured.get("present") else None,
+            previous["written"]["env"].get(AUTO_COMPACT_WINDOW_ENV),
+            fresh["written"]["env"][AUTO_COMPACT_WINDOW_ENV],
+        ):
+            environment[AUTO_COMPACT_WINDOW_ENV] = captured
     # A key this configure was responsible for but left alone is released
     # when it no longer holds what Router last wrote: the user changed it, so
     # an older claim would let unconfigure treat a value that merely matches

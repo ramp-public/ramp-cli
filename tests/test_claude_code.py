@@ -625,6 +625,297 @@ def test_routers_own_cap_stays_claimed_across_refreshes(tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("original", "expected"),
+    [
+        # Router's window is lower than both the default cap and the user's.
+        ({}, "600000"),
+        ({"env": {claude_code.AUTO_COMPACT_WINDOW_ENV: "700000"}}, "600000"),
+        # The user already compacts sooner: theirs is kept.
+        ({"env": {claude_code.AUTO_COMPACT_WINDOW_ENV: "500000"}}, "500000"),
+    ],
+)
+def test_routers_listed_window_only_lowers_the_cap(tmp_path, original, expected):
+    path = tmp_path / "settings.json"
+
+    updated, state = claude_code.plan_configuration(
+        original,
+        path,
+        "https://router-api.ramp.com",
+        "secret",
+        "claude-opus-5-5[1m]",
+        auto_compact_window=600_000,
+    )
+
+    assert updated["env"][claude_code.AUTO_COMPACT_WINDOW_ENV] == expected
+    assert claude_code.plan_restoration(updated, path, state) == original
+
+
+def test_a_listed_window_above_the_default_cap_changes_nothing(tmp_path):
+    path = tmp_path / "settings.json"
+
+    updated, _ = claude_code.plan_configuration(
+        {},
+        path,
+        "https://router-api.ramp.com",
+        "secret",
+        "gpt-5.4",
+        auto_compact_window=950_000,
+    )
+
+    assert updated["env"][claude_code.AUTO_COMPACT_WINDOW_ENV] == str(
+        claude_code.AUTO_COMPACT_WINDOW_TOKENS
+    )
+
+
+def test_routers_own_lowered_cap_rises_again_when_router_lifts_it(tmp_path):
+    path = tmp_path / "settings.json"
+    configured, state = claude_code.plan_configuration(
+        {},
+        path,
+        "https://router-api.ramp.com",
+        "secret",
+        "gpt-5.4",
+        auto_compact_window=600_000,
+    )
+    assert configured["env"][claude_code.AUTO_COMPACT_WINDOW_ENV] == "600000"
+
+    # The workspace opts out, so the listing drops the field. The 600K entry
+    # is Router's own write, not a user window, so it must not stick.
+    refreshed, fresh = claude_code.plan_configuration(
+        configured,
+        path,
+        "https://router-api.ramp.com",
+        "secret",
+        "gpt-5.4",
+        previous_state=state,
+    )
+
+    assert refreshed["env"][claude_code.AUTO_COMPACT_WINDOW_ENV] == str(
+        claude_code.AUTO_COMPACT_WINDOW_TOKENS
+    )
+    merged = claude_code.merge_states(state, fresh)
+    assert claude_code.plan_restoration(refreshed, path, merged) == {}
+
+
+def test_a_user_window_is_not_raised_when_router_lifts_its_cap(tmp_path):
+    path = tmp_path / "settings.json"
+    configured, state = claude_code.plan_configuration(
+        {},
+        path,
+        "https://router-api.ramp.com",
+        "secret",
+        "gpt-5.4",
+        auto_compact_window=600_000,
+    )
+    edited = {
+        **configured,
+        "env": {**configured["env"], claude_code.AUTO_COMPACT_WINDOW_ENV: "550000"},
+    }
+
+    refreshed, _ = claude_code.plan_configuration(
+        edited,
+        path,
+        "https://router-api.ramp.com",
+        "secret",
+        "gpt-5.4",
+        previous_state=state,
+    )
+
+    assert refreshed["env"][claude_code.AUTO_COMPACT_WINDOW_ENV] == "550000"
+
+
+def test_lifting_routers_cap_brings_back_the_window_it_displaced(tmp_path):
+    path = tmp_path / "settings.json"
+    original = {"env": {claude_code.AUTO_COMPACT_WINDOW_ENV: "700000"}}
+    configured, state = claude_code.plan_configuration(
+        original,
+        path,
+        "https://router-api.ramp.com",
+        "secret",
+        "gpt-5.4",
+        auto_compact_window=600_000,
+    )
+    assert configured["env"][claude_code.AUTO_COMPACT_WINDOW_ENV] == "600000"
+
+    # Router stops capping: the user's own 700K comes back, not the 900K
+    # default, because Router only ever lowered their window.
+    refreshed, fresh = claude_code.plan_configuration(
+        configured,
+        path,
+        "https://router-api.ramp.com",
+        "secret",
+        "gpt-5.4",
+        previous_state=state,
+    )
+
+    assert refreshed["env"][claude_code.AUTO_COMPACT_WINDOW_ENV] == "700000"
+    merged = claude_code.merge_states(state, fresh)
+    assert claude_code.plan_restoration(refreshed, path, merged) == original
+
+
+def _router_configured(tmp_path, original=None, **options):
+    path = tmp_path / "settings.json"
+    configured, state = claude_code.plan_configuration(
+        original or {},
+        path,
+        "https://router-api.ramp.com",
+        "secret",
+        "gpt-5.4",
+        **options,
+    )
+    return path, configured, state
+
+
+def test_background_refresh_applies_a_listed_window(tmp_path):
+    path, configured, state = _router_configured(tmp_path)
+
+    updated, new_state = claude_code.plan_auto_compact_update(
+        configured, path, state, 600_000
+    )
+
+    assert updated["env"][claude_code.AUTO_COMPACT_WINDOW_ENV] == "600000"
+    assert new_state["written"]["env"][claude_code.AUTO_COMPACT_WINDOW_ENV] == (
+        "600000"
+    )
+    assert claude_code.plan_restoration(updated, path, new_state) == {}
+
+
+def test_background_refresh_first_claim_snapshots_the_users_window(tmp_path):
+    original = {"env": {claude_code.AUTO_COMPACT_WINDOW_ENV: "700000"}}
+    path, configured, state = _router_configured(tmp_path, original)
+    assert claude_code.AUTO_COMPACT_WINDOW_ENV not in state["written"]["env"]
+
+    capped, capped_state = claude_code.plan_auto_compact_update(
+        configured, path, state, 600_000
+    )
+    assert capped["env"][claude_code.AUTO_COMPACT_WINDOW_ENV] == "600000"
+    assert claude_code.plan_restoration(capped, path, capped_state) == original
+
+    lifted, lifted_state = claude_code.plan_auto_compact_update(
+        capped, path, capped_state, None
+    )
+    assert lifted["env"][claude_code.AUTO_COMPACT_WINDOW_ENV] == "700000"
+    assert claude_code.plan_restoration(lifted, path, lifted_state) == original
+
+
+@pytest.mark.parametrize("value", ["950000", "500000"])
+def test_background_refresh_leaves_a_user_window_while_router_lists_none(
+    tmp_path, value
+):
+    path, configured, state = _router_configured(tmp_path)
+    edited = {
+        **configured,
+        "env": {**configured["env"], claude_code.AUTO_COMPACT_WINDOW_ENV: value},
+    }
+
+    # Today's behavior: without a listed window, only configure and
+    # `ramp router refresh` enforce the default cap.
+    assert claude_code.plan_auto_compact_update(edited, path, state, None) == (
+        edited,
+        state,
+    )
+
+
+def _refresh(settings, path, state, **options):
+    refreshed, fresh = claude_code.plan_configuration(
+        settings,
+        path,
+        "https://router-api.ramp.com",
+        "secret",
+        "gpt-5.4",
+        previous_state=state,
+        **options,
+    )
+    return refreshed, claude_code.merge_states(state, fresh)
+
+
+def _with_window(settings, value):
+    return {
+        **settings,
+        "env": {**settings["env"], claude_code.AUTO_COMPACT_WINDOW_ENV: value},
+    }
+
+
+def test_a_listed_cap_over_a_user_edit_keeps_that_edit_to_give_back(tmp_path):
+    # Router wrote 900K; the user lowers it to 700K; then a 600K cap arrives.
+    path, configured, state = _router_configured(tmp_path)
+    capped, state = _refresh(
+        _with_window(configured, "700000"), path, state, auto_compact_window=600_000
+    )
+    assert capped["env"][claude_code.AUTO_COMPACT_WINDOW_ENV] == "600000"
+    assert claude_code.plan_restoration(capped, path, state) == {
+        "env": {claude_code.AUTO_COMPACT_WINDOW_ENV: "700000"}
+    }
+
+    lifted, state = _refresh(capped, path, state)
+
+    assert lifted["env"][claude_code.AUTO_COMPACT_WINDOW_ENV] == "700000"
+    assert claude_code.plan_restoration(lifted, path, state) == {
+        "env": {claude_code.AUTO_COMPACT_WINDOW_ENV: "700000"}
+    }
+
+
+def test_background_cap_over_a_user_edit_keeps_that_edit_to_give_back(tmp_path):
+    path, configured, state = _router_configured(tmp_path)
+    capped, state = claude_code.plan_auto_compact_update(
+        _with_window(configured, "700000"), path, state, 600_000
+    )
+    assert capped["env"][claude_code.AUTO_COMPACT_WINDOW_ENV] == "600000"
+
+    lifted, state = claude_code.plan_auto_compact_update(capped, path, state, None)
+
+    assert lifted["env"][claude_code.AUTO_COMPACT_WINDOW_ENV] == "700000"
+    assert claude_code.plan_restoration(lifted, path, state) == {
+        "env": {claude_code.AUTO_COMPACT_WINDOW_ENV: "700000"}
+    }
+
+
+def test_background_refresh_never_creates_the_variable(tmp_path):
+    # A tighter shell export kept configure from writing. The scheduled job
+    # cannot see the shell, so it must not write a listed cap over it.
+    path, configured, state = _router_configured(
+        tmp_path, shell_environment={claude_code.AUTO_COMPACT_WINDOW_ENV: "500000"}
+    )
+    assert claude_code.AUTO_COMPACT_WINDOW_ENV not in configured["env"]
+
+    assert claude_code.plan_auto_compact_update(configured, path, state, 600_000) == (
+        configured,
+        state,
+    )
+
+
+def test_lifting_a_listed_cap_keeps_a_tighter_setting_in_effect(tmp_path):
+    original = {"autoCompactWindow": 700000}
+    path, configured, state = _router_configured(tmp_path, original)
+    assert claude_code.AUTO_COMPACT_WINDOW_ENV not in configured["env"]
+    capped, state = _refresh(configured, path, state, auto_compact_window=600_000)
+    assert capped["env"][claude_code.AUTO_COMPACT_WINDOW_ENV] == "600000"
+
+    lifted, state = _refresh(capped, path, state)
+
+    # The variable can't be withdrawn, so it carries the setting's window
+    # rather than a 900K that would override it.
+    assert lifted["env"][claude_code.AUTO_COMPACT_WINDOW_ENV] == "700000"
+    assert claude_code.plan_restoration(lifted, path, state) == original
+
+
+def test_routers_default_cap_is_unchanged_beside_a_setting_tightened_later(
+    tmp_path,
+):
+    # Off-state behavior: Router's own 900K stays, as before this change.
+    path, configured, state = _router_configured(tmp_path)
+    tightened = {**configured, "autoCompactWindow": 500000}
+
+    refreshed, _ = _refresh(tightened, path, state)
+
+    assert refreshed["env"][claude_code.AUTO_COMPACT_WINDOW_ENV] == "900000"
+    assert claude_code.plan_auto_compact_update(tightened, path, state, None) == (
+        tightened,
+        state,
+    )
+
+
+@pytest.mark.parametrize(
     ("changed_to", "expected_after_unconfigure"),
     [
         # The user drops their window: the cap is written, and unconfigure
