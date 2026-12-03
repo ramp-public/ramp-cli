@@ -453,6 +453,7 @@ def test_try_refresh__windows_lock_serializes_refresh_rotation(
     class FakeMsvcrt:
         LK_LOCK = 1
         LK_UNLCK = 2
+        LK_NBLCK = 3
 
         def __init__(self):
             self._lock = threading.Lock()
@@ -461,6 +462,11 @@ def test_try_refresh__windows_lock_serializes_refresh_rotation(
         def locking(self, fd: int, mode: int, nbytes: int) -> None:
             if mode == self.LK_LOCK:
                 self._lock.acquire()
+                self.lock_held = True
+            elif mode == self.LK_NBLCK:
+                # Like msvcrt: a locked region raises instead of waiting.
+                if not self._lock.acquire(blocking=False):
+                    raise OSError(36, "Resource deadlock avoided")
                 self.lock_held = True
             else:
                 self.lock_held = False

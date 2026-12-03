@@ -18,6 +18,7 @@ import click
 import httpx
 import questionary
 
+from ramp_cli.auth.refresh import _refresh_lock
 from ramp_cli.client.router_user import (
     DEFAULT_ORIGIN,
     RouterUserClient,
@@ -228,6 +229,27 @@ def _ai_spend_variant(
         "cache_key": "\n" + json.dumps(["breakdown", by, keys]),
         "label": label,
     }
+
+
+def _concurrent_answer_wins(
+    current: object, previous: object, ours: dict, started: str
+) -> bool:
+    """Whether ``current``, which another read of the same view wrote while this
+    one ran (it isn't the copy this one read first), should stand over ``ours``.
+    Router's answers, spend or a denial, are ordered by when they were asked for,
+    so an older one never hides a newer one; a failure never replaces either."""
+    if not isinstance(current, dict) or current == previous:
+        return False
+
+    def answer(data: dict) -> bool:
+        return "available" in data and not data.get("stale")
+
+    if answer(ours):
+        # A stale copy still carries the answer it was made from, and its time.
+        fetched = str(current.get("fetched_at") or "")
+        return "available" in current and fetched > started
+    when = current.get("checked_at") or current.get("fetched_at") or ""
+    return answer(current) or str(when) >= started
 
 
 def _ai_spend_reason(variant: dict, code: int, error: object, text: str) -> str | None:
@@ -1487,6 +1509,7 @@ def register_router_user_commands(
         if isinstance(data, dict) and data.get("available") is False:
             max_age = min(max_age, AI_SPEND_UNAVAILABLE_MAX_AGE)
         if data is None or not 0 <= age < max_age:
+            previous = data
             fetched = {"fetched_at": datetime.now(timezone.utc).isoformat()}
             code, body, text = 0, None, ""
             try:
@@ -1526,8 +1549,23 @@ def register_router_user_commands(
             else:
                 # The file is this variant's own, so a stale copy is never another's.
                 data = {**data, "stale": True, "checked_at": fetched["fetched_at"]}
-            # Failures are written too: wait out --max-age before asking again.
-            _atomic_write(path, data)
+            # Reads of one view can overlap: one that answered sooner may have
+            # written while this one waited, and a failure here doesn't replace it.
+            # The check and the write hold the cache's lock, so two reads that
+            # finish together can't both decide before either writes. One lock for
+            # every view: it covers a read and an atomic write, and lock files are
+            # never deleted (that is unsafe with flock), so one per view would pile up.
+            with _refresh_lock("ai-spend-cache"):
+                try:
+                    current = json.loads(path.read_text())
+                except (OSError, ValueError):
+                    current = None
+                started = fetched["fetched_at"]
+                if _concurrent_answer_wins(current, previous, data, started):
+                    data = current
+                else:
+                    # Failures are written too: wait out --max-age before asking again.
+                    _atomic_write(path, data)
         if "available" not in data:
             raise RampCLIError(f"{variant['label']} is unavailable.")
         if not _human(ctx):

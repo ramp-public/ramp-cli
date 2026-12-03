@@ -8,8 +8,9 @@ import json
 import os
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from threading import Event, Timer
+from threading import Event, Thread, Timer
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -22,7 +23,8 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
 from ramp_cli.auth import oauth
-from ramp_cli.auth.refresh import _refresh_lock
+from ramp_cli.auth import refresh as refresh_helper
+from ramp_cli.auth.refresh import _refresh_lock, _refresh_lock_path
 from ramp_cli.client import router_user as auth_client
 from ramp_cli.client.router_user import (
     RouterUserClient,
@@ -116,6 +118,41 @@ def test_explicit_login_finishes_paste_fallback_before_picker(monkeypatch, no_in
                     ) == ("codex",)
     finally:
         client.close()
+
+
+def test_login_waits_never_exceed_its_timeout_when_the_clock_has_not_ticked(
+    monkeypatch,
+):
+    # At this clock value (now + 900) - now is 900.0000000000005: a coarse clock
+    # (Windows) that hasn't ticked since the deadline was set gives exactly that.
+    frozen = 4009.95194508998
+    assert (frozen + 900) - frozen > 900
+    waits = []
+    callback = SimpleNamespace(
+        redirect_uri="http://localhost:43123/callback",
+        state="state",
+        code_challenge="challenge",
+        _verifier="verifier",
+        wait_for_code=lambda wait, **kwargs: waits.append(wait) or "code",
+        shutdown=lambda: None,
+    )
+    monkeypatch.setattr(oauth, "start_pkce_callback", lambda **kw: callback)
+    monkeypatch.setattr(oauth, "_open_browser", lambda _: True)
+    monkeypatch.setattr(auth_client, "_stdin_is_terminal", lambda: True)
+    reader = Mock()
+    monkeypatch.setattr(auth_client, "_read_pasted_callback", reader)
+    monkeypatch.setattr(RouterUserClient, "ensure_edge_access", lambda *_a, **_k: None)
+    monkeypatch.setattr(httpx.Client, "post", lambda *_a, **_k: token_response())
+    monkeypatch.setattr(
+        auth_client, "time", SimpleNamespace(monotonic=lambda: frozen, time=time.time)
+    )
+    client = RouterUserClient("http://localhost:3080", no_input=True)
+    try:
+        client.login()
+    finally:
+        client.close()
+    assert reader.call_args.kwargs["timeout"] == 900
+    assert waits == [900]
 
 
 def test_callback_can_be_pasted_without_browser_reaching_loopback(capsys):
@@ -1782,6 +1819,112 @@ def test_ai_spend_serves_a_stale_cache_when_router_fails(monkeypatch):
     assert data["fetched_at"] == "2020-01-01T00:00:00+00:00"
 
 
+def _overlapped_ai_spend(monkeypatch, written, reply):
+    """Run `account ai-spend` whose read, while it waits, sees another read of the
+    same view write ``written`` to the cache; this read then gets ``reply``."""
+    path = _ai_spend_cache()
+
+    def ai_spend(self, timeout=20, params=None, path_=""):
+        path.write_text(json.dumps(written))
+        return reply
+
+    monkeypatch.setattr(RouterUserClient, "ai_spend", ai_spend)
+    argv = ["--output", "json", "router", "account", "ai-spend"]
+    return CliRunner().invoke(cli, argv)
+
+
+def _expired_ai_spend_cache(monkeypatch):
+    _run_ai_spend(monkeypatch, [httpx.Response(200, json={"total_cost_usd": "1"})])
+    path = _ai_spend_cache()
+    old = {**json.loads(path.read_text()), "fetched_at": "2020-01-01T00:00:00+00:00"}
+    path.write_text(json.dumps(old))
+    return path, old
+
+
+def test_ai_spend_failure_does_not_replace_an_answer_written_meanwhile(monkeypatch):
+    path, old = _expired_ai_spend_cache(monkeypatch)
+    fresh = {
+        **old,
+        "total_cost_usd": "2",
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
+    }
+    result = _overlapped_ai_spend(monkeypatch, fresh, httpx.Response(503))
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["total_cost_usd"] == "2"
+    assert json.loads(path.read_text()) == fresh
+
+
+def test_ai_spend_answer_replaces_an_older_answer_written_meanwhile(monkeypatch):
+    path, old = _expired_ai_spend_cache(monkeypatch)
+    # Another read that started earlier finishes now with what it got then.
+    older = {**old, "total_cost_usd": "2", "fetched_at": "2021-01-01T00:00:00+00:00"}
+    result = _overlapped_ai_spend(
+        monkeypatch, older, httpx.Response(200, json={"total_cost_usd": "3"})
+    )
+    assert json.loads(result.output)["total_cost_usd"] == "3"
+    assert json.loads(path.read_text())["total_cost_usd"] == "3"
+
+
+def test_ai_spend_answer_does_not_hide_a_newer_answer_kept_as_a_stale_copy(
+    monkeypatch,
+):
+    path, old = _expired_ai_spend_cache(monkeypatch)
+    # A read that started later answered; a third read then failed and kept that
+    # answer as a stale copy. It is still newer than what this read got.
+    newer = {
+        **old,
+        "total_cost_usd": "2",
+        "fetched_at": (datetime.now(timezone.utc) + timedelta(seconds=5)).isoformat(),
+        "stale": True,
+        "checked_at": (datetime.now(timezone.utc) + timedelta(seconds=7)).isoformat(),
+    }
+    result = _overlapped_ai_spend(
+        monkeypatch, newer, httpx.Response(200, json={"total_cost_usd": "3"})
+    )
+    assert json.loads(result.output)["total_cost_usd"] == "2"
+    assert json.loads(path.read_text()) == newer
+
+
+def test_ai_spend_answer_does_not_hide_a_newer_denial(monkeypatch):
+    path, _ = _expired_ai_spend_cache(monkeypatch)
+    # A read that started later was denied, and wrote that while this one waited.
+    denied = {
+        "available": False,
+        "reason": "access_denied",
+        "fetched_at": (datetime.now(timezone.utc) + timedelta(seconds=5)).isoformat(),
+        "stale": False,
+    }
+    result = _overlapped_ai_spend(
+        monkeypatch, denied, httpx.Response(200, json={"total_cost_usd": "3"})
+    )
+    assert json.loads(result.output)["available"] is False
+    assert json.loads(path.read_text()) == denied
+
+
+def test_ai_spend_checks_and_writes_its_cache_under_the_cache_lock(monkeypatch):
+    held = []
+    real_write = router_user._atomic_write
+
+    @contextmanager
+    def lock(name, *args, **kwargs):
+        held.append(name)
+        yield
+        held.append("released")
+
+    def write(path, data):
+        # The write happens while the cache's lock is held.
+        assert held and held[-1] == "ai-spend-cache"
+        real_write(path, data)
+
+    monkeypatch.setattr(router_user, "_refresh_lock", lock)
+    monkeypatch.setattr(router_user, "_atomic_write", write)
+    result, _ = _run_ai_spend(
+        monkeypatch, [httpx.Response(200, json={"total_cost_usd": "1"})]
+    )
+    assert result.exit_code == 0, result.output
+    assert held == ["ai-spend-cache", "released"]
+
+
 @pytest.mark.parametrize(
     "reply",
     [
@@ -1910,6 +2053,500 @@ def test_ai_spend_gives_up_waiting_for_a_held_refresh_lock(monkeypatch):
         with pytest.raises(httpx.TimeoutException):
             client.ai_spend(timeout=0.3)
     assert time.monotonic() - started < 2
+
+
+# Windows' refresh lock is always exclusive.
+shared_locks = pytest.mark.posix_only(reason="Windows has no shared file lock")
+
+
+class _HeldAiSpend:
+    """A Router whose AI spend read stays in flight until ``release`` is set."""
+
+    def __init__(self, monkeypatch):
+        self.seen = []
+        self.reading = Event()
+        self.release = Event()
+        real_client = httpx.Client
+        monkeypatch.setattr(
+            httpx,
+            "Client",
+            lambda **kwargs: real_client(
+                transport=httpx.MockTransport(self.handle), **kwargs
+            ),
+        )
+
+    def handle(self, request):
+        path = request.url.path
+        self.seen.append(path)
+        if path == "/api/auth/ramp/ai-spend":
+            self.reading.set()
+            assert self.release.wait(5)
+            self.seen.append("ai-spend answered")
+            return httpx.Response(200, json={"total": 1})
+        if path == "/api/auth/cli/token":
+            return token_response(issued_at=int(time.time()))
+        return httpx.Response(200, json=credentials(access_token="access-checked"))
+
+    def start(self, client):
+        """Start ``client``'s AI spend read and wait until Router has it."""
+        outcome = []
+        worker = Thread(target=lambda: outcome.append(client.ai_spend(timeout=5)))
+        worker.start()
+        assert self.reading.wait(2)
+        return worker, outcome
+
+
+@shared_locks
+def test_session_check_does_not_wait_for_an_ai_spend_read_in_flight(monkeypatch):
+    router = _HeldAiSpend(monkeypatch)
+    # Two clients stand in for two CLI processes signed in as the same person.
+    reader = RouterUserClient("http://localhost:3080", no_input=True)
+    reader._save(credentials(issued_at=int(time.time())))
+    worker, outcome = router.start(reader)
+    try:
+        checker = RouterUserClient("http://localhost:3080", no_input=True)
+        started = time.monotonic()
+        token = checker.access_token(check_session=True, lock_wait=1)
+        assert token == "access-checked"
+        assert time.monotonic() - started < 1
+        assert worker.is_alive()
+    finally:
+        router.release.set()
+        worker.join(5)
+    assert outcome[0].status_code == 200
+    assert router.seen == [
+        "/api/auth/ramp/ai-spend",
+        "/api/auth/cli/session",
+        "ai-spend answered",
+    ]
+
+
+@shared_locks
+def test_rotation_waits_for_an_ai_spend_read_in_flight(monkeypatch):
+    router = _HeldAiSpend(monkeypatch)
+    reader = RouterUserClient("http://localhost:3080", no_input=True)
+    reader._save(credentials(issued_at=int(time.time())))
+    worker, outcome = router.start(reader)
+    rotator = RouterUserClient("http://localhost:3080", no_input=True)
+    # The access token expires while the read is in flight, so the next use rotates.
+    rotator._save(credentials())
+    try:
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            rotator.access_token(check_session=True, lock_wait=0.3)
+        # The shared attempt and the exclusive retry share one wait.
+        assert time.monotonic() - started < 1
+        assert "pending_refresh_token" not in rotator._load()
+        rotated = []
+        waiting = Thread(
+            target=lambda: rotated.append(rotator.access_token(check_session=True))
+        )
+        waiting.start()
+        time.sleep(0.2)
+        assert not rotated
+    finally:
+        router.release.set()
+        worker.join(5)
+    waiting.join(5)
+    assert outcome[0].status_code == 200
+    assert rotated == ["access-new"]
+    assert rotator._load()["refresh_token"] == "refresh-new"
+    assert router.seen == [
+        "/api/auth/ramp/ai-spend",
+        "ai-spend answered",
+        "/api/auth/cli/token",
+    ]
+
+
+@shared_locks
+def test_ai_spend_reads_of_one_login_overlap(monkeypatch):
+    router = _HeldAiSpend(monkeypatch)
+    first = RouterUserClient("http://localhost:3080", no_input=True)
+    first._save(credentials(issued_at=int(time.time())))
+    worker, outcome = router.start(first)
+    try:
+        second = RouterUserClient("http://localhost:3080", no_input=True)
+        router.reading.clear()
+        other, other_outcome = router.start(second)
+    finally:
+        router.release.set()
+        worker.join(5)
+    other.join(5)
+    assert outcome[0].status_code == other_outcome[0].status_code == 200
+    assert router.seen[:2] == ["/api/auth/ramp/ai-spend"] * 2
+
+
+def test_exclusive_retry_uses_the_login_another_process_just_rotated(monkeypatch):
+    presented = []
+
+    def handle(request):
+        presented.append(json.loads(request.content)["refresh_token"])
+        return token_response(issued_at=int(time.time()))
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handle), **kwargs),
+    )
+    client = RouterUserClient("http://localhost:3080", no_input=True)
+    client._save(credentials())
+    real_lock = auth_client._refresh_lock
+    raced = []
+
+    @contextmanager
+    def lock(namespace, *, wait=None, shared=False):
+        if not shared and not raced:
+            # Another process rotates between the shared and the exclusive attempt.
+            raced.append(True)
+            other = RouterUserClient("http://localhost:3080", no_input=True)
+            assert other.access_token() == "access-new"
+        with real_lock(namespace, wait=wait, shared=shared):
+            yield
+
+    monkeypatch.setattr(auth_client, "_refresh_lock", lock)
+    assert client.access_token() == "access-new"
+    # The retry read the rotated login; the old secret was presented once.
+    assert presented == ["refresh-old"]
+
+
+def test_exclusive_retry_gets_what_is_left_of_the_lock_wait(monkeypatch):
+    monkeypatch.setattr(
+        httpx.Client,
+        "post",
+        lambda *_a, **_kw: token_response(issued_at=int(time.time())),
+    )
+    client = RouterUserClient("http://localhost:3080", no_input=True)
+    client._save(credentials())
+    real_lock = auth_client._refresh_lock
+    waits = []
+
+    @contextmanager
+    def lock(namespace, *, wait=None, shared=False):
+        waits.append(wait)
+        if shared:
+            time.sleep(0.3)  # the shared attempt uses up part of the wait
+        with real_lock(namespace, wait=wait, shared=shared):
+            yield
+
+    monkeypatch.setattr(auth_client, "_refresh_lock", lock)
+    assert client.access_token(lock_wait=1) == "access-new"
+    assert waits[0] == 1
+    # About 0.7 (Windows' clock is coarse); a retry given the full wait again gets 1.
+    assert waits[1] <= 0.8
+
+
+@shared_locks
+def test_reads_that_arrive_after_a_waiting_rotation_wait_for_it():
+    namespace = RouterUserClient("http://localhost:3080", no_input=True).namespace
+    reading, done, rotated = Event(), Event(), Event()
+
+    def read():  # a read already in flight
+        with _refresh_lock(namespace, shared=True):
+            reading.set()
+            assert done.wait(5)
+
+    reader = Thread(target=read)
+    reader.start()
+    assert reading.wait(2)
+    rotation = Thread(target=lambda: _hold(namespace, rotated))
+    try:
+        rotation.start()
+        time.sleep(0.2)  # the rotation is now waiting for the read to end
+        # A new read lines up behind the rotation instead of overtaking it.
+        with pytest.raises(TimeoutError):
+            with _refresh_lock(namespace, wait=0.3, shared=True):
+                pass
+        assert not rotated.is_set()
+    finally:
+        done.set()
+        reader.join(5)
+    rotation.join(5)
+    assert rotated.is_set()
+
+
+def _hold(namespace, done):
+    with _refresh_lock(namespace):
+        done.set()
+
+
+def test_ai_spend_never_presents_a_secret_mid_rotation(monkeypatch):
+    seen = []
+
+    def handle(request):
+        if request.url.path == "/api/auth/cli/token":
+            seen.append(("token", json.loads(request.content)["next_refresh_token"]))
+            return token_response(issued_at=int(time.time()))
+        seen.append(("ai-spend", request.headers["Authorization"]))
+        return httpx.Response(200, json={"total": 1})
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handle), **kwargs),
+    )
+    client = RouterUserClient("http://localhost:3080", no_input=True)
+    client._save(credentials(issued_at=int(time.time())))
+    real_lock = auth_client._refresh_lock
+    shared_holds = []
+
+    @contextmanager
+    def lock(namespace, *, wait=None, shared=False):
+        if shared:
+            shared_holds.append(True)
+            if len(shared_holds) == 2:
+                # Another process's rotation was cut short after access_token
+                # returned: the stored secret may already be rotated away.
+                other = RouterUserClient("http://localhost:3080", no_input=True)
+                other._save(
+                    {**other._load(), "pending_refresh_token": "refresh-old.next"}
+                )
+        with real_lock(namespace, wait=wait, shared=shared):
+            yield
+
+    monkeypatch.setattr(auth_client, "_refresh_lock", lock)
+    assert client.ai_spend(timeout=5).status_code == 200
+    # The pending rotation is finished first; the read presents only its result.
+    assert seen == [("token", "refresh-old.next"), ("ai-spend", "Bearer refresh-new")]
+
+
+def test_threads_of_one_client_share_one_session_check(monkeypatch):
+    checks = []
+
+    def post(*_a, **_kw):
+        checks.append(True)
+        time.sleep(0.1)  # long enough for every thread to arrive while it runs
+        return token_response(access_token="checked")
+
+    monkeypatch.setattr(httpx.Client, "post", post)
+    client = RouterUserClient("http://localhost:3080", no_input=True)
+    client._save(credentials(issued_at=int(time.time())))
+    tokens = []
+    threads = [
+        Thread(
+            target=lambda: tokens.append(
+                client.access_token(check_session=True, reuse_session=True)
+            )
+        )
+        for _ in range(8)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(5)
+    assert tokens == ["checked"] * 8
+    assert len(checks) == 1
+
+
+def test_waiting_for_another_threads_session_check_counts_as_the_lock_wait(
+    monkeypatch,
+):
+    client = RouterUserClient("http://localhost:3080", no_input=True)
+    client._save(credentials(issued_at=int(time.time())))
+    assert client._session_gate.acquire()  # another thread's check is running
+    try:
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            client.access_token(check_session=True, lock_wait=0.2)
+        assert time.monotonic() - started < 1
+    finally:
+        client._session_gate.release()
+    # A check that fails lets the next one in.
+    monkeypatch.setattr(
+        httpx.Client, "post", lambda *_a, **_kw: httpx.Response(500, text="down")
+    )
+    with pytest.raises(ApiError):
+        client.access_token(check_session=True, lock_wait=1)
+    assert client._session_gate.acquire(blocking=False)
+    client._session_gate.release()
+
+
+def _shares(namespace):
+    """Whether another holder could share ``namespace``'s lock right now."""
+    try:
+        with _refresh_lock(namespace, wait=0, shared=True):
+            return True
+    except TimeoutError:
+        return False
+
+
+@shared_locks
+def test_an_exclusive_retry_left_with_only_a_session_check_shares_the_lock(
+    monkeypatch,
+):
+    client = RouterUserClient("http://localhost:3080", no_input=True)
+    client._save(credentials())  # expired, so the shared attempt must rotate
+    real = client._access_token
+    passes = []
+
+    def tracked(**kwargs):
+        passes.append(kwargs["exclusive"])
+        if len(passes) == 2:
+            # Another process rotates while this one waits to hold the lock alone.
+            client._save(
+                credentials(
+                    access_token="access-other",
+                    refresh_token="refresh-other",
+                    issued_at=int(time.time()),
+                )
+            )
+        return real(**kwargs)
+
+    shared = []
+
+    def post(_self, url, **_kw):
+        assert url.endswith("/api/auth/cli/session"), url
+        # Another thread stands in for an AI spend read arriving meanwhile.
+        reader = Thread(target=lambda: shared.append(_shares(client.namespace)))
+        reader.start()
+        reader.join(2)
+        return token_response(access_token="checked", refresh_token="refresh-other")
+
+    monkeypatch.setattr(client, "_access_token", tracked)
+    monkeypatch.setattr(httpx.Client, "post", post)
+    assert client.access_token(check_session=True) == "checked"
+    # Shared, alone (finds the rotation done), then shared for the check.
+    assert passes == [False, True, False]
+    assert shared == [True]
+
+
+def test_a_thread_cannot_take_a_lock_it_already_holds():
+    with _refresh_lock("router-user-twice", shared=True):
+        with pytest.raises(RuntimeError, match="already held"):
+            with _refresh_lock("router-user-twice", wait=0):
+                pass
+    # Released, it can be taken again; other locks never conflict with it.
+    with _refresh_lock("router-user-twice"):
+        with _refresh_lock("router-user-other"):
+            pass
+
+
+def test_a_held_lock_gives_up_at_its_wait():
+    held, done = Event(), Event()
+
+    def hold():
+        with _refresh_lock("router-user-held"):
+            held.set()
+            assert done.wait(5)
+
+    holder = Thread(target=hold)
+    holder.start()
+    assert held.wait(2)
+    try:
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            with _refresh_lock("router-user-held", wait=0.3):
+                pass
+        assert time.monotonic() - started < 2
+    finally:
+        done.set()
+        holder.join(5)
+
+
+@shared_locks
+def test_a_read_with_no_wait_left_passes_a_gate_held_for_an_instant():
+    fcntl = refresh_helper.fcntl
+    with _refresh_lock("router-user-grace"):
+        pass  # creates the lock and its gate
+    path = _refresh_lock_path("router-user-grace")
+    with path.with_name(path.name + ".gate").open("a+b") as gate:
+        # Another holder passing the gate on its way to the lock.
+        fcntl.flock(gate.fileno(), fcntl.LOCK_EX)
+        Timer(0.005, lambda: fcntl.flock(gate.fileno(), fcntl.LOCK_UN)).start()
+        with _refresh_lock("router-user-grace", wait=0, shared=True):
+            pass
+
+
+@shared_locks
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores modes"
+)
+def test_the_lock_works_without_its_gate_where_no_new_file_can_be_made():
+    path = _refresh_lock_path("router-user-readonly")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch()  # left by an older CLI, before the directory went read-only
+    mode = path.parent.stat().st_mode
+    path.parent.chmod(0o555)
+    try:
+        with _refresh_lock("router-user-readonly", wait=1, shared=True):
+            pass
+        with _refresh_lock("router-user-readonly", wait=1):
+            pass
+    finally:
+        path.parent.chmod(mode)
+    assert not path.with_name(path.name + ".gate").exists()
+
+
+def test_a_late_session_check_cannot_hide_a_newer_rejection(monkeypatch):
+    answers = [
+        lambda: (time.sleep(0.3), token_response(access_token="checked"))[1],
+        lambda: httpx.Response(401, json={"code": "RAMP_REAUTH_REQUIRED"}),
+        lambda: token_response(access_token="checked-again"),
+    ]
+    calls = []
+
+    def post(*_a, **_kw):
+        calls.append(True)
+        return answers[len(calls) - 1]()
+
+    monkeypatch.setattr(httpx.Client, "post", post)
+    client = RouterUserClient("http://localhost:3080", no_input=True)
+    client._save(credentials(issued_at=int(time.time())))
+    slow = Thread(target=lambda: client.access_token(check_session=True))
+    slow.start()
+    time.sleep(0.1)  # the slow check is in flight when the next one starts
+    with pytest.raises(RampCLIError):
+        client.access_token(check_session=True)
+    slow.join(5)
+    # The rejection came last, so nothing is reused: the next read checks again.
+    assert (
+        client.access_token(check_session=True, reuse_session=True) == "checked-again"
+    )
+    assert len(calls) == 3
+
+
+def test_a_rejected_login_is_cleared_without_asking_router_again(monkeypatch):
+    answers = [
+        httpx.Response(401, json={"code": "RAMP_ACCESS_REVOKED"}),
+        httpx.Response(503, text="outage"),  # what a second check could meet
+    ]
+    monkeypatch.setattr(httpx.Client, "post", lambda *_a, **_kw: answers.pop(0))
+    client = RouterUserClient("http://localhost:3080", no_input=True)
+    client._save(credentials(issued_at=int(time.time())))
+    with pytest.raises(RampCLIError, match="revoked"):
+        client.access_token(check_session=True)
+    # Router was asked once; the rejection stands and the login is gone.
+    assert len(answers) == 1
+    assert "refresh_token" not in client._load()
+
+
+def test_a_login_replaced_after_a_rejection_is_kept(monkeypatch):
+    client = RouterUserClient("http://localhost:3080", no_input=True)
+    client._save(credentials(issued_at=int(time.time())))
+    answers = [
+        httpx.Response(401, json={"code": "RAMP_ACCESS_REVOKED"}),
+        token_response(access_token="checked-new"),
+    ]
+    monkeypatch.setattr(httpx.Client, "post", lambda *_a, **_kw: answers.pop(0))
+    real_lock = auth_client._refresh_lock
+
+    @contextmanager
+    def lock(namespace, *, wait=None, shared=False):
+        if not shared:
+            # Another process signs in again before the rejection is cleared.
+            other = RouterUserClient("http://localhost:3080", no_input=True)
+            other._save(
+                credentials(
+                    refresh_token="refresh-signed-in", issued_at=int(time.time())
+                )
+            )
+        with real_lock(namespace, wait=wait, shared=shared):
+            yield
+
+    monkeypatch.setattr(auth_client, "_refresh_lock", lock)
+    assert client.access_token(check_session=True) == "checked-new"
+    assert client._load()["refresh_token"] == "refresh-signed-in"
 
 
 def test_ai_spend_stops_reading_a_body_that_outlasts_the_timeout(monkeypatch):

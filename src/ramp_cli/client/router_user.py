@@ -377,6 +377,22 @@ def _read_pasted_callback(
     asyncio.run(read())
 
 
+class _NeedsSharedLock(Exception):
+    """An exclusive holder has only a session check left: retry it shared."""
+
+
+class _NeedsExclusiveLock(Exception):
+    """Held the shared refresh lock, but the login must be rotated or cleared.
+
+    ``rejected`` is the refresh secret Router turned down, when that is why;
+    ``error`` is what to raise once it is cleared (otherwise sign in again)."""
+
+    def __init__(self, rejected: str | None = None, error: RampCLIError | None = None):
+        super().__init__()
+        self.rejected = rejected
+        self.error = error
+
+
 class RouterUserClient:
     def __init__(
         self,
@@ -407,6 +423,11 @@ class RouterUserClient:
         # (refresh token, access token it returned, monotonic deadline) from
         # the last passed session check; read and written under the refresh lock.
         self._session_check: tuple[str, str, float] | None = None
+        # The refresh lock is shared between session checks, so it no longer lines
+        # up this client's own threads. They line up here instead: one check at a
+        # time, so a late success can't overwrite a newer rejection in
+        # ``_session_check``, and threads that may reuse a check wait for it.
+        self._session_gate = Lock()
         self._http: httpx.Client | None = None
         self._http_lock = Lock()
         self._closed = False
@@ -545,9 +566,13 @@ class RouterUserClient:
             )
 
     def _load(self) -> dict:
-        if not self.path.exists():
+        # One stat, not exists() then stat(): readers that hold no lock can race
+        # a sign-out that removes the file in between.
+        try:
+            mode = self.path.stat().st_mode
+        except FileNotFoundError:
             return {}
-        if os.name != "nt" and self.path.stat().st_mode & 0o077:
+        if os.name != "nt" and mode & 0o077:
             raise RampCLIError(
                 "Router login file is not private; restrict its permissions to 600."
             )
@@ -649,6 +674,13 @@ class RouterUserClient:
             )
         )
         deadline = time.monotonic() + timeout
+
+        def left() -> float:
+            # Never more than ``timeout``: float rounding can make
+            # (now + timeout) - now come out just over it, e.g. when a coarse
+            # clock (Windows) hasn't ticked since ``deadline`` was set.
+            return min(timeout, max(0.0, deadline - time.monotonic()))
+
         try:
             if not no_browser:
                 oauth._open_browser(url)
@@ -664,11 +696,7 @@ class RouterUserClient:
             else:
                 click.echo(message, err=True)
                 if on_callback is None and _stdin_is_terminal():
-                    _read_pasted_callback(
-                        callback,
-                        timeout=max(0, deadline - time.monotonic()),
-                        cancel=cancel,
-                    )
+                    _read_pasted_callback(callback, timeout=left(), cancel=cancel)
             if cancel is not None:
                 while not callback._event.wait(timeout=0.1):
                     if cancel.is_set():
@@ -678,8 +706,7 @@ class RouterUserClient:
                 if cancel.is_set():
                     raise click.ClickException("Router sign-in cancelled.")
             code = callback.wait_for_code(
-                max(0, deadline - time.monotonic()),
-                timeout_message="Router user login timed out.",
+                left(), timeout_message="Router user login timed out."
             )
         finally:
             callback.shutdown()
@@ -777,9 +804,94 @@ class RouterUserClient:
 
         A ``deadline`` (``time.monotonic()``) replaces ``timeout`` with what is
         left of it once the lock is held.
+
+        Uses that only present the stored refresh secret (a cached token, a
+        session check) share the lock, so they don't wait for an AI spend read.
+        Rotating the grant, and clearing a login Router rejected, hold it alone.
+        flock can't upgrade a shared lock atomically, so a shared holder that
+        must do either lets go and starts over exclusively, re-reading the state
+        another process may have changed in between; if that left only a session
+        check, it goes back to sharing for it.
         """
+        lock_deadline = None if lock_wait is None else time.monotonic() + lock_wait
+        options = {
+            "force": force,
+            "rejected_token": rejected_token,
+            "check_session": check_session,
+            "recover": recover,
+            "timeout": timeout,
+            "reuse_session": reuse_session,
+            "deadline": deadline,
+        }
+        # One session check per client at a time; waiting for it counts as
+        # waiting for the lock.
+        if check_session:
+            if not self._session_gate.acquire(
+                timeout=-1 if lock_wait is None else max(0.0, lock_wait)
+            ):
+                raise TimeoutError("Timed out waiting for the refresh lock.")
+            if lock_deadline is not None:
+                lock_wait = max(0.0, lock_deadline - time.monotonic())
+        try:
+            # A shared attempt that must rotate or clear lets go and starts over
+            # alone. By then another process may have done it, leaving only a
+            # session check, which goes back to sharing instead of holding every
+            # read up. The last pass, alone, does whatever is left.
+            exclusive = False
+            for settle in (False, False, False, True):
+                try:
+                    return self._access_token(
+                        exclusive=exclusive or settle,
+                        settle=settle,
+                        lock_wait=lock_wait,
+                        **options,
+                    )
+                except _NeedsSharedLock:
+                    exclusive = False
+                except _NeedsExclusiveLock as handover:
+                    exclusive = True
+                    if handover.rejected is not None:
+                        # One wait for every pass: each gets what is left of it.
+                        if lock_deadline is not None:
+                            lock_wait = max(0.0, lock_deadline - time.monotonic())
+                        # Router's answer stands; don't ask again, which a passing
+                        # outage could turn into keeping a revoked login.
+                        with _refresh_lock(self.namespace, wait=lock_wait):
+                            rejected = (
+                                self._load().get("refresh_token") == handover.rejected
+                            )
+                            if rejected:
+                                self._clear()
+                        if rejected:
+                            if handover.error is not None:
+                                raise handover.error
+                            if not recover:
+                                raise RampCLIError(_RECOVERY["expired"][0], code=4)
+                            return self.recover_login("expired")
+                        # Another process signed in or rotated in between: use that.
+                if lock_deadline is not None:
+                    lock_wait = max(0.0, lock_deadline - time.monotonic())
+            raise AssertionError("the last pass holds the lock alone and settles")
+        finally:
+            if check_session:
+                self._session_gate.release()
+
+    def _access_token(
+        self,
+        *,
+        exclusive: bool,
+        settle: bool = True,
+        force: bool = False,
+        rejected_token: str | None = None,
+        check_session: bool = False,
+        recover: bool = True,
+        timeout: float = 30,
+        reuse_session: bool = False,
+        lock_wait: float | None = None,
+        deadline: float | None = None,
+    ) -> str:
         reason: str
-        with _refresh_lock(self.namespace, wait=lock_wait):
+        with _refresh_lock(self.namespace, wait=lock_wait, shared=not exclusive):
             state = self._load()
             now = int(time.time())
             access = state.get("access_token")
@@ -819,6 +931,13 @@ class RouterUserClient:
             if not state.get("refresh_token"):
                 reason = "signed_out"
             else:
+                # Only a session check runs under the shared lock; a rotation
+                # retries exclusively before it starts anything.
+                if not exclusive and not (cached_valid and check_session):
+                    raise _NeedsExclusiveLock
+                # Alone, with only a session check left: share the lock for it.
+                if exclusive and not settle and cached_valid and check_session:
+                    raise _NeedsSharedLock
                 http = self._pool()
                 access_headers = self._access_headers()
                 if deadline is not None:
@@ -866,7 +985,13 @@ class RouterUserClient:
                                 else None
                             ),
                         )
-                    except RampCLIError:
+                    except RampCLIError as error:
+                        # A malformed answer clears the login: exclusively, so no
+                        # other holder reads the file while it goes.
+                        if not exclusive:
+                            raise _NeedsExclusiveLock(
+                                state["refresh_token"], error
+                            ) from None
                         self._clear()
                         raise
                     # Keep the original access-token clock on a session check;
@@ -897,6 +1022,8 @@ class RouterUserClient:
                     "RAMP_ACCESS_REVOKED",
                     "RAMP_SESSION_UNLINKED",
                 ):
+                    if not exclusive:
+                        raise _NeedsExclusiveLock(state["refresh_token"])
                     self._clear()
                     reason = "expired"
                 else:
@@ -956,33 +1083,24 @@ class RouterUserClient:
         # Complete any pending rotation first; never open a browser to sign in.
         self.no_input, self.interactive = True, False
         try:
-            self.access_token(deadline=deadline, lock_wait=remaining())
-            # Under the lock, so no other process rotates the grant mid-request.
-            with _refresh_lock(self.namespace, wait=remaining()):
-                with self._pool().stream(
-                    "GET",
-                    self.origin + "/api/auth/ramp/ai-spend" + path,
-                    headers={
-                        **self._access_headers(),
-                        "Authorization": "Bearer " + self._load()["refresh_token"],
-                    },
-                    params=params or None,
-                    timeout=remaining(),
-                ) as response:
-                    body = b""
-                    for chunk in response.iter_bytes():
-                        remaining()
-                        body += chunk
-                    # The body is decoded now, so don't let the copy decode it again.
-                    headers = httpx.Headers(response.headers)
-                    for name in ("content-encoding", "content-length"):
-                        headers.pop(name, None)
-                    result = httpx.Response(
-                        response.status_code,
-                        headers=headers,
-                        content=body,
-                        request=response.request,
-                    )
+            for _ in range(2):
+                self.access_token(deadline=deadline, lock_wait=remaining())
+                # Under the shared lock, so no other process rotates the grant
+                # mid-request, while other reads of this login keep going.
+                with _refresh_lock(self.namespace, wait=remaining(), shared=True):
+                    state = self._load()
+                    refresh = state.get("refresh_token")
+                    # A rotation cut short, or a sign-out, since access_token
+                    # returned: never present a secret that may be rotated away.
+                    # access_token finishes the one and explains the other.
+                    if not refresh or state.get("pending_refresh_token"):
+                        continue
+                    result = self._read_ai_spend_body(path, params, refresh, remaining)
+                    break
+            else:
+                raise RampCLIError(
+                    "Router sign-in changed during the AI spend read; try again."
+                )
             # Router also answers 404 for a revoked grant. Before a 404 counts as
             # "unsupported", check the session within the same deadline: a revoked
             # sign-in raises the login instruction (exit 4) instead.
@@ -993,6 +1111,36 @@ class RouterUserClient:
             return result
         except TimeoutError as error:  # a lock; httpx's own timeouts aren't one
             raise httpx.TimeoutException("AI spend timed out.") from error
+
+    def _read_ai_spend_body(
+        self,
+        path: str,
+        params: dict[str, str | list[str]] | None,
+        refresh: str,
+        remaining: Callable[[], float],
+    ) -> httpx.Response:
+        """The AI spend request with ``refresh`` as bearer, read to the end."""
+        with self._pool().stream(
+            "GET",
+            self.origin + "/api/auth/ramp/ai-spend" + path,
+            headers={**self._access_headers(), "Authorization": "Bearer " + refresh},
+            params=params or None,
+            timeout=remaining(),
+        ) as response:
+            body = b""
+            for chunk in response.iter_bytes():
+                remaining()
+                body += chunk
+            # The body is decoded now, so don't let the copy decode it again.
+            headers = httpx.Headers(response.headers)
+            for name in ("content-encoding", "content-length"):
+                headers.pop(name, None)
+            return httpx.Response(
+                response.status_code,
+                headers=headers,
+                content=body,
+                request=response.request,
+            )
 
     def recover_login(self, reason: str) -> str:
         """Sign in again when a person can approve it; otherwise explain how."""
