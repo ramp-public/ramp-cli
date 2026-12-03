@@ -101,7 +101,11 @@ def print_json(data: Any) -> None:
 
 
 def print_agent_json(
-    data: Any, pagination: dict | None = None, availability: dict | None = None
+    data: Any,
+    pagination: dict | None = None,
+    availability: dict | None = None,
+    *,
+    error: dict | None = None,
 ) -> None:
     envelope: dict[str, Any] = {"schema_version": "1.0"}
     if isinstance(data, list):
@@ -109,6 +113,8 @@ def print_agent_json(
     else:
         envelope["data"] = [data]
     envelope["pagination"] = pagination if pagination is not None else None
+    if error is not None:
+        envelope["error"] = error
     if availability is not None:
         envelope["availability"] = availability
     json.dump(envelope, sys.stdout, indent=2, default=str)

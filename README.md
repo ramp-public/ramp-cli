@@ -535,6 +535,30 @@ ramp transactions list --transactions_to_retrieve my_transactions --rationale "M
 ramp users me --rationale "Look up my user ID" --agent | jq '.data[0].user_id'
 ```
 
+### Collecting pages
+
+Use `--max-pages N` in JSON mode to fetch up to N pages, including the first.
+Each full page appears separately in `data`, in fetch order. Check command help
+for availability.
+
+```bash
+ramp users list --agent --rationale "Directory lookup" --name_search Ada --page_size 50 --max-pages 2
+# Resume using pagination.next_cursor and the same filters and page size:
+ramp users list --agent --rationale "Directory lookup" --name_search Ada --page_size 50 --page_cursor "$CURSOR" --max-pages 2
+
+ramp applications documents --agent --page_size 50 --max-pages 2
+# Resume using the exact pagination.next_url (including all query parameters):
+ramp applications documents --agent --resume-url "$NEXT_URL" --max-pages 2
+```
+
+On the last page, `pagination` is `null`. If more pages are available, use the
+returned cursor or link to resume. `--resume-url` requires `--max-pages` and
+supplies the entire query. Collection cannot be used with `--dry_run`.
+
+If a later request fails or a continuation repeats, the CLI exits nonzero and
+prints one JSON document with the pages it fetched and an `error` with a code
+and message.
+
 ## Development
 
 ```bash
