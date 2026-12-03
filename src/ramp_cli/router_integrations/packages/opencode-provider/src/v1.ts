@@ -1,6 +1,10 @@
 import type { Config, Plugin } from "@opencode-ai/plugin"
 
-import { RAMP_CLI_VERSION_HEADER, discoverRouterCatalog } from "./discovery.ts"
+import {
+  RAMP_CLI_VERSION_HEADER,
+  REQUEST_CLASS_HEADER,
+  discoverRouterCatalog,
+} from "./discovery.ts"
 import type { RouterModel } from "./discovery.ts"
 import {
   openCodeModalities,
@@ -105,9 +109,11 @@ export const RouterProviderV1: Plugin = async (_input, rawOptions) => {
   return {
     // OpenCode passes the current user message to every chat request; its ID
     // groups the model calls caused by that message into one Router turn.
+    // Compactions run as OpenCode's built-in "compaction" agent.
     "chat.headers": async (input, output) => {
       if (input.model?.providerID !== providerID) return
       applyTurnHeader(output.headers, input.message?.id)
+      if (input.agent === "compaction") output.headers[REQUEST_CLASS_HEADER] = "compaction"
     },
     config: async (config) => {
       const baseURL = resolveBaseURL(options)

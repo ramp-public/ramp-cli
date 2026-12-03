@@ -42,6 +42,12 @@ supplies model-specific Messages and Responses compatibility settings, so
 update Pi to see newly released models. Other Router-owned models still use
 the Responses adapter without requiring a native Pi catalog entry.
 
+Router inference requests carry the session's attribution headers:
+`X-Gateway-Client: pi`, `X-Session-Id`, `X-Turn-Id` (the turn's user message
+entry), `X-Parent-Session-Id` and `X-Forked-From-Session-Id` for forks, and
+`X-Gateway-Ramp-Cli-Version`. Requests that summarize a compaction also carry
+`X-Gateway-Request-Class: compaction`; no other value is sent.
+
 Router sessions also show a native widget above Pi's editor after settled
 turns. It reports Switchyard routing, Router's last routed model and provider,
 and Ramp session cost against the Claude Opus reference cost. The built-in Pi

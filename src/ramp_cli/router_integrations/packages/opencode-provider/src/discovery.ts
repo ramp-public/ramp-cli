@@ -68,6 +68,8 @@ const DEFAULT_DISCOVERY_TIMEOUT_MS = 10_000
 // Telemetry only: Router records the CLI version that wrote this plugin's
 // config and grants nothing for it.
 export const RAMP_CLI_VERSION_HEADER = "X-Gateway-Ramp-Cli-Version"
+/** Tells Router a request is an OpenCode compaction; the only value Router accepts is "compaction". */
+export const REQUEST_CLASS_HEADER = "X-Gateway-Request-Class"
 const MODEL_VIEW_HEADER = "X-Gateway-Model-View"
 
 /** The metadata shape this client understands. */

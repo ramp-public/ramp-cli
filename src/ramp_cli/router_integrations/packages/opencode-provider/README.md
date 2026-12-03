@@ -87,6 +87,14 @@ Reasoning-capable models expose one OpenCode effort variant per level Router
 reports the model actually accepts; the variant carries a reasoning summary
 request and an `include` list only where Router says the upstream reads them.
 
+Requests to Router carry these plugin headers:
+
+| Header | OpenCode v1 | OpenCode v2 |
+| --- | --- | --- |
+| `X-Gateway-Ramp-Cli-Version` | every request, when `rampCliVersion` is set | same |
+| `X-Turn-Id` | the current user message's ID | same |
+| `X-Gateway-Request-Class` | `compaction`, on requests from OpenCode's `compaction` agent | `compaction`, on compaction requests only |
+
 ## Session cost sidebar
 
 `ramp router harness-widget disable` hides this section and the Ramp CLI update

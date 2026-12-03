@@ -1,6 +1,10 @@
 import type { Plugin } from "@opencode/plugin"
 
-import { RAMP_CLI_VERSION_HEADER, discoverRouterCatalog } from "./discovery.ts"
+import {
+  RAMP_CLI_VERSION_HEADER,
+  REQUEST_CLASS_HEADER,
+  discoverRouterCatalog,
+} from "./discovery.ts"
 import type { RouterModel } from "./discovery.ts"
 import {
   defaultReasoningSettings,
@@ -185,6 +189,7 @@ type TurnSessionLike = {
     name: "model.request",
     callback: (event: {
       sessionID?: unknown
+      kind?: unknown
       model?: { providerID?: unknown }
       headers: Record<string, string>
     }) => void,
@@ -298,6 +303,7 @@ export async function setupRouterProviderV2(
         await session.hook("model.request", (event) => {
           if (event.model?.providerID !== providerID) return
           applyTurnHeader(event.headers, turns.current(event.sessionID))
+          if (event.kind === "compaction") event.headers[REQUEST_CLASS_HEADER] = "compaction"
         }),
       )
     } catch {

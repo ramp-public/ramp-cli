@@ -506,6 +506,25 @@ describe("OpenCode v2 turn IDs", () => {
     assert.deepEqual(unknownSession.headers, {})
   })
 
+  it("labels only compaction requests to Router as compaction", async () => {
+    mock.method(globalThis, "fetch", async () => modelList({ id: "m", router: routerMetadata("m") }))
+    const { ctx } = fakeContext({ apiKey: "k", baseURL: "https://router.example/v1" })
+    const hooks = fakeSessionHooks()
+    ctx.session = hooks.session
+
+    await plugin.setup(ctx)
+    const compaction = { kind: "compaction", model: { providerID: "ramp-router" }, headers: {} }
+    const normal = { kind: "primary", model: { providerID: "ramp-router" }, headers: {} }
+    const otherProvider = { kind: "compaction", model: { providerID: "openai" }, headers: {} }
+    hooks.callbacks["model.request"](compaction)
+    hooks.callbacks["model.request"](normal)
+    hooks.callbacks["model.request"](otherProvider)
+
+    assert.deepEqual(compaction.headers, { "X-Gateway-Request-Class": "compaction" })
+    assert.deepEqual(normal.headers, {})
+    assert.deepEqual(otherProvider.headers, {})
+  })
+
   it("keeps working untagged when the host cannot register the hooks", async () => {
     mock.method(globalThis, "fetch", async () => modelList({ id: "m", router: routerMetadata("m") }))
     const { ctx, added } = fakeContext({ apiKey: "k", baseURL: "https://router.example/v1" })

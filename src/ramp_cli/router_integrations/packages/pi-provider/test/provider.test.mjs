@@ -3550,3 +3550,92 @@ describe("Pi session lineage headers", () => {
     })
   })
 })
+
+describe("Pi compaction request class", () => {
+  async function compactionHarness() {
+    const handlers = {}
+    await registerRouterProvider({
+      registerProvider: () => {},
+      on: (event, handler) => { handlers[event] = handler },
+    })
+    const session = (sessionID) => ({
+      getSessionId: () => sessionID,
+      getLeafEntry: () => undefined,
+      getEntry: () => undefined,
+      getHeader: () => ({ type: "session", id: sessionID }),
+    })
+    const main = session("019ff2af-7ce1-7000-8000-000000000001")
+    const fire = (event, sessionManager = main, fields = {}) =>
+      handlers[event]({ type: event, ...fields }, { sessionManager })
+    const requestClass = (sessionManager = main, { provider = "ramp-router", headers = {} } = {}) => {
+      handlers.before_provider_headers(
+        { type: "before_provider_headers", headers },
+        { model: { provider }, sessionManager },
+      )
+      return headers["X-Gateway-Request-Class"]
+    }
+    const beginCompaction = (sessionManager = main) => {
+      const controller = new AbortController()
+      const result = fire("session_before_compact", sessionManager, {
+        reason: "threshold",
+        willRetry: false,
+        signal: controller.signal,
+      })
+      // Never cancels or replaces Pi's compaction.
+      assert.equal(result, undefined)
+      return controller
+    }
+    return { fire, requestClass, beginCompaction, main, session }
+  }
+
+  it("labels only the requests inside a compaction", async () => {
+    const { fire, requestClass, beginCompaction } = await compactionHarness()
+    assert.equal(requestClass(), undefined)
+
+    beginCompaction()
+    // A split-turn compaction summarizes the history and the turn prefix separately.
+    assert.equal(requestClass(), "compaction")
+    assert.equal(requestClass(), "compaction")
+    assert.equal(requestClass(undefined, { provider: "openai" }), undefined)
+    fire("session_compact", undefined, { reason: "threshold", willRetry: false })
+
+    assert.equal(requestClass(), undefined)
+  })
+
+  it("closes the window when a compaction fails or is aborted", async () => {
+    const { fire, requestClass, beginCompaction } = await compactionHarness()
+
+    beginCompaction()
+    fire("session_compact_failed", undefined, { reason: "threshold", aborted: false })
+    assert.equal(requestClass(), undefined)
+
+    beginCompaction().abort()
+    assert.equal(requestClass(), undefined)
+
+    beginCompaction()
+    fire("session_shutdown")
+    assert.equal(requestClass(), undefined)
+  })
+
+  it("does not leave a cancelled compaction's window open", async () => {
+    const { fire, requestClass, beginCompaction } = await compactionHarness()
+
+    for (const nextStart of ["agent_start", "turn_start", "session_before_tree"]) {
+      beginCompaction()
+      fire(nextStart)
+      assert.equal(requestClass(), undefined)
+    }
+  })
+
+  it("keeps the window to the compacting session and replaces caller values", async () => {
+    const { requestClass, beginCompaction, session } = await compactionHarness()
+    const other = session("019ff2af-7ce1-7000-8000-000000000002")
+
+    beginCompaction()
+    assert.equal(requestClass(other), undefined)
+    assert.equal(
+      requestClass(other, { headers: { "x-gateway-request-class": "stale" } }),
+      undefined,
+    )
+  })
+})

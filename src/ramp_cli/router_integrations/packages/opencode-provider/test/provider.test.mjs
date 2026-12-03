@@ -331,6 +331,21 @@ describe("OpenCode provider plugin", () => {
     assert.deepEqual(output.headers, { "X-Mine": "keep", "X-Turn-Id": "msg_turn_1" })
   })
 
+  it("labels only the compaction agent's Router requests as compaction", async () => {
+    const hooks = await plugin.server({}, { apiKey: "inline-secret" })
+    const compaction = { headers: {} }
+    const normal = { headers: {} }
+    const otherProvider = { headers: {} }
+
+    await hooks["chat.headers"]({ agent: "compaction", model: { providerID: "ramp-router" } }, compaction)
+    await hooks["chat.headers"]({ agent: "build", model: { providerID: "ramp-router" } }, normal)
+    await hooks["chat.headers"]({ agent: "compaction", model: { providerID: "openai" } }, otherProvider)
+
+    assert.deepEqual(compaction.headers, { "X-Gateway-Request-Class": "compaction" })
+    assert.deepEqual(normal.headers, {})
+    assert.deepEqual(otherProvider.headers, {})
+  })
+
   it("leaves other providers and missing message IDs untouched", async () => {
     const hooks = await plugin.server({}, { apiKey: "inline-secret" })
     const otherProvider = { headers: {} }

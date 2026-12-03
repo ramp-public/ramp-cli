@@ -82,6 +82,7 @@ const LINEAGE_HEADERS = [
   "X-Parent-Session-Id",
   "X-Forked-From-Session-Id",
 ] as const
+const REQUEST_CLASS_HEADER = "X-Gateway-Request-Class"
 
 // Written by "ramp router configure pi" beside the credential it also writes.
 // Pi hands an extension no configuration of its own, so without this the
@@ -1998,8 +1999,35 @@ export default async function registerRouterProvider(pi: ExtensionAPI): Promise<
     flushSnapshotRefresh()
     if (appliesWorkspaceDefault) await startOnWorkspaceDefault(event, context)
   })
+  // Pi's header hook does not say which requests summarize a compaction, so
+  // label every Router request a session makes between session_before_compact
+  // and the compaction's end. Pi awaits the compaction before the session's
+  // next request, and classifier calls do not pass through the header hook.
+  // A cancelling extension ends in session_compact_failed from Pi 0.84.3. Older
+  // Pi fires no end event, so the window also closes when the session starts
+  // any other request through this hook: an agent turn or a /tree summary.
+  const compactions = new Map<ExtensionContext["sessionManager"], AbortSignal>()
+  const endCompaction = (_event: unknown, context: ExtensionContext) => {
+    compactions.delete(context.sessionManager)
+  }
+  pi.on?.("session_before_compact", (event, context) => {
+    const session = context.sessionManager
+    const { signal } = event
+    if (signal.aborted) return
+    compactions.set(session, signal)
+    signal.addEventListener("abort", () => {
+      if (compactions.get(session) === signal) compactions.delete(session)
+    }, { once: true })
+  })
+  pi.on?.("session_compact", endCompaction)
+  pi.on?.("session_compact_failed", endCompaction)
+  pi.on?.("agent_start", endCompaction)
+  pi.on?.("turn_start", endCompaction)
+  pi.on?.("session_before_tree", endCompaction)
+
   pi.on?.("session_shutdown", () => {
     activeSession = undefined
+    compactions.clear()
   })
 
   // A cached launch never waits on the network. Refresh only Router directly,
@@ -2034,6 +2062,11 @@ export default async function registerRouterProvider(pi: ExtensionAPI): Promise<
     applyAttribution(
       event.headers,
       sessionAttributionHeaders(context.sessionManager, rampCliVersion),
+    )
+    replaceHeader(
+      event.headers,
+      REQUEST_CLASS_HEADER,
+      compactions.has(context.sessionManager) ? "compaction" : undefined,
     )
   })
 }
