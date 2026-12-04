@@ -6,7 +6,7 @@ use crate::git::{RepoResolver, Resolved};
 use crate::log::{self, Logger};
 use crate::process;
 use bytes::{Bytes, BytesMut};
-use http_body_util::{combinators::BoxBody, BodyExt, Full};
+use http_body_util::{combinators::BoxBody, BodyExt, Either, Full};
 use hyper::body::{Body, Frame, Incoming};
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
@@ -15,7 +15,7 @@ use serde_json::json;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
@@ -31,8 +31,33 @@ pub const MODEL_PATH_SUFFIXES: [&str; 5] = ["/responses", "/responses/compact", 
 const HOP_BY_HOP: [&str; 10] = ["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade", "host", "content-length"];
 const UPSTREAM_READ_IDLE: Duration = Duration::from_secs(900);
 const UPSTREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(900);
+/// Smaller bodies save too little upload time to be worth compressing.
+const COMPRESS_MIN_BYTES: u64 = 32 * 1024;
+/// Level 3 frames use at most a 2 MiB window. Router refuses zstd frames whose window exceeds
+/// 8 MiB, so higher levels, `--long` and `--ultra` settings are not usable here.
+const ZSTD_LEVEL: i32 = 3;
+/// Inference routes whose bodies are large enough to be worth compressing. Router decodes one
+/// Content-Encoding layer on every body route except `/v1/mcp`, but the rollout covers only these.
+const COMPRESS_PATH_SUFFIXES: [&str; 6] = ["/v1/responses", "/v1/responses/compact", "/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/decisions"];
+/// Router's 400 messages for a body that did not decode, and for one that is not a JSON object,
+/// which is what a Router that does not decode a route makes of compressed bytes. Coding agents
+/// send only JSON objects, so the second means the body was not decoded. Router's wording,
+/// matched case-sensitively (ramp/router internal/httpserver/request_encoding.go, request_body.go).
+const ROUTER_DECODE_400S: [(&str, ResendUncompressedReason); 3] = [
+    ("Request body could not be decompressed", ResendUncompressedReason::Undecodable400),
+    ("Request body must be a JSON object", ResendUncompressedReason::NotJson400),
+    ("Request body must be a single JSON object", ResendUncompressedReason::NotJson400),
+];
+/// Router's error bodies are small; a 400 larger than this is relayed without being read.
+const MAX_INSPECTED_ERROR_BYTES: u64 = 64 * 1024;
+/// Router sets this on every response before any handler runs, errors included (its default
+/// `RequestIDHeader`). The Cloudflare edge and TLS-inspecting gateways in front of it do not.
+const ROUTER_RESPONSE_HEADER: &str = "x-request-id";
 
 type Body2 = BoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
+/// An upstream response body as it arrived, as read back whole after inspecting a 400, or as the
+/// frames read while inspecting it followed by the rest.
+type UpstreamBody = Either<Incoming, Either<Full<Bytes>, Prefixed<Incoming>>>;
 type HttpsClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Body2>;
 
 /// Once the buffering limit is crossed, replay every frame already read and stream the rest.
@@ -89,7 +114,8 @@ async fn response_headers<T, E: std::fmt::Debug>(request: impl Future<Output = R
 }
 
 /// Request body sent upstream as slices of the client's buffer plus the inserted metadata bytes,
-/// so an injected body is never copied a second time.
+/// so an injected body is never copied a second time. Cloning shares the slices.
+#[derive(Clone)]
 pub struct Chunks {
     parts: std::collections::VecDeque<Bytes>,
     len: u64,
@@ -124,6 +150,175 @@ impl Chunks {
     }
     pub fn len(&self) -> u64 {
         self.len
+    }
+}
+
+/// Compression the settings file asks for on request bodies sent to Router.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Compression {
+    Off,
+    Zstd,
+}
+
+impl Compression {
+    fn encoding(self) -> Option<&'static str> {
+        match self {
+            Compression::Off => None,
+            Compression::Zstd => Some("zstd"),
+        }
+    }
+}
+
+/// `"upstream_compression": "zstd"` turns compression on; anything else, or no key, leaves it off.
+fn upstream_compression(settings: Option<&serde_json::Value>) -> Compression {
+    match settings.and_then(|v| v.get("upstream_compression")).and_then(|v| v.as_str()) {
+        Some("zstd") => Compression::Zstd,
+        _ => Compression::Off,
+    }
+}
+
+/// A value that leaves compression off without saying so, such as a typo or an unsupported codec.
+fn unrecognised_compression(settings: Option<&serde_json::Value>) -> Option<String> {
+    match settings?.get("upstream_compression")? {
+        serde_json::Value::Null | serde_json::Value::Bool(false) => None,
+        serde_json::Value::String(s) if s == "zstd" || s == "off" => None,
+        other => Some(other.to_string().chars().take(40).collect()),
+    }
+}
+
+/// Whether a buffered request body may go to Router compressed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompressionEligibility {
+    /// Not a JSON POST to an inference route, or a body the client already encoded, which is
+    /// forwarded as it came. Its log line carries no compression fields.
+    NotCandidate,
+    /// A candidate under `COMPRESS_MIN_BYTES`.
+    Small,
+    Eligible,
+}
+
+fn eligibility(method: &Method, path: &str, headers: &HeaderMap, len: u64) -> CompressionEligibility {
+    let candidate = *method == Method::POST
+        && COMPRESS_PATH_SUFFIXES.iter().any(|s| path.ends_with(s))
+        && !headers.contains_key("content-encoding")
+        && headers.get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|ct| ct.to_ascii_lowercase().contains("json"));
+    match (candidate, len >= COMPRESS_MIN_BYTES) {
+        (false, _) => CompressionEligibility::NotCandidate,
+        (true, false) => CompressionEligibility::Small,
+        (true, true) => CompressionEligibility::Eligible,
+    }
+}
+
+/// `compression_outcome` in the request log, for a candidate request while compression is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompressionVerdict {
+    Compressed,
+    Small,
+    /// The frame was no smaller than the body, which went as it was.
+    NotSmaller,
+    /// The encoder failed, and the body went as it was.
+    Error,
+    /// The compressed attempt was refused and the body sent again uncompressed.
+    ResentPlain,
+}
+
+impl CompressionVerdict {
+    fn as_str(self) -> &'static str {
+        match self {
+            CompressionVerdict::Compressed => "compressed",
+            CompressionVerdict::Small => "small",
+            CompressionVerdict::NotSmaller => "not_smaller",
+            CompressionVerdict::Error => "error",
+            CompressionVerdict::ResentPlain => "resent_plain",
+        }
+    }
+}
+
+/// The frame to send, or the outcome that sends the body as it is.
+fn usable_frame<E>(out: Result<std::io::Result<Vec<u8>>, E>, raw_len: u64) -> Result<Vec<u8>, CompressionVerdict> {
+    match out {
+        Ok(Ok(frame)) if (frame.len() as u64) < raw_len => Ok(frame),
+        Ok(Ok(_)) => Err(CompressionVerdict::NotSmaller),
+        _ => Err(CompressionVerdict::Error),
+    }
+}
+
+/// One zstd frame that records the body's size, so Router can size its decoder.
+fn zstd_compress(body: &Chunks) -> std::io::Result<Vec<u8>> {
+    use std::io::Write;
+    let mut enc = zstd::stream::write::Encoder::new(Vec::with_capacity(body.len() as usize / 2), ZSTD_LEVEL)?;
+    enc.include_contentsize(true)?;
+    enc.set_pledged_src_size(Some(body.len()))?;
+    for part in &body.parts {
+        enc.write_all(part)?;
+    }
+    enc.finish()
+}
+
+/// Why a compressed attempt was sent again uncompressed (`compression_fallback`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResendUncompressedReason {
+    /// Router does not accept this Content-Encoding, or its off switch is on.
+    Unsupported415,
+    /// Router accepts the coding but could not decode this body.
+    Undecodable400,
+    /// Router parsed the compressed bytes as JSON: the route does not decode.
+    NotJson400,
+    /// A 400, 403 or 415 without Router's request id: the edge or a gateway refused the body.
+    NotRouter,
+}
+
+impl ResendUncompressedReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            ResendUncompressedReason::Unsupported415 => "unsupported_415",
+            ResendUncompressedReason::Undecodable400 => "undecodable_400",
+            ResendUncompressedReason::NotJson400 => "not_json_400",
+            ResendUncompressedReason::NotRouter => "not_router",
+        }
+    }
+}
+
+/// Which of Router's decode messages a 400 body carries, if any.
+fn router_decode_400(body: &[u8]) -> Option<ResendUncompressedReason> {
+    ROUTER_DECODE_400S.iter().find(|(m, _)| memchr::memmem::find(body, m.as_bytes()).is_some()).map(|(_, reason)| *reason)
+}
+
+/// What the answer to a compressed attempt means for that request.
+enum CompressedAnswer {
+    Relay(Response<UpstreamBody>),
+    Resend(ResendUncompressedReason),
+}
+
+/// Reads the answer to a compressed body for a refusal of the compression itself. A 400 is read
+/// for Router's message only when it is small and not encoded for the client; anything that is
+/// not a refusal is relayed, including the bytes read while inspecting it.
+async fn check_compressed_answer(resp: Response<Incoming>) -> Result<CompressedAnswer, String> {
+    let status = resp.status();
+    let h = resp.headers();
+    let refusal = matches!(status, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN | StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    if refusal && !h.contains_key(ROUTER_RESPONSE_HEADER) {
+        return Ok(CompressedAnswer::Resend(ResendUncompressedReason::NotRouter));
+    }
+    if status == StatusCode::UNSUPPORTED_MEDIA_TYPE {
+        return Ok(CompressedAnswer::Resend(ResendUncompressedReason::Unsupported415));
+    }
+    let encoded = h.get("content-encoding").is_some_and(|v| !v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"identity"));
+    let declared = h.get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
+    if status != StatusCode::BAD_REQUEST || encoded || declared.is_some_and(|l| l > MAX_INSPECTED_ERROR_BYTES) {
+        return Ok(CompressedAnswer::Relay(resp.map(Either::Left)));
+    }
+    let (parts, body) = resp.into_parts();
+    // The same limit the relay puts on an idle upstream.
+    match tokio::time::timeout(UPSTREAM_READ_IDLE, buffer_or_stream(body, MAX_INSPECTED_ERROR_BYTES)).await {
+        Err(_) => Err("ReadTimeout: upstream read timed out".into()),
+        Ok(Err(e)) => Err(format!("RemoteProtocolError: {e}")),
+        // A chunked 400 over the limit: the frames already read go first, then the rest.
+        Ok(Ok(Buffered::Streaming(body, _))) => Ok(CompressedAnswer::Relay(Response::from_parts(parts, Either::Right(Either::Right(body))))),
+        Ok(Ok(Buffered::Complete(bytes))) => match router_decode_400(&bytes) {
+            Some(reason) => Ok(CompressedAnswer::Resend(reason)),
+            None => Ok(CompressedAnswer::Relay(Response::from_parts(parts, Either::Right(Either::Left(Full::new(bytes)))))),
+        },
     }
 }
 
@@ -165,6 +360,8 @@ pub struct Server {
     pub upstream_override: Option<String>,
     /// Background sync, told about agent activity so a new session gets fresh setups soon.
     pub scheduler: Option<Arc<crate::sync::Scheduler>>,
+    /// Set once an unrecognised `upstream_compression` value has been reported.
+    compression_value_warned: AtomicBool,
     client: HttpsClient,
     extra_hosts: Mutex<(Option<SystemTime>, HashSet<String>)>,
 }
@@ -202,6 +399,7 @@ impl Server {
             started_at: SystemTime::now(),
             upstream_override: std::env::var("RRH_TEST_UPSTREAM").ok().filter(|s| !s.is_empty()),
             scheduler,
+            compression_value_warned: AtomicBool::new(false),
             client,
             extra_hosts: Mutex::new((None, HashSet::new())),
         })
@@ -223,13 +421,24 @@ impl Server {
         Some(self.upstream_override.clone().unwrap_or(up))
     }
 
+    #[cfg(test)]
     fn tagging_enabled(&self) -> bool {
+        self.request_settings().0
+    }
+
+    /// Tagging and upstream compression, from one read of the settings file per request.
+    fn request_settings(&self) -> (bool, Compression) {
+        let Some(p) = &self.settings_path else { return (true, Compression::Off) };
+        let v = std::fs::read(p).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
         // With a settings file, fail closed: a retained listener must forward without
         // attribution as soon as tagging is disabled, even on existing connections.
-        self.settings_path.as_ref().map_or(true, |p| {
-            std::fs::read(p).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-                .is_some_and(|v| v.get("enabled").and_then(|v| v.as_bool()) == Some(true))
-        })
+        let tagging = v.as_ref().is_some_and(|v| v.get("enabled").and_then(|v| v.as_bool()) == Some(true));
+        if let Some(value) = unrecognised_compression(v.as_ref()) {
+            if !self.compression_value_warned.swap(true, Ordering::Relaxed) {
+                eprintln!("ramp-router-agent: upstream_compression {value} is not \"zstd\" or \"off\"; request bodies go uncompressed");
+            }
+        }
+        (tagging, upstream_compression(v.as_ref()))
     }
 }
 
@@ -390,6 +599,12 @@ struct LogCtx {
     gateway_client: Option<String>,
     user_agent: String,
     body_bytes: usize,
+    wire_bytes: usize,
+    encoding: Option<&'static str>,
+    compress_ms: Option<f64>,
+    compression_fallback: Option<&'static str>,
+    /// None when compression is off or the request is not a candidate.
+    compression_outcome: Option<CompressionVerdict>,
     injected: bool,
     skipped: Option<String>,
     attribution: Attribution,
@@ -402,8 +617,15 @@ impl LogCtx {
             "ts": log::timestamp(), "method": self.method, "path": self.path, "model_call": self.model_call,
             "status": self.status, "latency_ms": latency, "attribution_ms": self.attribution_ms,
             "gateway_client": self.gateway_client, "user_agent": self.user_agent, "body_bytes": self.body_bytes,
-            "injected": self.injected, "skipped": self.skipped, "upstream_error": upstream_error,
+            "wire_bytes": self.wire_bytes, "encoding": self.encoding, "compress_ms": self.compress_ms, "compression_fallback": self.compression_fallback,
+            "compression_outcome": self.compression_outcome.map(CompressionVerdict::as_str), "injected": self.injected, "skipped": self.skipped, "upstream_error": upstream_error,
         }) else { unreachable!() };
+        // Without compression on for a candidate request these say nothing that body_bytes does not.
+        if self.compression_outcome.is_none() {
+            for k in ["wire_bytes", "encoding", "compress_ms", "compression_fallback", "compression_outcome"] {
+                f.remove(k);
+            }
+        }
         log::attribution_fields(&self.attribution, &mut f);
         self.server.logger.event(f);
     }
@@ -412,7 +634,7 @@ impl LogCtx {
 /// Upstream body relayed frame by frame; logs the request when the stream ends, fails, or the
 /// client goes away. Enforces the upstream read-idle timeout.
 struct Relay {
-    inner: Incoming,
+    inner: UpstreamBody,
     log: Option<LogCtx>,
     idle: Pin<Box<tokio::time::Sleep>>,
     /// frames since the idle timer was last armed; the clock is only read when the timer fires
@@ -440,7 +662,7 @@ impl Body for Relay {
                 if let Some(l) = this.log.take() {
                     l.emit(Some(format!("RemoteProtocolError: {e}").chars().take(300).collect()));
                 }
-                Poll::Ready(Some(Err(Box::new(e))))
+                Poll::Ready(Some(Err(e)))
             }
             Poll::Ready(None) => {
                 if let Some(l) = this.log.take() {
@@ -545,6 +767,7 @@ fn health(server: &Server, headers: &HeaderMap) -> Response<Body2> {
         "attribution_sources": server.logger.attribution_sources.lock().unwrap().clone(),
         "harnesses": server.logger.harnesses.lock().unwrap().clone(),
         "health_proof": proof, "local_auth": true,
+        "upstream_compression": server.request_settings().1.encoding().unwrap_or("off"),
     });
     json_response(StatusCode::OK, body.to_string(), false)
 }
@@ -609,7 +832,7 @@ pub async fn handle(server: Arc<Server>, conn: Arc<Conn>, req: Request<Incoming>
     }
 
     let declared_len: Option<u64> = headers.get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse().ok());
-    let tagging_enabled = server.tagging_enabled();
+    let (tagging_enabled, compression) = server.request_settings();
     let stream_through = declared_len.is_some_and(|l| l > MAX_BUFFERED_BODY_BYTES) || !tagging_enabled;
 
     let mut log_ctx = LogCtx {
@@ -623,23 +846,30 @@ pub async fn handle(server: Arc<Server>, conn: Arc<Conn>, req: Request<Incoming>
         gateway_client: headers.get("x-gateway-client").map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()),
         user_agent: headers.get("user-agent").map(|v| String::from_utf8_lossy(v.as_bytes()).chars().take(120).collect()).unwrap_or_default(),
         body_bytes: 0,
+        wire_bytes: 0,
+        encoding: None,
+        compress_ms: None,
+        compression_fallback: None,
+        compression_outcome: None,
         injected: false,
         skipped: None,
         attribution: Attribution::default(),
     };
 
     // upstream request: client headers minus hop-by-hop; identity encoding unless the client asked
-    let mut up = Request::builder().method(method.clone()).uri(format!("{upstream}{upstream_path}"));
+    let up_uri = format!("{upstream}{upstream_path}");
+    let mut up = HeaderMap::with_capacity(headers.len() + 4);
     for (name, value) in headers.iter() {
         let n = name.as_str();
         if HOP_BY_HOP.contains(&n) || matches!(n, "accept-encoding" | "authorization" | "x-api-key") {
             continue;
         }
-        up = up.header(name, value);
+        up.append(name, value.clone());
     }
-    up = up.header("authorization", authorization);
+    up.insert("authorization", authorization);
     let ae = headers.get("accept-encoding").cloned().unwrap_or(HeaderValue::from_static("identity"));
-    up = up.header("accept-encoding", ae);
+    up.insert("accept-encoding", ae);
+    let client_encoded = headers.get("content-encoding").is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"));
 
     let buffered = if stream_through {
         Buffered::Streaming(Prefixed { prefix: Default::default(), rest: incoming }, 0)
@@ -652,12 +882,15 @@ pub async fn handle(server: Arc<Server>, conn: Arc<Conn>, req: Request<Incoming>
             }
         }
     };
+    // The identity body, kept while a compressed copy is in flight so it can be resent once.
+    let mut identity: Option<Chunks> = None;
     let upstream_body = match buffered {
         Buffered::Streaming(body, received) => {
             log_ctx.skipped = Some(if tagging_enabled { "body_too_large" } else { "tagging_disabled" }.into());
             log_ctx.body_bytes = declared_len.unwrap_or(received) as usize;
+            log_ctx.wire_bytes = log_ctx.body_bytes;
             if let Some(len) = declared_len {
-                up = up.header("content-length", len);
+                up.insert("content-length", HeaderValue::from(len));
             }
             body.map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) }).boxed()
         }
@@ -667,6 +900,9 @@ pub async fn handle(server: Arc<Server>, conn: Arc<Conn>, req: Request<Incoming>
                 let ct = headers.get("content-type").map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).unwrap_or_default();
                 if !ct.contains("json") {
                     log_ctx.skipped = Some("not_json".into());
+                } else if client_encoded {
+                    // Compressed JSON cannot be read or spliced; it goes upstream as it came.
+                    log_ctx.skipped = Some("content_encoded".into());
                 } else {
                     let t0 = Instant::now();
                     let srv = server.clone();
@@ -696,14 +932,88 @@ pub async fn handle(server: Arc<Server>, conn: Arc<Conn>, req: Request<Incoming>
                 }
             }
             let upstream_body = upstream_body.unwrap_or_else(|| Chunks::whole(body));
-            log_ctx.body_bytes = upstream_body.len() as usize;
-            up = up.header("content-length", upstream_body.len());
-            upstream_body.map_err(|never| match never {}).boxed()
+            let raw_len = upstream_body.len();
+            log_ctx.body_bytes = raw_len as usize;
+            log_ctx.wire_bytes = raw_len as usize;
+            let mut compressed = None;
+            if let Some(encoding) = compression.encoding().filter(|_| !server.shadow) {
+                match eligibility(&method, &up_path_only, &headers, raw_len) {
+                    CompressionEligibility::NotCandidate => {}
+                    CompressionEligibility::Small => log_ctx.compression_outcome = Some(CompressionVerdict::Small),
+                    CompressionEligibility::Eligible => {
+                        let t0 = Instant::now();
+                        let source = upstream_body.clone();
+                        let out = tokio::task::spawn_blocking(move || zstd_compress(&source)).await;
+                        log_ctx.compress_ms = Some((t0.elapsed().as_secs_f64() * 10_000.0).round() / 10.0);
+                        // A body that does not shrink, or that the encoder fails on, goes as it is.
+                        match usable_frame(out, raw_len) {
+                            Ok(c) => {
+                                log_ctx.compression_outcome = Some(CompressionVerdict::Compressed);
+                                compressed = Some((encoding, c));
+                            }
+                            Err(verdict) => log_ctx.compression_outcome = Some(verdict),
+                        }
+                    }
+                }
+            }
+            match compressed {
+                Some((encoding, c)) => {
+                    log_ctx.encoding = Some(encoding);
+                    log_ctx.wire_bytes = c.len();
+                    up.insert("content-encoding", HeaderValue::from_static(encoding));
+                    up.insert("content-length", HeaderValue::from(c.len()));
+                    identity = Some(upstream_body);
+                    full(c)
+                }
+                None => {
+                    up.insert("content-length", HeaderValue::from(raw_len));
+                    upstream_body.map_err(|never| match never {}).boxed()
+                }
+            }
         }
     };
-    let response = match up.body(upstream_body) {
-        Ok(r) => response_headers(server.client.request(r), UPSTREAM_HEADER_TIMEOUT).await,
-        Err(e) => Err(e.to_string()),
+    let send = |headers: HeaderMap, body: Body2| {
+        let server = server.clone();
+        let request = Request::builder().method(method.clone()).uri(&up_uri).body(body).map(|mut r| {
+            *r.headers_mut() = headers;
+            r
+        });
+        async move {
+            match request {
+                Ok(r) => response_headers(server.client.request(r), UPSTREAM_HEADER_TIMEOUT).await,
+                Err(e) => Err(e.to_string()),
+            }
+        }
+    };
+    let first = send(up.clone(), upstream_body).await;
+    let response = match (identity, first) {
+        (Some(identity), Ok(r)) => {
+            let status = r.status();
+            match check_compressed_answer(r).await {
+                Err(e) => {
+                    log_ctx.status = Some(status.as_u16());
+                    log_ctx.emit(Some(e.chars().take(300).collect()));
+                    return Ok(json_response(StatusCode::BAD_GATEWAY, error_json("Router could not be reached"), true));
+                }
+                Ok(CompressedAnswer::Relay(r)) => Ok(r),
+                // Send the body once more as it was, and relay whatever that gets. Router and the
+                // edge in front of it refuse these before any provider sees the request, so the
+                // resend repeats no work. Nothing is remembered: the next eligible body is
+                // compressed again, so Router's off switch for compressed bodies takes effect and
+                // reverses on the next request.
+                Ok(CompressedAnswer::Resend(reason)) => {
+                    log_ctx.encoding = None;
+                    log_ctx.compression_fallback = Some(reason.as_str());
+                    log_ctx.compression_outcome = Some(CompressionVerdict::ResentPlain);
+                    log_ctx.wire_bytes = identity.len() as usize;
+                    up.remove("content-encoding");
+                    up.insert("content-length", HeaderValue::from(identity.len()));
+                    let resent = send(up, identity.map_err(|never| match never {}).boxed()).await;
+                    resent.map(|r| r.map(Either::Left))
+                }
+            }
+        }
+        (_, first) => first.map(|r| r.map(Either::Left)),
     };
 
     let t_upstream_headers = started.elapsed();
@@ -824,5 +1134,120 @@ mod tests {
         assert!(!server.tagging_enabled());
         std::fs::remove_file(path).unwrap();
         assert!(!server.tagging_enabled());
+    }
+
+    #[test]
+    fn upstream_compression_is_off_unless_set_to_zstd() {
+        let parse = |v: &str| upstream_compression(Some(&serde_json::from_str(v).unwrap()));
+        assert_eq!(upstream_compression(None), Compression::Off);
+        for off in [r#"{"enabled":true}"#, r#"{"upstream_compression":"off"}"#, r#"{"upstream_compression":"gzip"}"#, r#"{"upstream_compression":true}"#, r#"{"upstream_compression":"ZSTD"}"#] {
+            assert_eq!(parse(off), Compression::Off, "{off}");
+        }
+        assert_eq!(parse(r#"{"upstream_compression":"zstd"}"#), Compression::Zstd);
+        let unrecognised = |v: &str| unrecognised_compression(Some(&serde_json::from_str(v).unwrap()));
+        for quiet in [r#"{}"#, r#"{"upstream_compression":"zstd"}"#, r#"{"upstream_compression":"off"}"#, r#"{"upstream_compression":null}"#, r#"{"upstream_compression":false}"#] {
+            assert_eq!(unrecognised(quiet), None, "{quiet}");
+        }
+        assert_eq!(unrecognised(r#"{"upstream_compression":"ZSTD"}"#).as_deref(), Some("\"ZSTD\""));
+        assert_eq!(unrecognised(r#"{"upstream_compression":true}"#).as_deref(), Some("true"));
+
+        let path = std::env::temp_dir().join(format!("rrh-compression-{}.json", std::process::id()));
+        let server = Server::new(0, None, Some(path.clone()), "test".into(), None);
+        assert_eq!(server.request_settings(), (false, Compression::Off));
+        std::fs::write(&path, br#"{"enabled":true,"upstream_compression":"zstd"}"#).unwrap();
+        assert_eq!(server.request_settings(), (true, Compression::Zstd));
+        std::fs::write(&path, br#"{"enabled":false,"upstream_compression":"zstd"}"#).unwrap();
+        assert_eq!(server.request_settings(), (false, Compression::Zstd));
+        std::fs::remove_file(path).unwrap();
+        // Without a settings file (tests, ad hoc runs) tagging stays on and compression off.
+        assert_eq!(Server::new(0, None, None, "test".into(), None).request_settings(), (true, Compression::Off));
+    }
+
+    #[test]
+    fn only_large_json_bodies_on_inference_routes_are_eligible() {
+        let json = |extra: Option<(&'static str, &'static str)>| {
+            let mut h = HeaderMap::new();
+            h.insert("content-type", HeaderValue::from_static("application/json; charset=utf-8"));
+            if let Some((k, v)) = extra {
+                h.insert(k, HeaderValue::from_static(v));
+            }
+            h
+        };
+        let min = COMPRESS_MIN_BYTES;
+        for path in ["/v1/messages", "/v1/messages/count_tokens", "/v1/responses", "/v1/responses/compact", "/v1/chat/completions", "/v1/decisions", "/anthropic/v1/messages"] {
+            assert_eq!(eligibility(&Method::POST, path, &json(None), min), CompressionEligibility::Eligible, "{path}");
+            assert_eq!(eligibility(&Method::POST, path, &json(None), min - 1), CompressionEligibility::Small, "{path}");
+        }
+        // Only POSTs to inference routes: not usage events, legacy completions or other body routes.
+        let not_candidates = [
+            (Method::PUT, "/v1/usage/events", json(None)),
+            (Method::POST, "/v1/usage/events", json(None)),
+            (Method::POST, "/v1/completions", json(None)),
+            (Method::PUT, "/v1/messages", json(None)),
+            (Method::GET, "/v1/models", json(None)),
+            (Method::DELETE, "/v1/messages", json(None)),
+            (Method::POST, "/v1/mcp", json(None)),
+            (Method::POST, "/v1/mcp/tools", json(None)),
+            (Method::POST, "/v1/messages", json(Some(("content-encoding", "gzip")))),
+            (Method::POST, "/v1/messages", json(Some(("content-encoding", "identity")))),
+            (Method::POST, "/v1/messages", HeaderMap::from_iter([(hyper::header::CONTENT_TYPE, HeaderValue::from_static("text/plain"))])),
+            (Method::POST, "/v1/messages", HeaderMap::new()),
+        ];
+        for (method, path, headers) in not_candidates {
+            for len in [0, min] {
+                assert_eq!(eligibility(&method, path, &headers, len), CompressionEligibility::NotCandidate, "{method} {path} {headers:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn zstd_frames_round_trip_within_routers_window_limit() {
+        // A spliced body (several slices plus inserted bytes) larger than Router's 8 MiB window.
+        let mut raw = Vec::new();
+        let mut i = 0u64;
+        while raw.len() < 20 * 1024 * 1024 {
+            raw.extend_from_slice(format!("{{\"role\":\"user\",\"content\":\"line {i} {}\"}},", i.wrapping_mul(0x9e37_79b9_7f4a_7c15)).as_bytes());
+            i += 1;
+        }
+        let src = Bytes::from(raw);
+        let plan: crate::json::Plan = vec![(10, 10, b"INSERTED".to_vec()), (5_000_000, 5_000_010, Vec::new())];
+        let body = Chunks::spliced(&src, &plan);
+        let expected: Vec<u8> = [&src[..10], b"INSERTED", &src[10..5_000_000], &src[5_000_010..]].concat();
+        assert_eq!(body.len(), expected.len() as u64);
+
+        let frame = zstd_compress(&body).unwrap();
+        assert!(frame.len() < expected.len() / 2, "{} of {}", frame.len(), expected.len());
+        assert_eq!(zstd::zstd_safe::get_frame_content_size(&frame).ok().flatten(), Some(expected.len() as u64));
+        // Router decodes with an 8 MiB (2^23) window cap.
+        let mut decoder = zstd::stream::read::Decoder::new(&frame[..]).unwrap();
+        decoder.window_log_max(23).unwrap();
+        let mut decoded = Vec::new();
+        std::io::Read::read_to_end(&mut decoder, &mut decoded).unwrap();
+        assert!(decoded == expected);
+    }
+
+    #[test]
+    fn only_routers_decode_messages_mark_a_400_as_a_decode_failure() {
+        let router = |m: &str| format!(r#"{{"error":{{"message":"{m}","type":"invalid_request_error","code":"invalid_request"}}}}"#);
+        assert_eq!(router_decode_400(router("Request body could not be decompressed as zstd.").as_bytes()), Some(ResendUncompressedReason::Undecodable400));
+        assert_eq!(router_decode_400(router("Request body must be a JSON object.").as_bytes()), Some(ResendUncompressedReason::NotJson400));
+        assert_eq!(router_decode_400(router("Request body must be a single JSON object.").as_bytes()), Some(ResendUncompressedReason::NotJson400));
+        for other in [
+            "tool_choice.function must be a JSON object",
+            "request body must be a json object.",
+            "Request body contains invalid Unicode surrogate characters.",
+            "messages: at least one message is required",
+            "Request body could not be read.",
+        ] {
+            assert_eq!(router_decode_400(router(other).as_bytes()), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_frame_that_fails_or_does_not_shrink_is_not_sent() {
+        assert_eq!(usable_frame::<()>(Ok(Ok(vec![0; 10])), 11), Ok(vec![0; 10]));
+        assert_eq!(usable_frame::<()>(Ok(Ok(vec![0; 11])), 11), Err(CompressionVerdict::NotSmaller));
+        assert_eq!(usable_frame::<()>(Ok(Err(std::io::Error::other("encoder"))), 11), Err(CompressionVerdict::Error));
+        assert_eq!(usable_frame(Err("panicked"), 11), Err(CompressionVerdict::Error));
     }
 }

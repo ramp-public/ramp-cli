@@ -4,7 +4,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
-use rrh::proxy::{Conn, Server, MAX_BUFFERED_BODY_BYTES};
+use rrh::proxy::{Conn, Server, HEALTH_PATH, MAX_BUFFERED_BODY_BYTES};
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -79,6 +79,11 @@ async fn proxy_peer(settings: Option<PathBuf>, verified: bool) -> (String, tokio
             });
         }
     });
+    let (url, task) = serve_proxy(settings, verified, upstream_addr, None).await;
+    (url, task, upstream_task)
+}
+
+async fn serve_proxy(settings: Option<PathBuf>, verified: bool, upstream_addr: std::net::SocketAddr, log: Option<PathBuf>) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let cleanup = Cleanup(settings.is_none().then(|| std::env::temp_dir().join(format!("rrh-auth-{}-{}", std::process::id(), addr.port()))));
@@ -93,7 +98,7 @@ async fn proxy_peer(settings: Option<PathBuf>, verified: bool) -> (String, tokio
     // On Windows the record keeps the temp folder's inherited ACL, which is private to this user.
     #[cfg(unix)]
     std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let mut server = Server::new(addr.port(), None, Some(settings), "test".into(), None);
+    let mut server = Server::new(addr.port(), log, Some(settings), "test".into(), None);
     Arc::get_mut(&mut server).unwrap().upstream_override = Some(format!("http://{upstream_addr}"));
     let task = tokio::spawn(async move {
         let _cleanup = cleanup;
@@ -107,7 +112,7 @@ async fn proxy_peer(settings: Option<PathBuf>, verified: bool) -> (String, tokio
             });
         }
     });
-    (format!("http://{addr}"), task, upstream_task)
+    (format!("http://{addr}"), task)
 }
 
 #[tokio::test]
@@ -252,4 +257,380 @@ async fn oversized_chunked_upload_is_forwarded_without_loss() {
     assert!(echoed.iter().all(|&b| b == b'x'));
     task.abort();
     upstream.abort();
+}
+
+/// How the compression-test upstream answers a compressed body.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Answer {
+    Decode,
+    /// Router's 415: no decoding for the coding, or its off switch on.
+    Reject415,
+    /// Router's 400 for a zstd body that does not decode.
+    Undecodable,
+    /// Router without decoding on the route, parsing the compressed bytes as JSON.
+    NotJson,
+    NotSingleJson,
+    /// This status, from in front of Router (no x-request-id), to a compressed body.
+    Edge(u16),
+    /// A 403 from in front of Router to every request, compressed or not.
+    EdgeAlways,
+    /// Router's 400 about the request's content, given to the plain resend too.
+    ContentError,
+    /// Router's 403 (an auth failure), given to the plain resend too.
+    RouterForbidden,
+    /// A Router 400 carrying a decode message but encoded for the client.
+    EncodedDecodeMessage,
+    /// A chunked Router 400 larger than the agent reads, carrying a decode message.
+    LargeChunked,
+}
+
+/// A response body sent as several chunks with no Content-Length.
+struct Chunked(std::collections::VecDeque<Bytes>);
+
+impl hyper::body::Body for Chunked {
+    type Data = Bytes;
+    type Error = Infallible;
+    fn poll_frame(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Infallible>>> {
+        std::task::Poll::Ready(self.0.pop_front().map(|b| Ok(hyper::body::Frame::data(b))))
+    }
+}
+
+fn json_error(m: &str) -> Vec<u8> {
+    format!(r#"{{"type":"error","error":{{"type":"invalid_request_error","message":"{m}"}}}}"#).into_bytes()
+}
+
+/// The chunked 400's body: valid JSON, 100,000 bytes, with a decode message the agent never reads.
+fn large_error() -> Vec<u8> {
+    let mut body = json_error("Request body must be a JSON object: ");
+    body.truncate(body.len() - 3);
+    body.resize(100_000 - 4, b'x');
+    body.extend_from_slice(br#""}}"#);
+    body.push(b'\n');
+    body
+}
+
+/// What the upstream received: Content-Encoding, Content-Length, wire bytes, decoded bytes.
+type Seen = Arc<std::sync::Mutex<Vec<(Option<String>, Option<String>, Vec<u8>, Vec<u8>)>>>;
+
+async fn compressing_proxy(settings_json: &str, answer: Arc<std::sync::Mutex<Answer>>) -> (String, Seen, PathBuf, PathBuf, Vec<tokio::task::JoinHandle<()>>) {
+    let root = std::env::temp_dir().join(format!("rrh-compress-{}-{}", std::process::id(), rand_suffix()));
+    let repo = root.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join(".git/config"), "[remote \"origin\"]\nurl = git@github.com:o/repo.git\n").unwrap();
+    let settings = root.join("settings.json");
+    std::fs::write(&settings, settings_json).unwrap();
+    let seen: Seen = Default::default();
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    let (seen2, answer2) = (seen.clone(), answer.clone());
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let (stream, _) = upstream.accept().await.unwrap();
+            let (seen, answer) = (seen2.clone(), answer2.clone());
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let (seen, answer) = (seen.clone(), answer.clone());
+                    async move {
+                        let header = |n: &str| req.headers().get(n).map(|v| v.to_str().unwrap().to_string());
+                        let (encoding, length) = (header("content-encoding"), header("content-length"));
+                        let wire = req.into_body().collect().await.unwrap().to_bytes().to_vec();
+                        let decoded = if encoding.as_deref() == Some("zstd") { zstd::stream::decode_all(&wire[..]).unwrap() } else { wire.clone() };
+                        seen.lock().unwrap().push((encoding.clone(), length, wire, decoded.clone()));
+                        let answer = *answer.lock().unwrap();
+                        let (mut router, mut encoded, mut chunked) = (true, None, false);
+                        let (status, body) = match (encoding.is_some(), answer) {
+                            (true, Answer::Reject415) => (415, br#"{"error":{"message":"Compressed request bodies are not accepted right now; send the request uncompressed."}}"#.to_vec()),
+                            (true, Answer::Undecodable) => (400, json_error("Request body could not be decompressed as zstd.")),
+                            (true, Answer::NotJson) => (400, json_error("Request body must be a JSON object.")),
+                            (true, Answer::NotSingleJson) => (400, json_error("Request body must be a single JSON object.")),
+                            (true, Answer::Edge(status)) => {
+                                router = false;
+                                (status, b"<html><body>Sorry, you have been blocked</body></html>".to_vec())
+                            }
+                            (_, Answer::EdgeAlways) => {
+                                router = false;
+                                (403, b"<html><body>Sorry, you have been blocked</body></html>".to_vec())
+                            }
+                            (_, Answer::ContentError) => (400, json_error("tool_choice.function must be a JSON object")),
+                            (_, Answer::RouterForbidden) => (403, json_error("API key is not allowed to use this model")),
+                            (true, Answer::EncodedDecodeMessage) => {
+                                encoded = Some("gzip");
+                                (400, json_error("Request body could not be decompressed as zstd."))
+                            }
+                            (true, Answer::LargeChunked) => {
+                                chunked = true;
+                                (400, large_error())
+                            }
+                            _ => (200, decoded),
+                        };
+                        let mut response = Response::builder().status(status).header("content-type", if router { "application/json" } else { "text/html" });
+                        if router {
+                            response = response.header("x-request-id", "req-test");
+                        }
+                        if let Some(coding) = encoded {
+                            response = response.header("content-encoding", coding);
+                        }
+                        let body = if chunked {
+                            Chunked(body.chunks(8192).map(Bytes::copy_from_slice).collect()).boxed()
+                        } else {
+                            Full::new(Bytes::from(body)).boxed()
+                        };
+                        Ok::<_, Infallible>(response.body(body).unwrap())
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await;
+            });
+        }
+    });
+    let log = root.join("requests.log");
+    let (url, task) = serve_proxy(Some(settings), true, upstream_addr, Some(log.clone())).await;
+    (url, seen, repo, log, vec![task, upstream_task])
+}
+
+fn rand_suffix() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    N.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A Claude Code-shaped body: a Bash call inside the repository, then `pad` bytes of text.
+fn model_body(repo: &std::path::Path, pad: usize) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({"messages":[
+        {"role":"assistant","content":[{"type":"tool_use","id":"call","name":"Bash","input":{"command":format!("cd \"{}\" && git status", repo.display())}}]},
+        {"role":"user","content":"The quick brown fox jumps over the lazy dog. ".repeat(pad / 45 + 1)},
+    ]})).unwrap()
+}
+
+async fn post(url: &str, path: &str, body: Vec<u8>, extra: &[(&str, &str)]) -> (u16, Bytes) {
+    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let mut request = Request::post(format!("{url}/u/api.router.com{path}")).header("content-type", "application/json").header("authorization", format!("Bearer {TOKEN}"));
+    for (k, v) in extra {
+        request = request.header(*k, *v);
+    }
+    let response = client.request(request.body(Full::new(Bytes::from(body))).unwrap()).await.unwrap();
+    let status = response.status().as_u16();
+    (status, response.into_body().collect().await.unwrap().to_bytes())
+}
+
+/// The agent's `/health` answer.
+async fn health(url: &str) -> serde_json::Value {
+    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let response = client.request(Request::get(format!("{url}{HEALTH_PATH}")).body(Full::new(Bytes::new())).unwrap()).await.unwrap();
+    serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
+}
+
+/// The request log's lines, once `n` have been written by the log thread.
+async fn log_lines(log: &std::path::Path, n: usize) -> Vec<serde_json::Value> {
+    for _ in 0..200 {
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(log).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        if lines.len() >= n {
+            return lines;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("expected {n} log lines in {}", log.display());
+}
+
+fn stop(tasks: Vec<tokio::task::JoinHandle<()>>, repo: &std::path::Path) {
+    for t in tasks {
+        t.abort();
+    }
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[tokio::test]
+async fn request_bodies_go_uncompressed_without_the_setting() {
+    let (url, seen, repo, log, tasks) = compressing_proxy(r#"{"enabled":true}"#, Arc::new(std::sync::Mutex::new(Answer::Decode))).await;
+    let (status, _) = post(&url, "/v1/messages", model_body(&repo, 100_000), &[]).await;
+    assert_eq!(status, 200);
+    let (encoding, length, wire, _) = seen.lock().unwrap()[0].clone();
+    assert_eq!(encoding, None);
+    assert_eq!(length, Some(wire.len().to_string()));
+    let line = &log_lines(&log, 1).await[0];
+    // Without a compression attempt the line carries none of the compression fields.
+    for k in ["wire_bytes", "encoding", "compress_ms", "compression_fallback", "compression_outcome"] {
+        assert!(line.get(k).is_none(), "{k}");
+    }
+    assert_eq!(line["body_bytes"], wire.len());
+    stop(tasks, &repo);
+}
+
+#[tokio::test]
+async fn large_json_bodies_go_to_router_as_zstd_after_the_repository_tag() {
+    let (url, seen, repo, log, tasks) = compressing_proxy(r#"{"enabled":true,"upstream_compression":"zstd"}"#, Arc::new(std::sync::Mutex::new(Answer::Decode))).await;
+    let big = model_body(&repo, 100_000);
+    let (status, echoed) = post(&url, "/v1/messages", big.clone(), &[]).await;
+    assert_eq!(status, 200);
+    let tagged: serde_json::Value = serde_json::from_slice(&echoed).unwrap();
+    assert_eq!(tagged["metadata"]["repository"], "o/repo");
+    {
+        let seen = seen.lock().unwrap();
+        let (encoding, length, wire, decoded) = &seen[0];
+        assert_eq!(encoding.as_deref(), Some("zstd"));
+        // Content-Length is the compressed size, never the client's.
+        assert_eq!(length.as_deref(), Some(wire.len().to_string().as_str()));
+        assert!(wire.len() * 2 < decoded.len(), "{} -> {}", decoded.len(), wire.len());
+        assert_eq!(decoded[..], echoed[..]);
+    }
+    let line = &log_lines(&log, 1).await[0];
+    assert_eq!(line["encoding"], "zstd");
+    assert_eq!(line["body_bytes"], seen.lock().unwrap()[0].3.len());
+    assert_eq!(line["wire_bytes"], seen.lock().unwrap()[0].2.len());
+    assert!(line["compress_ms"].as_f64().is_some());
+    assert_eq!(line["compression_fallback"], serde_json::Value::Null);
+    assert_eq!(line["compression_outcome"], "compressed");
+    assert_eq!(line["injected"], true);
+
+    // Below the threshold, to /v1/mcp, and when the client encoded the body itself, bodies go as they came.
+    let small = serde_json::to_vec(&serde_json::json!({"messages":[{"role":"user","content":"x".repeat(1000)}]})).unwrap();
+    assert_eq!(post(&url, "/v1/messages", small, &[]).await.0, 200);
+    let mcp = serde_json::to_vec(&serde_json::json!({"jsonrpc":"2.0","method":"tools/call","params":{"pad":"x".repeat(100_000)}})).unwrap();
+    assert_eq!(post(&url, "/v1/mcp", mcp.clone(), &[]).await.0, 200);
+    let gzipped: Vec<u8> = [&[0x1f, 0x8b, 0x08, 0x00][..], &vec![7u8; 100_000]].concat();
+    assert_eq!(post(&url, "/v1/messages", gzipped.clone(), &[("content-encoding", "gzip")]).await.0, 200);
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        assert_eq!(seen[1].0, None);
+        assert_eq!(seen[2].0, None);
+        assert_eq!(seen[2].2, mcp);
+        assert_eq!(seen[3].0.as_deref(), Some("gzip"));
+        assert_eq!(seen[3].1, Some(gzipped.len().to_string()));
+        assert_eq!(seen[3].2, gzipped);
+    }
+    let lines = log_lines(&log, 4).await;
+    assert_eq!(lines[1]["compression_outcome"], "small");
+    // Not candidates at all, so their lines carry no compression fields.
+    assert!(lines[2..].iter().all(|l| l.get("compression_outcome").is_none()));
+    assert_eq!(lines[3]["skipped"], "content_encoded");
+    assert_eq!(lines[3]["error"], serde_json::Value::Null);
+    assert!(lines[1..].iter().all(|l| l["encoding"].is_null()));
+    stop(tasks, &repo);
+}
+
+/// Two requests whose compressed attempts both get `answer`: each is resent uncompressed exactly
+/// once, and the refusal of the first does not stop the second from being compressed.
+async fn assert_each_request_resends_once(answer: Answer, reason: &str) {
+    let mode = Arc::new(std::sync::Mutex::new(answer));
+    let (url, seen, repo, log, tasks) = compressing_proxy(r#"{"enabled":true,"upstream_compression":"zstd"}"#, mode).await;
+    for _ in 0..2 {
+        let (got, echoed) = post(&url, "/v1/messages", model_body(&repo, 100_000), &[]).await;
+        assert_eq!(got, 200, "{answer:?}");
+        let seen = seen.lock().unwrap();
+        let (attempt, resend) = (&seen[seen.len() - 2], &seen[seen.len() - 1]);
+        assert_eq!(attempt.0.as_deref(), Some("zstd"), "{answer:?}");
+        assert_eq!(resend.0, None);
+        assert_eq!(resend.1, Some(resend.2.len().to_string()));
+        // The resend is the tagged identity body the compressed attempt carried.
+        assert_eq!(resend.2, attempt.3);
+        assert_eq!(resend.2[..], echoed[..]);
+    }
+    assert_eq!(seen.lock().unwrap().len(), 4, "{answer:?}");
+    for l in log_lines(&log, 2).await {
+        assert_eq!(l["compression_outcome"], "resent_plain", "{answer:?}");
+        assert_eq!(l["compression_fallback"], reason, "{answer:?}");
+        assert_eq!(l["encoding"], serde_json::Value::Null);
+        assert_eq!(l["wire_bytes"], l["body_bytes"]);
+        assert_eq!(l["status"], 200);
+    }
+    let health = health(&url).await;
+    assert_eq!(health["upstream_compression"], "zstd");
+    assert!(health.get("compression_off_hosts").is_none(), "{health}");
+    stop(tasks, &repo);
+}
+
+#[tokio::test]
+async fn the_request_after_a_refusal_is_compressed_again() {
+    // Router's off switch answers 415, then is released: the very next body goes compressed and is accepted.
+    let answer = Arc::new(std::sync::Mutex::new(Answer::Reject415));
+    let (url, seen, repo, log, tasks) = compressing_proxy(r#"{"enabled":true,"upstream_compression":"zstd"}"#, answer.clone()).await;
+    let body = || model_body(&repo, 100_000);
+    assert_eq!(post(&url, "/v1/messages", body(), &[]).await.0, 200);
+    *answer.lock().unwrap() = Answer::Decode;
+    assert_eq!(post(&url, "/v1/messages", body(), &[]).await.0, 200);
+    let encodings: Vec<_> = seen.lock().unwrap().iter().map(|s| s.0.clone()).collect();
+    let z = Some("zstd".to_string());
+    assert_eq!(encodings, [z.clone(), None, z]);
+    let lines = log_lines(&log, 2).await;
+    let outcomes: Vec<_> = lines.iter().map(|l| l["compression_outcome"].as_str().unwrap()).collect();
+    assert_eq!(outcomes, ["resent_plain", "compressed"]);
+    assert_eq!(lines[1]["encoding"], "zstd");
+    assert_eq!(lines[1]["compression_fallback"], serde_json::Value::Null);
+    stop(tasks, &repo);
+}
+
+#[tokio::test]
+async fn any_415_resends_once() {
+    assert_each_request_resends_once(Answer::Reject415, "unsupported_415").await;
+}
+
+#[tokio::test]
+async fn routers_undecodable_400_resends_once() {
+    assert_each_request_resends_once(Answer::Undecodable, "undecodable_400").await;
+}
+
+#[tokio::test]
+async fn routers_not_json_400s_resend_once() {
+    assert_each_request_resends_once(Answer::NotJson, "not_json_400").await;
+    assert_each_request_resends_once(Answer::NotSingleJson, "not_json_400").await;
+}
+
+#[tokio::test]
+async fn refusals_from_in_front_of_router_resend_once() {
+    for status in [400, 403, 415] {
+        assert_each_request_resends_once(Answer::Edge(status), "not_router").await;
+    }
+}
+
+/// Sends two large bodies and returns the client answers, the encodings the upstream saw and the log lines.
+async fn two_requests(answer: Answer) -> (Vec<(u16, Bytes)>, Vec<Option<String>>, Vec<serde_json::Value>) {
+    let (url, seen, repo, log, tasks) = compressing_proxy(r#"{"enabled":true,"upstream_compression":"zstd"}"#, Arc::new(std::sync::Mutex::new(answer))).await;
+    let mut answers = Vec::new();
+    for _ in 0..2 {
+        answers.push(post(&url, "/v1/messages", model_body(&repo, 100_000), &[]).await);
+    }
+    let encodings = seen.lock().unwrap().iter().map(|s| s.0.clone()).collect();
+    let lines = log_lines(&log, 2).await;
+    stop(tasks, &repo);
+    (answers, encodings, lines)
+}
+
+#[tokio::test]
+async fn other_router_answers_are_relayed_whole_without_a_resend() {
+    let z = || Some("zstd".to_string());
+    for (answer, status, body) in [
+        (Answer::ContentError, 400, json_error("tool_choice.function must be a JSON object")),
+        (Answer::RouterForbidden, 403, json_error("API key is not allowed to use this model")),
+        // Encoded for the client, so not read for its message.
+        (Answer::EncodedDecodeMessage, 400, json_error("Request body could not be decompressed as zstd.")),
+        // Over the inspection limit: the bytes read while inspecting it go first, then the rest.
+        (Answer::LargeChunked, 400, large_error()),
+    ] {
+        let (answers, encodings, lines) = two_requests(answer).await;
+        for (got, relayed) in &answers {
+            assert_eq!(*got, status, "{answer:?}");
+            assert_eq!(relayed[..], body[..], "{answer:?}");
+        }
+        assert_eq!(encodings, [z(), z()], "{answer:?}");
+        for l in &lines {
+            assert_eq!(l["compression_outcome"], "compressed", "{answer:?}");
+            assert_eq!(l["compression_fallback"], serde_json::Value::Null, "{answer:?}");
+            assert_eq!(l["encoding"], "zstd", "{answer:?}");
+            assert_eq!(l["upstream_error"], serde_json::Value::Null, "{answer:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refused_body_is_resent_at_most_once() {
+    // The edge refuses the plain resend too: each client gets that answer, with no third attempt.
+    let (answers, encodings, lines) = two_requests(Answer::EdgeAlways).await;
+    assert!(answers.iter().all(|(s, _)| *s == 403));
+    let z = || Some("zstd".to_string());
+    assert_eq!(encodings, [z(), None, z(), None]);
+    for l in &lines {
+        assert_eq!(l["compression_outcome"], "resent_plain");
+        assert_eq!(l["compression_fallback"], "not_router");
+        assert_eq!(l["status"], 403);
+    }
 }
