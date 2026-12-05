@@ -1,10 +1,14 @@
 """Tests for agent tool command generation, registry, and CLI integration."""
 
+import base64
 import json
 import sys
+from dataclasses import replace
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import click
+import httpx
 import pytest
 from click.testing import CliRunner
 
@@ -46,6 +50,279 @@ def _ctx_obj() -> dict:
         "wide": False,
         "agent_mode": True,
     }
+
+
+class TestVendorBulkUploadFiles:
+    @pytest.fixture(autouse=True)
+    def offline_upload(self, monkeypatch):
+        _use_bundled_spec(monkeypatch)
+        monkeypatch.setattr("ramp_cli.tools.commands.maybe_sync", lambda *a, **k: None)
+
+        def no_http(*args, **kwargs):
+            raise AssertionError("Upload tests must not make HTTP requests")
+
+        monkeypatch.setattr(httpx.Client, "send", no_http)
+        monkeypatch.setattr(httpx.AsyncClient, "send", no_http)
+        client = MagicMock()
+        client.post.return_value = b'{"batch_id":"batch-1","success":true}'
+        self.client_factory = MagicMock(return_value=client)
+        monkeypatch.setattr("ramp_cli.tools.commands.RampClient", self.client_factory)
+        self.client = client
+
+    @staticmethod
+    def invoke(args, *, agent=True, input=None):
+        return CliRunner().invoke(
+            cli,
+            ["--agent" if agent else "--human", "vendors", "bulk-upload", *args],
+            input=input,
+        )
+
+    @staticmethod
+    def files(tmp_path):
+        paths = []
+        for name, content in (
+            ("contract.pdf", b"%PDF-1.7\x00\xff"),
+            ("tax form.png", b"\x89PNG\r\n\x00"),
+            ("invoice.jpg", b"\xff\xd8\xff\xe0"),
+        ):
+            path = tmp_path / name
+            path.write_bytes(content)
+            paths.append(path)
+        return paths
+
+    @staticmethod
+    def file_args(paths):
+        return [arg for path in paths for arg in ("--file", str(path))]
+
+    def posted_body(self):
+        self.client.post.assert_called_once()
+        path, raw_body = self.client.post.call_args.args
+        assert path == "/developer/v1/agent-tools/bulk-upload-vendor-documents"
+        self.client.post_multipart.assert_not_called()
+        self.client.request_multipart.assert_not_called()
+        return json.loads(raw_body)
+
+    def test_three_files_become_three_documents_in_one_request(self, tmp_path):
+        paths = self.files(tmp_path)
+        result = self.invoke(
+            [*self.file_args(paths), "--rationale", "Onboarding", "--vendor_uuid", "v1"]
+        )
+        assert result.exit_code == 0, result.output
+        body = self.posted_body()
+        assert body["rationale"] == "Onboarding"
+        assert body["vendor_uuid"] == "v1"
+        assert len(body["documents"]) == 3
+        for document, path, mime in zip(
+            body["documents"], paths, ("application/pdf", "image/png", "image/jpeg")
+        ):
+            assert set(document) == {"filename", "content_type", "file_content_base64"}
+            assert document["filename"] == path.name
+            assert document["content_type"] == mime
+            assert (
+                base64.b64decode(document["file_content_base64"]) == path.read_bytes()
+            )
+        assert (
+            self.client.post.call_args.kwargs["headers"]["X-Ramp-Agent-Mode"] == "agent"
+        )
+        assert json.loads(result.output)["data"][0]["batch_id"] == "batch-1"
+
+    @pytest.mark.parametrize("repeat", [False, True])
+    def test_relative_paths_unknown_mime_and_repeated_paths(
+        self, tmp_path, monkeypatch, repeat
+    ):
+        monkeypatch.chdir(tmp_path)
+        path = Path("document.ramp-unknown-extension")
+        path.write_bytes(b"\x00\xffdocument")
+        result = self.invoke(
+            [*self.file_args([path] * (2 if repeat else 1)), "--rationale", "Upload"]
+        )
+        assert result.exit_code == 0, result.output
+        documents = self.posted_body()["documents"]
+        assert len(documents) == (2 if repeat else 1)
+        assert all(d == documents[0] for d in documents)
+        assert documents[0]["content_type"] == "application/octet-stream"
+
+    @pytest.mark.parametrize("failure", ["missing", "directory", "empty", "read"])
+    def test_invalid_third_file_prevents_entire_upload(
+        self, tmp_path, monkeypatch, failure
+    ):
+        paths = self.files(tmp_path)
+        bad = paths[-1]
+        if failure == "missing":
+            bad.unlink()
+        elif failure == "directory":
+            bad.unlink()
+            bad.mkdir()
+        elif failure == "empty":
+            bad.write_bytes(b"")
+        else:
+            original = Path.read_bytes
+
+            def read(path):
+                if path == bad:
+                    raise OSError("file disappeared while reading")
+                return original(path)
+
+            monkeypatch.setattr(Path, "read_bytes", read)
+        result = self.invoke([*self.file_args(paths), "--rationale", "Upload"])
+        assert result.exit_code == 2, result.output
+        assert "--file" in result.output
+        assert bad.name in result.output
+        self.client_factory.assert_not_called()
+
+    def test_unreadable_file(self, tmp_path, monkeypatch):
+        path = self.files(tmp_path)[0]
+        original = click.types.os.access
+        monkeypatch.setattr(
+            click.types.os,
+            "access",
+            lambda name, mode: False if Path(name) == path else original(name, mode),
+        )
+        result = self.invoke(["--file", str(path), "--rationale", "Upload"])
+        assert result.exit_code == 2, result.output
+        assert "--file" in result.output
+        assert "readable" in result.output
+        self.client_factory.assert_not_called()
+
+    def test_symlink_to_regular_file(self, tmp_path):
+        path = self.files(tmp_path)[0]
+        link = tmp_path / "linked.pdf"
+        try:
+            link.symlink_to(path)
+        except OSError:
+            pytest.skip("symlinks unavailable")
+        result = self.invoke(["--file", str(link), "--rationale", "Upload"])
+        assert result.exit_code == 0, result.output
+        document = self.posted_body()["documents"][0]
+        assert document["filename"] == "linked.pdf"
+        assert base64.b64decode(document["file_content_base64"]) == path.read_bytes()
+
+    def test_inputs_are_exclusive_before_reading(self, tmp_path, monkeypatch):
+        path = self.files(tmp_path)[0]
+
+        def no_read(*args):
+            raise AssertionError("Conflicting inputs must not be read")
+
+        monkeypatch.setattr(Path, "read_bytes", no_read)
+        monkeypatch.setattr("ramp_cli.tools.commands._resolve_json_source", no_read)
+        result = self.invoke(["--file", str(path), "--json", "-"])
+        assert result.exit_code == 2, result.output
+        assert "--file cannot be combined with --json" in result.output
+        self.client_factory.assert_not_called()
+
+    def test_missing_input(self):
+        result = self.invoke(["--rationale", "Upload"])
+        assert result.exit_code == 2
+        assert "--file or --json" in result.output
+        self.client_factory.assert_not_called()
+
+    def test_agent_requires_rationale(self, tmp_path):
+        result = self.invoke(self.file_args(self.files(tmp_path)))
+        assert result.exit_code == 2
+        assert "Missing required flags: --rationale" in result.output
+        self.client_factory.assert_not_called()
+
+    def test_human_default_rationale(self, tmp_path):
+        result = self.invoke(self.file_args(self.files(tmp_path)), agent=False)
+        assert result.exit_code == 0, result.output
+        body = self.posted_body()
+        assert body["rationale"] == "User initiated this request through the Ramp CLI."
+        assert "vendor_uuid" not in body
+        assert (
+            self.client.post.call_args.kwargs["headers"]["X-Ramp-Agent-Mode"] == "human"
+        )
+
+    @pytest.mark.parametrize("source", ["inline", "path", "at_path", "stdin"])
+    def test_json_workflow_and_precedence(self, tmp_path, source):
+        body = {
+            "documents": [
+                {
+                    "filename": "original.pdf",
+                    "content_type": "application/pdf",
+                    "file_content_base64": "YWJj",
+                }
+            ],
+            "rationale": "JSON rationale",
+            "vendor_uuid": "json-vendor",
+        }
+        raw = json.dumps(body)
+        path = tmp_path / "payload.json"
+        path.write_text(raw)
+        value = {"inline": raw, "path": str(path), "at_path": f"@{path}", "stdin": "-"}[
+            source
+        ]
+        result = self.invoke(
+            [
+                "--json",
+                value,
+                "--rationale",
+                "Flag rationale",
+                "--vendor_uuid",
+                "flag-vendor",
+            ],
+            input=raw if source == "stdin" else None,
+        )
+        assert result.exit_code == 0, result.output
+        assert self.posted_body() == body
+
+    @pytest.mark.parametrize("agent", [True, False])
+    @pytest.mark.parametrize("flag", ["--dry_run", "-n"])
+    def test_dry_run_previews_exact_batch_without_client(self, tmp_path, agent, flag):
+        paths = self.files(tmp_path)
+        self.client_factory.side_effect = AssertionError(
+            "Dry-run must not create client"
+        )
+        result = self.invoke(
+            [*self.file_args(paths), "--rationale", "Preview", flag], agent=agent
+        )
+        assert result.exit_code == 0, result.output
+        if agent:
+            preview = json.loads(result.stdout)["data"][0]
+            assert preview["dry_run"] is True
+            assert preview["method"] == "POST"
+            assert preview["url"].endswith("/bulk-upload-vendor-documents")
+            body = preview["body"]
+        else:
+            assert "DRY RUN: POST" in result.stderr
+            body = json.loads(result.stdout)
+        assert len(body["documents"]) == 3
+        for document, path in zip(body["documents"], paths):
+            assert document["filename"] == path.name
+            assert (
+                base64.b64decode(document["file_content_base64"]) == path.read_bytes()
+            )
+        self.client_factory.assert_not_called()
+
+    def test_file_option_is_scoped_to_endpoint(self):
+        tool = get_tool("bulk-upload-vendor-documents", "production")
+        assert tool is not None
+        for candidate, expected in (
+            (tool, True),
+            (replace(tool, alias="other-alias"), True),
+            (replace(tool, path="/other", alias="bulk-upload"), False),
+            (replace(tool, http_method="get"), False),
+        ):
+            command = build_tool_command(candidate)
+            assert any(p.name == "upload_files" for p in command.params) is expected
+        result = CliRunner().invoke(cli, ["vendors", "bulk-upload", "--help"])
+        assert result.exit_code == 0
+        assert "--file" in result.output
+        assert "--json" in result.output
+        assert "repeatable --file or --json" in build_tool_command(tool).help
+
+    def test_legacy_command_supports_files(self, tmp_path):
+        result = CliRunner().invoke(
+            cli,
+            [
+                "--agent",
+                "bulk-upload-vendor-documents",
+                *self.file_args(self.files(tmp_path)),
+                "--rationale",
+                "Upload",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        assert len(self.posted_body()["documents"]) == 3
 
 
 class TestRegistry:

@@ -5,6 +5,7 @@ corresponding agent-tool endpoint. Simple params become typed CLI
 flags; complex nested params require the --json escape hatch.
 """
 
+import base64
 import json
 import mimetypes
 import os
@@ -61,6 +62,7 @@ _IDEMPOTENCY_HEADER = "X-Idempotency-Key"
 _TOOL_CALL_MODE_HEADER = "X-Ramp-Agent-Mode"
 _HUMAN_RATIONALE = "User initiated this request through the Ramp CLI."
 _APPLICATION_PROGRESS_PATH = "/developer/v1/applications/progress"
+_VENDOR_BULK_UPLOAD_PATH = "/developer/v1/agent-tools/bulk-upload-vendor-documents"
 _VAULT_PROXY_TOOL = "get-agent-card-creds"
 _OPTION_SUGGESTION_CUTOFF = 0.6
 _OPTION_SUGGESTION_MARGIN = 0.1
@@ -302,6 +304,20 @@ def build_tool_command(
     for p in tool.params:
         if not p.is_complex and not is_id_param(p):
             params.append(_build_option(p))
+    if _supports_vendor_bulk_upload_files(tool):
+        params.append(
+            click.Option(
+                ["--file", "upload_files"],
+                multiple=True,
+                type=click.Path(
+                    exists=True, dir_okay=False, readable=True, path_type=Path
+                ),
+                help=(
+                    "Local document to upload. Repeat for multiple files in one "
+                    "request. Cannot be combined with --json."
+                ),
+            )
+        )
     has_json_input = bool(
         tool.params or (tool.json_schema and tool.json_schema.properties)
     )
@@ -329,7 +345,9 @@ def build_tool_command(
         _execute_tool(ctx, tool, kwargs)
 
     help_text = tool.summary
-    if any(p.is_complex for p in tool.params):
+    if _supports_vendor_bulk_upload_files(tool):
+        help_text += " (use repeatable --file or --json for documents)"
+    elif any(p.is_complex for p in tool.params):
         help_text += " (use --json for complex fields)"
 
     return GeneratedToolCommand(
@@ -442,6 +460,13 @@ def _json_option_help(
     source_hint = (
         " Pass a file path (e.g. payload.json) to read from a file, or - for stdin."
     )
+    if _supports_vendor_bulk_upload_files(tool):
+        return (
+            "Raw JSON input (validated against the tool schema). "
+            "Alternatively, use repeatable --file for local documents. "
+            "Cannot be combined with --file."
+            f"{source_hint}"
+        )
     if not complex_fields:
         return f"Raw JSON input (validated against the tool schema).{source_hint}"
     group_name = group_name or CATEGORY_REMAP.get(tool.category, tool.category)
@@ -535,6 +560,38 @@ def _build_option(param: ToolParam) -> click.Option:
     return click.Option(decls, **kwargs)
 
 
+def _supports_vendor_bulk_upload_files(tool: ToolDef) -> bool:
+    return tool.http_method == "post" and tool.path == _VENDOR_BULK_UPLOAD_PATH
+
+
+def _vendor_documents_from_files(paths: tuple[Path, ...]) -> list[dict[str, str]]:
+    documents = []
+    for path in paths:
+        if not path.is_file():
+            raise click.BadParameter(
+                f"not a regular file: {path}", param_hint="'--file'"
+            )
+        try:
+            content = path.read_bytes()
+        except OSError as error:
+            raise click.BadParameter(
+                f"cannot read {str(path)!r}: {error.strerror or error}",
+                param_hint="'--file'",
+            ) from error
+        if not content:
+            raise click.BadParameter(f"file is empty: {path}", param_hint="'--file'")
+        documents.append(
+            {
+                "filename": path.name,
+                "content_type": (
+                    mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+                ),
+                "file_content_base64": base64.b64encode(content).decode("ascii"),
+            }
+        )
+    return documents
+
+
 def _supports_application_progress_wait(tool: ToolDef) -> bool:
     return tool.http_method == "get" and tool.path == _APPLICATION_PROGRESS_PATH
 
@@ -586,6 +643,12 @@ def _execute_tool(ctx: click.Context, tool: ToolDef, kwargs: dict[str, Any]) -> 
     fmt: str | None = ctx.obj["format"]
     config_format: str = ctx.obj["config_format"]
     json_body_raw: str | None = kwargs.get("json_body")
+    upload_files = kwargs.get("upload_files", ())
+    if _supports_vendor_bulk_upload_files(tool):
+        if upload_files and json_body_raw is not None:
+            raise click.UsageError("--file cannot be combined with --json.")
+        if not upload_files and not json_body_raw:
+            raise click.UsageError("Provide repeatable --file or --json for documents.")
     dry_run: bool = kwargs.get("dry_run", False)
     wait_config = _application_progress_wait_config(tool, kwargs)
     synced_for_json_validation = False
@@ -635,7 +698,12 @@ def _execute_tool(ctx: click.Context, tool: ToolDef, kwargs: dict[str, Any]) -> 
             values[param.name] = value
         _validate_required_non_body_params(tool, values)
     else:
-        values = _build_body(tool, kwargs)
+        complex_values = (
+            {"documents": _vendor_documents_from_files(upload_files)}
+            if _supports_vendor_bulk_upload_files(tool) and upload_files
+            else None
+        )
+        values = _build_body(tool, kwargs, complex_values=complex_values)
         body = {
             param.name: values[param.name]
             for param in tool.params
@@ -1092,10 +1160,11 @@ def _build_body(
     kwargs: dict[str, Any],
     *,
     allow_missing: bool = False,
+    complex_values: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble a JSON request body from Click flag values.
 
-    Skips complex params (they must be provided via --json) and unset
+    Skips complex params unless supplied by a local input adapter, and unset
     optional params. Bools are only included when explicitly set
     so the API receives its own defaults for unset flags.
     """
@@ -1104,7 +1173,9 @@ def _build_body(
 
     for param in tool.params:
         if param.is_complex:
-            if param.required:
+            if complex_values is not None and param.name in complex_values:
+                body[param.name] = complex_values[param.name]
+            elif param.required:
                 missing.append(f"--json ({param.name})")
             continue
 
