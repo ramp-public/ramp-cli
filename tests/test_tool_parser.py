@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from ramp_cli.specs import AGENT_TOOL_SPEC
+from ramp_cli.specs import AGENT_TOOL_SPEC, GENERATED_TOOL_SPECS
 from ramp_cli.tools.parser import (
     ParamType,
     ToolDef,
@@ -1177,3 +1177,160 @@ def _find_param(tool: ToolDef, name: str) -> ToolParam | None:
         if p.name == name:
             return p
     return None
+
+
+# Expected results for the bundled schema test only.
+EXPECTED_BUNDLED_PAGINATED_TOOLS = {
+    "get-tracking-category-options": ("next_page_cursor", "next_page_cursor"),
+    "get-bills-for-approval": ("next_page_cursor", "page_cursor"),
+    "list-bills": ("next_page_cursor", "page_cursor"),
+    "search-bills": ("next_page_cursor", "page_cursor"),
+    "search-purchase-orders": ("next_page_cursor", "page_cursor"),
+    "get-reimbursements": ("next_page_cursor", "next_page_cursor"),
+    "search-reimbursements": ("next_page_cursor", "next_page_cursor"),
+    "search-user-reimbursements": ("next_page_cursor", "next_page_cursor"),
+    "get-requests-to-review": ("next_page_cursor", "start"),
+    "search-unified-requests": ("next_page_cursor", "page_cursor"),
+    "get-transactions": ("next_page_cursor", "next_page_cursor"),
+    "search-hotel": ("next_cursor", "cursor"),
+    "list-users": ("next_page", "page_cursor"),
+    "get_application_document_resource": ("page.next", "start"),
+    "get_bank_account_list_with_pagination": ("page.next", "start"),
+    "get_agent_account_numbers_list_resource": ("page.next", "start"),
+}
+
+
+def test_bundled_pagination_contracts():
+    tools = [
+        t
+        for definition in GENERATED_TOOL_SPECS
+        for t in parse_spec(definition.bundled_path)
+    ]
+    actual = {t.name: t.pagination for t in tools if t.pagination}
+    assert actual.keys() == EXPECTED_BUNDLED_PAGINATED_TOOLS.keys()
+    for name, (response, request) in EXPECTED_BUNDLED_PAGINATED_TOOLS.items():
+        spec = actual[name]
+        assert spec.response_path == tuple(response.split("."))
+        assert spec.cursor_param == request
+        assert spec.strategy == ("url" if response == "page.next" else "cursor")
+        assert spec.cursor_location == ("query" if spec.strategy == "url" else "body")
+        assert spec.cursor_type == (
+            "integer" if name == "get-tracking-category-options" else "string"
+        )
+    assert sum(p.strategy == "url" for p in actual.values()) == 3
+    assert all(
+        t.pagination is None
+        for t in tools
+        if t.category == "tasks" or t.name in {"search-flights", "get-user-trips"}
+    )
+
+
+def pagination_fixture():
+    return {
+        "paths": {
+            "/developer/v1/agent-tools/unrelated-new-name": {
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "cursor": {"type": "string", "nullable": True}
+                                    },
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "next_cursor": {
+                                                "type": "string",
+                                                "nullable": True,
+                                            }
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        },
+        "components": {"schemas": {}},
+    }
+
+
+@pytest.mark.parametrize("shape", ["inline", "ref", "allOf"])
+def test_pagination_inference_is_structural(shape):
+    spec = pagination_fixture()
+    op = next(iter(spec["paths"].values()))["post"]
+    for content in [op["requestBody"], op["responses"]["200"]]:
+        media = content["content"]["application/json"]
+        if shape == "ref":
+            name = str(len(spec["components"]["schemas"]))
+            spec["components"]["schemas"][name] = media["schema"]
+            media["schema"] = {"$ref": "#/components/schemas/" + name}
+        elif shape == "allOf":
+            media["schema"] = {"allOf": [media["schema"], {"type": "object"}]}
+    assert parse_spec_dict(spec)[0].pagination is not None
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "two-inputs",
+        "two-outputs",
+        "wrong-type",
+        "unresolved",
+        "conflict",
+        "union",
+        "resume-state",
+        "two-successes",
+        "no-json-success",
+        "competing-link",
+    ],
+)
+def test_ambiguous_pagination_is_excluded(case):
+    spec = pagination_fixture()
+    op = next(iter(spec["paths"].values()))["post"]
+    req = op["requestBody"]["content"]["application/json"]["schema"]
+    media = op["responses"]["200"]["content"]["application/json"]
+    resp = media["schema"]
+    if case == "two-inputs":
+        req["properties"]["start"] = {"type": "string"}
+    elif case == "two-outputs":
+        resp["properties"]["next_page"] = {"type": "string"}
+    elif case == "wrong-type":
+        resp["properties"]["next_cursor"]["type"] = "integer"
+    elif case == "unresolved":
+        media["schema"] = {"$ref": "#/components/schemas/Missing"}
+    elif case == "conflict":
+        media["schema"] = {
+            "allOf": [resp, {"properties": {"next_cursor": {"type": "integer"}}}]
+        }
+    elif case == "union":
+        resp["properties"]["next_cursor"] = {
+            "anyOf": [{"type": "string"}, {"type": "integer"}]
+        }
+    elif case == "resume-state":
+        req["properties"]["resume_job_id"] = {"type": "string"}
+        resp["properties"]["job_id"] = {"type": "string"}
+    elif case == "two-successes":
+        op["responses"]["201"] = {
+            "content": {
+                "application/json": {
+                    "schema": {"properties": {"next_page": {"type": "string"}}}
+                }
+            }
+        }
+    elif case == "no-json-success":
+        op["responses"]["204"] = {}
+    else:
+        resp["properties"]["page"] = {"properties": {"next": {"type": "string"}}}
+    assert parse_spec_dict(spec)[0].pagination is None
