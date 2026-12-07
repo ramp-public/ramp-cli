@@ -224,6 +224,7 @@ def test_configure_scrubs_the_stale_fable_verdict(monkeypatch, tmp_path):
     assert config["modelAccessCache"] == []
     settings = json.loads((tmp_path / "settings.json").read_text())
     assert settings["env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
+    assert settings["env"]["CLAUDE_CODE_SKIP_FAST_MODE_NETWORK_ERRORS"] == "1"
     assert settings["env"]["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"] == "1"
     assert (
         "Removed Claude Code's cached not-entitled Fable 5 verdict" not in result.output
@@ -238,8 +239,15 @@ def test_configure_scrubs_the_stale_fable_verdict(monkeypatch, tmp_path):
     ],
 )
 @pytest.mark.parametrize("previous", [None, "", "1"])
+@pytest.mark.parametrize(
+    "access_key",
+    [
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        "CLAUDE_CODE_SKIP_FAST_MODE_NETWORK_ERRORS",
+    ],
+)
 def test_repeat_configure_scrubs_the_stale_fable_verdict(
-    monkeypatch, tmp_path, command, previous
+    monkeypatch, tmp_path, command, previous, access_key
 ):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     _mock_models(monkeypatch)
@@ -253,7 +261,6 @@ def test_repeat_configure_scrubs_the_stale_fable_verdict(
 
     # Upgrade a receipt that predates the bootstrap fix. The preference at
     # migration time must survive unconfigure, including an explicit empty value.
-    access_key = "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
     path = tmp_path / "settings.json"
     settings = claude_code.read_settings(path)
     settings["env"].pop(access_key)
@@ -385,6 +392,56 @@ def test_gateway_hints_are_enabled_and_reversible(tmp_path, previous):
     assert "x-router-cache-keepalive" not in headers
 
 
+@pytest.mark.parametrize("previous", [None, "", "0", "1"])
+def test_fast_mode_network_error_skip_is_enabled_and_reversible(tmp_path, previous):
+    # Disabling nonessential traffic skips Claude Code's fast-mode check, so
+    # Router setup also tells Claude Code not to treat that as "unavailable".
+    path = tmp_path / "settings.json"
+    key = "CLAUDE_CODE_SKIP_FAST_MODE_NETWORK_ERRORS"
+    original = {"env": {key: previous}} if previous is not None else {}
+    updated, state = claude_code.plan_configuration(
+        original, path, "https://router-api.ramp.com", "secret", "gpt-5.4"
+    )
+
+    assert updated["env"][key] == "1"
+    assert updated["env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
+    assert state["written"]["env"][key] == "1"
+    assert state["env"][key] == {"present": previous is not None, "value": previous}
+    assert claude_code.plan_original_settings(state)["env"][key] == (
+        previous if previous is not None else ""
+    )
+    assert claude_code.plan_restoration(updated, path, state) == original
+
+
+@pytest.mark.parametrize("previous", [None, "", "0"])
+def test_model_view_update_adopts_fast_mode_network_error_skip(tmp_path, previous):
+    path = tmp_path / "settings.json"
+    key = "CLAUDE_CODE_SKIP_FAST_MODE_NETWORK_ERRORS"
+    updated, state = claude_code.plan_configuration(
+        {}, path, "https://router-api.ramp.com", "secret", "gpt-5.4"
+    )
+    # A receipt from before this key was owned, with a preference set since.
+    state["env"].pop(key)
+    state["written"]["env"].pop(key)
+    updated["env"].pop(key)
+    if previous is not None:
+        updated["env"][key] = previous
+
+    refreshed, new_state = claude_code.plan_model_view_update(
+        updated, path, state, "all"
+    )
+
+    assert refreshed["env"][key] == "1"
+    assert new_state["written"]["env"][key] == "1"
+    assert new_state["env"][key] == {
+        "present": previous is not None,
+        "value": previous,
+    }
+    restored = claude_code.plan_restoration(refreshed, path, new_state)
+    assert restored.get("env", {}).get(key) == previous
+    assert (key in restored.get("env", {})) == (previous is not None)
+
+
 def test_unconfigure_preserves_user_edits_to_gateway_hints(tmp_path):
     path = tmp_path / "settings.json"
     key = "CLAUDE_CODE_GATEWAY_HINT_HEADERS"
@@ -398,11 +455,19 @@ def test_unconfigure_preserves_user_edits_to_gateway_hints(tmp_path):
 
 @pytest.mark.parametrize("previous", [None, "", "0", "1"])
 @pytest.mark.parametrize("command", ["configure", "refresh"])
-def test_legacy_state_adopts_gateway_hints(monkeypatch, tmp_path, previous, command):
+@pytest.mark.parametrize(
+    "key",
+    [
+        "CLAUDE_CODE_GATEWAY_HINT_HEADERS",
+        "CLAUDE_CODE_SKIP_FAST_MODE_NETWORK_ERRORS",
+    ],
+)
+def test_legacy_state_adopts_later_owned_flags(
+    monkeypatch, tmp_path, previous, command, key
+):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     _mock_router_endpoints(monkeypatch)
     path = tmp_path / "settings.json"
-    key = "CLAUDE_CODE_GATEWAY_HINT_HEADERS"
     updated, state = claude_code.plan_configuration(
         {}, path, "https://router-api.ramp.com", "secret", "gpt-5.4"
     )

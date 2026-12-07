@@ -62,6 +62,7 @@ SUBAGENT_ENV_KEYS = (
 SUBAGENT_DEFAULTS_STATE_KEY = "automatic_subagent_tiers"
 CUSTOM_HEADERS_STATE_KEY = "managed_custom_headers"
 _CLAUDE_AI_CONNECTORS_ENV = "ENABLE_CLAUDEAI_MCP_SERVERS"
+_SKIP_FAST_MODE_NETWORK_ERRORS_ENV = "CLAUDE_CODE_SKIP_FAST_MODE_NETWORK_ERRORS"
 
 # Claude Code decides when to auto-compact from the model id alone: any id
 # carrying Router's "[1m]" suffix is treated as a 1,000,000-token window, and
@@ -115,6 +116,10 @@ _OWNED_ENV_KEYS = (
     # A saved Anthropic login can otherwise repopulate modelAccessCache with
     # denials that override Router's discovered models (Claude Code 2.1.281).
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+    # Disabling nonessential traffic also skips Claude Code's fast-mode
+    # availability check, so /fast reports "currently unavailable". This keeps
+    # /fast usable; Router still enforces fast-mode policy server-side.
+    _SKIP_FAST_MODE_NETWORK_ERRORS_ENV,
     # Suppresses Claude's expected "connectors are disabled" warning in Router
     # sessions. Unlike the restrictive top-level setting, this normal env value
     # can be unset by the original settings overlay.
@@ -140,6 +145,7 @@ _OWNED_ENV_KEYS = (
 _ENV_KEYS_OWNED_LATER = (
     "CLAUDE_CODE_GATEWAY_HINT_HEADERS",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+    _SKIP_FAST_MODE_NETWORK_ERRORS_ENV,
     "ROUTER_BASE_URL",
     "ROUTER_API_KEY",
     _CLAUDE_AI_CONNECTORS_ENV,
@@ -1033,6 +1039,7 @@ def plan_configuration(
         "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1",
         "CLAUDE_CODE_GATEWAY_HINT_HEADERS": "1",
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        _SKIP_FAST_MODE_NETWORK_ERRORS_ENV: "1",
         _CLAUDE_AI_CONNECTORS_ENV: "false",
     }
     if custom_headers is None:
@@ -1346,22 +1353,29 @@ def plan_model_view_update(
     else:
         environment["ANTHROPIC_CUSTOM_HEADERS"] = rendered
     managed[MODEL_VIEW_HEADER] = desired
-    access_key = "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
-    access_snapshot = state["env"].get(
-        access_key,
-        {"present": access_key in environment, "value": environment.get(access_key)},
-    )
-    environment[access_key] = "1"
+    # Refresh is how an existing setup picks these up, so a state file from
+    # before either key was owned gets a snapshot taken now, before the write.
+    forced = {
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        _SKIP_FAST_MODE_NETWORK_ERRORS_ENV: "1",
+    }
+    snapshots = {
+        key: state["env"].get(
+            key, {"present": key in environment, "value": environment.get(key)}
+        )
+        for key in forced
+    }
+    environment.update(forced)
     updated_state = {
         **state,
-        "env": {**state["env"], access_key: access_snapshot},
+        "env": {**state["env"], **snapshots},
         CUSTOM_HEADERS_STATE_KEY: managed,
         "written": {
             **state["written"],
             "env": {
                 **state["written"]["env"],
                 "ANTHROPIC_CUSTOM_HEADERS": rendered,
-                access_key: "1",
+                **forced,
             },
         },
     }

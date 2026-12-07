@@ -12,7 +12,7 @@ from ramp_cli.commands import claude_code, router
 from ramp_cli.main import cli
 
 
-def _model(identifier, label=None, order=0):
+def _model(identifier, label=None, order=0, behaves_as=""):
     return router.RouterModel(
         id=identifier,
         metadata=router.RouterModelMetadata(
@@ -27,6 +27,7 @@ def _model(identifier, label=None, order=0):
             context_window=128000,
             max_output_tokens=16384,
             tool_calls=True,
+            behaves_as=behaves_as,
         ),
     )
 
@@ -145,14 +146,27 @@ def test_compact_discovery_uses_claude_projection_and_preserves_default(
 
     def fetch(key, **kwargs):
         calls.append((key, kwargs))
-        return [_model("claude-router-compact", "Compact")]
+        return [
+            _model("claude-router-compact", "Compact", order=0),
+            _model(
+                "claude-router-overdrive",
+                "overdrive",
+                order=1,
+                behaves_as="claude-opus-5-5",
+            ),
+        ]
 
     monkeypatch.setattr(router, "_fetch_models", fetch)
     router._write_claude_model_view(path, "compact")
     _refresh(path, models)
     saved = claude_code.read_settings(path)
     assert saved["modelPicker"]["options"] == [
-        {"model": "claude-router-compact", "label": "Compact"}
+        {"model": "claude-router-compact", "label": "Compact"},
+        {
+            "model": "claude-router-overdrive",
+            "label": "overdrive",
+            "behavesAs": "claude-opus-5-5",
+        },
     ]
     assert saved["model"] == models[0].id
     assert all(kwargs["claude_code_view"] for _, kwargs in calls)

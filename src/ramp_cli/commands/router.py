@@ -336,6 +336,7 @@ class RouterModelMetadata:
     max_output_tokens: int
     tool_calls: bool | None
     long_context_token_threshold: int | None = None
+    behaves_as: str = ""
     # The window Router wants Claude Code to auto-compact at, below the
     # listed context window; None when Router caps nothing for the caller.
     auto_compact_window: int | None = None
@@ -396,6 +397,7 @@ def _model_metadata(raw: object, identifier: str) -> RouterModelMetadata:
         else None,
         long_context_token_threshold=_long_context_threshold(raw.get("pricing")),
         auto_compact_window=_optional_token_limit(limits.get("auto_compact_window")),
+        behaves_as=raw.get("behaves_as") or "",
     )
 
 
@@ -10410,7 +10412,15 @@ def _claude_code_picker_options(
 
 def _claude_code_picker_lineup(models: list[RouterModel]) -> list[dict[str, str]]:
     return [
-        {"model": model.id, "label": model.metadata.display_name}
+        {
+            "model": model.id,
+            "label": model.metadata.display_name,
+            **(
+                {"behavesAs": model.metadata.behaves_as}
+                if model.metadata.behaves_as
+                else {}
+            ),
+        }
         for model in sorted(models, key=lambda model: model.metadata.listing_order)
     ]
 
