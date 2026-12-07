@@ -1988,6 +1988,35 @@ def test_ai_spend_404_from_a_revoked_grant_asks_for_login(monkeypatch):
     assert raised.value.code == 4
 
 
+@pytest.mark.parametrize(
+    ("reply", "options"),
+    [
+        # Revoked: the shared session check hands over; the exclusive pass clears it.
+        (httpx.Response(401, json={"code": "invalid_grant"}), {"interactive": True}),
+        # Reauthorization signs in whenever prompts are on, even without a terminal.
+        (httpx.Response(401, json={"code": "RAMP_REAUTH_REQUIRED"}), {}),
+    ],
+)
+def test_ai_spend_404_session_check_never_signs_in(monkeypatch, reply, options):
+    def handle(request):
+        if request.url.path == "/api/auth/cli/session":
+            return reply
+        return httpx.Response(404)
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handle), **kwargs),
+    )
+    client = RouterUserClient("http://localhost:3080", **options)
+    client._save(credentials(issued_at=int(time.time())))
+    calls = _fake_login(client)
+    with pytest.raises(RampCLIError) as raised:
+        client.ai_spend()
+    assert raised.value.code == 4 and calls == []
+
+
 def test_ai_spend_keeps_each_business_apart(monkeypatch):
     business = {"value": "biz-a"}
     monkeypatch.setattr(RouterUserClient, "business", lambda self: business["value"])
@@ -2174,6 +2203,68 @@ def test_ai_spend_reads_of_one_login_overlap(monkeypatch):
     other.join(5)
     assert outcome[0].status_code == other_outcome[0].status_code == 200
     assert router.seen[:2] == ["/api/auth/ramp/ai-spend"] * 2
+
+
+def _in_thread(call):
+    """``call()``'s result or error, run on another thread of the process."""
+    outcome = []
+
+    def run():
+        try:
+            outcome.append(call())
+        except BaseException as error:  # handed back to the test
+            outcome.append(error)
+
+    thread = Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(5)
+    assert outcome, "the other thread did not finish"
+    return outcome[0]
+
+
+def test_ai_spend_never_signs_in_but_leaves_the_client_able_to(monkeypatch):
+    def handle(request):
+        if request.url.path == "/api/auth/cli/token":
+            return httpx.Response(400, json={"error": "invalid_grant"})
+        return httpx.Response(200, json={"total": 1})
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handle), **kwargs),
+    )
+    # One client shared by threads, like `ramp router app snapshot`'s workers.
+    client = RouterUserClient("http://localhost:3080", interactive=True)
+    client._save(credentials())  # expired; Router turns the renewal down
+    calls = _fake_login(client)
+    with pytest.raises(RampCLIError) as raised:
+        client.ai_spend()
+    assert raised.value.code == 4 and calls == []
+    # Another thread's use of the client still signs in when it must.
+    assert _in_thread(client.access_token) == "access-signed-in"
+    assert calls == ["login"]
+    # And a later AI spend read on the same client still works.
+    assert client.ai_spend().status_code == 200
+
+
+@shared_locks
+def test_another_thread_may_recover_while_an_ai_spend_read_is_in_flight(monkeypatch):
+    # Covers the recovery gate only: the fake login skips the refresh lock, and a
+    # real sign-in would wait on it until the read lets go of its shared hold.
+    router = _HeldAiSpend(monkeypatch)
+    client = RouterUserClient("http://localhost:3080", interactive=True)
+    client._save(credentials(issued_at=int(time.time())))
+    calls = _fake_login(client)
+    worker, outcome = router.start(client)
+    try:
+        # Mid-read, a sibling request finds Router revoked its access.
+        recovered = _in_thread(lambda: client.recover_login("business_revoked"))
+    finally:
+        router.release.set()
+        worker.join(5)
+    assert recovered == "access-signed-in" and calls == ["login"]
+    assert outcome[0].status_code == 200
 
 
 def test_exclusive_retry_uses_the_login_another_process_just_rotated(monkeypatch):

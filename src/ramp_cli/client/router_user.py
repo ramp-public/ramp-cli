@@ -795,12 +795,17 @@ class RouterUserClient:
         rejected_token: str | None = None,
         check_session: bool = False,
         recover: bool = True,
+        sign_in: bool = True,
         timeout: float = 30,
         reuse_session: bool = False,
         lock_wait: float | None = None,
         deadline: float | None = None,
     ) -> str:
-        """``lock_wait`` bounds the wait for the refresh lock (TimeoutError past it).
+        """``sign_in=False`` never opens a browser for this call, whatever the
+        client allows: a login that needs one raises the sign-in instruction
+        (exit 4) instead. Other threads using the client keep their recovery.
+
+        ``lock_wait`` bounds the wait for the refresh lock (TimeoutError past it).
 
         A ``deadline`` (``time.monotonic()``) replaces ``timeout`` with what is
         left of it once the lock is held.
@@ -819,6 +824,7 @@ class RouterUserClient:
             "rejected_token": rejected_token,
             "check_session": check_session,
             "recover": recover,
+            "sign_in": sign_in,
             "timeout": timeout,
             "reuse_session": reuse_session,
             "deadline": deadline,
@@ -865,7 +871,7 @@ class RouterUserClient:
                         if rejected:
                             if handover.error is not None:
                                 raise handover.error
-                            if not recover:
+                            if not (recover and sign_in):
                                 raise RampCLIError(_RECOVERY["expired"][0], code=4)
                             return self.recover_login("expired")
                         # Another process signed in or rotated in between: use that.
@@ -885,6 +891,7 @@ class RouterUserClient:
         rejected_token: str | None = None,
         check_session: bool = False,
         recover: bool = True,
+        sign_in: bool = True,
         timeout: float = 30,
         reuse_session: bool = False,
         lock_wait: float | None = None,
@@ -1030,7 +1037,7 @@ class RouterUserClient:
                     # Timeouts, outages and concurrent refreshes keep credentials.
                     raise ApiError(response.status_code, response.text)
         # Sign-in runs outside the refresh lock, which login() takes itself.
-        if not recover:
+        if not (recover and sign_in):
             raise RampCLIError(_RECOVERY[reason][0], code=4)
         return self.recover_login(reason)
 
@@ -1081,10 +1088,12 @@ class RouterUserClient:
             return left
 
         # Complete any pending rotation first; never open a browser to sign in.
-        self.no_input, self.interactive = True, False
+        # Per call, not on the client: its other threads keep their recovery.
         try:
             for _ in range(2):
-                self.access_token(deadline=deadline, lock_wait=remaining())
+                self.access_token(
+                    sign_in=False, deadline=deadline, lock_wait=remaining()
+                )
                 # Under the shared lock, so no other process rotates the grant
                 # mid-request, while other reads of this login keep going.
                 with _refresh_lock(self.namespace, wait=remaining(), shared=True):
@@ -1106,7 +1115,10 @@ class RouterUserClient:
             # sign-in raises the login instruction (exit 4) instead.
             if result.status_code == 404:
                 self.access_token(
-                    check_session=True, deadline=deadline, lock_wait=remaining()
+                    check_session=True,
+                    sign_in=False,
+                    deadline=deadline,
+                    lock_wait=remaining(),
                 )
             return result
         except TimeoutError as error:  # a lock; httpx's own timeouts aren't one

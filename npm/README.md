@@ -70,6 +70,25 @@ for retry on the next launcher run, and `ramp update` reports the partial failur
 Users can also retry `ramp router refresh` explicitly. Scheduled models-only
 sync is complementary; it is not a replacement for full post-upgrade repair.
 
+## Finding the latest release
+
+`RAMP_CLI_VERSION=latest` makes the installer look up the newest public release.
+It looks only when there is no working managed installation for this platform:
+an existing one is reused as is, even if a newer release exists. Add
+`RAMP_CLI_FORCE_UPDATE=1` to look up the newest release and install it, which
+replaces the existing installation even when it is already that version.
+
+The lookup reads the tag from the
+`github.com/ramp-public/ramp-cli/releases/latest` redirect, which is not under
+the API's 60-unsigned-requests-an-hour limit that everyone behind one office
+network, VPN or proxy shares. Only a redirect to
+`https://github.com/ramp-public/ramp-cli/releases/tag/<version>` counts; anything
+else falls back to `api.github.com/repos/ramp-public/ramp-cli/releases/latest`.
+Both requests share one 10 s budget. When both fail, the error says whether the
+API's rate limit was reached (and for how long), GitHub answered with an error,
+a proxy answered instead, or GitHub was unreachable, and suggests pinning
+`RAMP_CLI_VERSION` to a release tag. This mirrors the native `ramp update`.
+
 ## Local development
 
 From this directory (or `public/npm` in the internal repository):

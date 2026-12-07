@@ -1225,9 +1225,13 @@ def register_router_user_commands(
     from ramp_cli.commands.router import _AgentChoice  # noqa: PLC0415
     from ramp_cli.commands.router_app_snapshot import register as app  # noqa: PLC0415
     from ramp_cli.commands.router_connectors import register  # noqa: PLC0415
+    from ramp_cli.commands.router_context_caps import (  # noqa: PLC0415
+        register as context_caps,
+    )
 
     register(group)
     app(group)
+    context_caps(group)
 
     harness_option = click.option(
         "--harness",

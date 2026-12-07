@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { install, syncReceipt, paths, platformKey } = require('../cli/lib/installer');
+const { LatestVersionError } = require('../cli/lib/download');
 const { sandbox, fixture } = require('./helpers');
 
 test('maps every published asset and rejects incompatible targets', () => {
@@ -58,6 +59,20 @@ test('records the actual latest release tag and updates only when requested', as
   const next = await fixture(p.home, { version: 'v1.2.4' });
   await install({ ...p, env: { ...p.env, RAMP_CLI_VERSION: 'latest', RAMP_CLI_FORCE_UPDATE: '1' }, latestVersion: async () => 'v1.2.4', download: next.download });
   assert.equal(JSON.parse(fs.readFileSync(p.state)).version, 'v1.2.4');
+});
+
+test('a failed latest-release lookup keeps the installed CLI and says why', async t => {
+  const p = sandbox(t);
+  const f = await fixture(p.home, { version: 'v1.2.3' });
+  await install({ ...p, env: { ...p.env, RAMP_CLI_VERSION: 'latest' }, latestVersion: async () => 'v1.2.3', download: f.download });
+  const limited = async () => { throw new LatestVersionError("GitHub's limit on release lookups from your network was reached; try again in about 5 minutes."); };
+  await assert.rejects(
+    install({ ...p, env: { ...p.env, RAMP_CLI_VERSION: 'latest', RAMP_CLI_FORCE_UPDATE: '1' }, latestVersion: limited, download: () => { throw new Error('must not download'); } }),
+    /limit on release lookups.*RAMP_CLI_VERSION/s,
+  );
+  assert.equal(JSON.parse(fs.readFileSync(p.state)).version, 'v1.2.3');
+  assert.equal(spawnSync(p.executable, ['--version']).status, 0);
+  assert.equal(fs.readdirSync(p.root).some(name => name.startsWith('.stage-')), false);
 });
 
 test('a failed download, invalid checksum, or unlaunchable upgrade preserves the working distribution', async t => {

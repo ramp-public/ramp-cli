@@ -33,6 +33,7 @@ from ramp_cli.skills import (
     router_installed_skill_names,
 )
 from ramp_cli.version_check import (
+    UpdateCheckError,
     latest_version,
     parse_version,
     suppress_next_update_notice,
@@ -298,11 +299,10 @@ def update_cmd(_npm_validate: bool = False) -> None:
 
     click.echo("Checking for updates...")
 
-    latest = latest_version()
-    if latest is None:
-        raise click.ClickException(
-            "Could not check for updates. Check your internet connection."
-        )
+    try:
+        latest = latest_version(raise_errors=True)
+    except UpdateCheckError as exc:
+        raise click.ClickException(str(exc)) from None
 
     if parse_version(latest) <= parse_version(current):
         click.echo(f"Already up to date (v{current}).")

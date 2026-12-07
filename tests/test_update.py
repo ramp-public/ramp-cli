@@ -3,20 +3,28 @@
 from __future__ import annotations
 
 import sys
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 from click.testing import CliRunner
 
+from ramp_cli import version_check
 from ramp_cli.commands import update as update_module
 from ramp_cli.commands.update import _is_homebrew_install
 from ramp_cli.main import cli, main
 from ramp_cli.router_connectors import skill as connector_skill
 from ramp_cli.skills import get_skill_content, record_receipt
 from ramp_cli.skills.remote import active_skills_dir
-from ramp_cli.version_check import _write_cache, latest_version, parse_version
+from ramp_cli.version_check import (
+    UpdateCheckError,
+    _write_cache,
+    latest_version,
+    parse_version,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -732,11 +740,15 @@ class TestUpdateHomebrew:
 
 
 class TestUpdateNetworkError:
-    @patch("ramp_cli.commands.update.latest_version", return_value=None)
-    def test_version_check_fails(self, mock_latest, isolated_config):
+    @patch(
+        "ramp_cli.commands.update.latest_version",
+        side_effect=UpdateCheckError("Could not reach GitHub to check for updates."),
+    )
+    def test_version_check_fails_with_its_reason(self, mock_latest, isolated_config):
         result = _invoke(["update"])
         assert result.exit_code != 0
-        assert "Could not check for updates" in result.output
+        assert "Could not reach GitHub to check for updates." in result.output
+        mock_latest.assert_called_once_with(raise_errors=True)
 
 
 class TestUpdateNoCurl:
@@ -756,7 +768,11 @@ class TestUpdateSuppressesPassiveNotice:
     ):
         _write_cache("999.0.0")
         monkeypatch.setattr("ramp_cli.main.check_for_update", lambda: None)
-        monkeypatch.setattr("ramp_cli.commands.update.latest_version", lambda: None)
+
+        def unavailable(**_kwargs):
+            raise UpdateCheckError("Could not reach GitHub to check for updates.")
+
+        monkeypatch.setattr("ramp_cli.commands.update.latest_version", unavailable)
         monkeypatch.setattr(sys, "argv", ["ramp", mode_flag, "update"])
 
         with pytest.raises(SystemExit) as exc_info:
@@ -773,7 +789,9 @@ class TestUpdateSuppressesPassiveNotice:
         _write_cache("999.0.0")
         monkeypatch.setattr("ramp_cli.main.check_for_update", lambda: None)
         monkeypatch.setattr("ramp_cli.commands.update.__version__", "0.1.3")
-        monkeypatch.setattr("ramp_cli.commands.update.latest_version", lambda: "0.2.0")
+        monkeypatch.setattr(
+            "ramp_cli.commands.update.latest_version", lambda **_kwargs: "0.2.0"
+        )
         monkeypatch.setattr(
             "ramp_cli.commands.update._is_homebrew_install", lambda: False
         )
@@ -800,7 +818,9 @@ class TestUpdateSuppressesPassiveNotice:
         _write_cache("999.0.0")
         monkeypatch.setattr("ramp_cli.main.check_for_update", lambda: None)
         monkeypatch.setattr("ramp_cli.commands.update.__version__", "0.1.3")
-        monkeypatch.setattr("ramp_cli.commands.update.latest_version", lambda: "0.2.0")
+        monkeypatch.setattr(
+            "ramp_cli.commands.update.latest_version", lambda **_kwargs: "0.2.0"
+        )
         monkeypatch.setattr(
             "ramp_cli.commands.update._is_homebrew_install", lambda: True
         )
@@ -813,29 +833,211 @@ class TestUpdateSuppressesPassiveNotice:
         assert captured.err == ""
 
 
+def _github(monkeypatch, page=None, api=None):
+    """Fake GitHub: ``page`` and ``api`` map a request to a response or raise.
+
+    Returns the paths asked for, in order."""
+    asked = []
+    real_client = httpx.Client
+
+    def handle(request):
+        asked.append(request.url.host + request.url.path)
+        answer = page if request.url.host == "github.com" else api
+        if answer is None:
+            raise AssertionError(f"unexpected request to {request.url}")
+        return answer(request)
+
+    monkeypatch.setattr(
+        version_check.httpx,
+        "Client",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handle), **kwargs),
+    )
+    return asked
+
+
+def _unreachable(request):
+    raise httpx.ConnectError("no route to host", request=request)
+
+
+def _latest_tag(tag):
+    return lambda request: httpx.Response(
+        302,
+        headers={
+            "location": f"https://github.com/ramp-public/ramp-cli/releases/tag/{tag}"
+        },
+    )
+
+
 class TestLatestVersionLookup:
-    @patch("ramp_cli.version_check.httpx.Client")
-    def test_github_api_success(self, mock_client_cls):
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.json.return_value = {"tag_name": "v0.3.0"}
-        mock_http = MagicMock()
-        mock_http.__enter__ = MagicMock(return_value=mock_http)
-        mock_http.__exit__ = MagicMock(return_value=False)
-        mock_http.get.return_value = mock_resp
-        mock_client_cls.return_value = mock_http
-
+    def test_reads_the_release_page_redirect_without_the_api(self, monkeypatch):
+        asked = _github(monkeypatch, page=_latest_tag("v0.3.0"))
         assert latest_version() == "0.3.0"
+        assert asked == ["github.com/ramp-public/ramp-cli/releases/latest"]
 
-    @patch("ramp_cli.version_check.httpx.Client")
-    def test_network_failure(self, mock_client_cls):
-        mock_http = MagicMock()
-        mock_http.__enter__ = MagicMock(return_value=mock_http)
-        mock_http.__exit__ = MagicMock(return_value=False)
-        mock_http.get.side_effect = Exception("network error")
-        mock_client_cls.return_value = mock_http
+    def test_falls_back_to_the_api(self, monkeypatch):
+        asked = _github(
+            monkeypatch,
+            page=_unreachable,
+            api=lambda r: httpx.Response(200, json={"tag_name": "v0.3.0"}),
+        )
+        assert latest_version() == "0.3.0"
+        assert asked[-1] == "api.github.com/repos/ramp-public/ramp-cli/releases/latest"
 
+    def test_a_redirect_that_names_no_version_falls_back_to_the_api(self, monkeypatch):
+        _github(
+            monkeypatch,
+            page=lambda r: httpx.Response(
+                302, headers={"location": "https://github.com/login"}
+            ),
+            api=lambda r: httpx.Response(200, json={"tag_name": "v0.3.1"}),
+        )
+        assert latest_version() == "0.3.1"
+
+    @pytest.mark.parametrize(
+        "location",
+        [
+            "https://portal.example/ramp-public/ramp-cli/releases/tag/v9.9.9",
+            "https://github.com/someone/else/releases/tag/v9.9.9",
+            "http://github.com/ramp-public/ramp-cli/releases/tag/v9.9.9",
+            "https://github.com/ramp-public/ramp-cli/releases/tag/v9.9.9-rc1",
+        ],
+    )
+    def test_only_github_tag_pages_count(self, monkeypatch, location):
+        # A proxy or captive portal redirecting elsewhere names no version.
+        _github(
+            monkeypatch,
+            page=lambda r: httpx.Response(302, headers={"location": location}),
+            api=lambda r: httpx.Response(200, json={"tag_name": "v0.3.1"}),
+        )
+        assert latest_version() == "0.3.1"
+
+    def test_a_relative_redirect_counts(self, monkeypatch):
+        _github(
+            monkeypatch,
+            page=lambda r: httpx.Response(
+                302, headers={"location": "/ramp-public/ramp-cli/releases/tag/v0.4.0"}
+            ),
+        )
+        assert latest_version() == "0.4.0"
+
+    def test_one_budget_for_the_page_and_the_api(self, monkeypatch):
+        monkeypatch.setattr(version_check, "_LOOKUP_SECONDS", 0.2)
+
+        def slow(request):
+            time.sleep(0.3)  # the page used the whole budget, then timed out
+            raise httpx.ReadTimeout("timed out", request=request)
+
+        asked = _github(monkeypatch, page=slow, api=lambda r: httpx.Response(503))
+        with pytest.raises(UpdateCheckError, match="Could not reach GitHub"):
+            latest_version(raise_errors=True)
+        assert asked == ["github.com/ramp-public/ramp-cli/releases/latest"]
+
+    def test_network_failure(self, monkeypatch):
+        _github(monkeypatch, page=_unreachable, api=_unreachable)
         assert latest_version() is None
+        with pytest.raises(UpdateCheckError, match="Could not reach GitHub"):
+            latest_version(raise_errors=True)
+
+    def test_rate_limit_says_so_and_when_to_retry(self, monkeypatch):
+        reset = time.time() + 9.5 * 60
+        _github(
+            monkeypatch,
+            page=lambda r: httpx.Response(200, text="<html>"),
+            api=lambda r: httpx.Response(
+                403,
+                headers={
+                    "x-ratelimit-remaining": "0",
+                    "x-ratelimit-reset": str(int(reset)),
+                },
+                json={"message": "API rate limit exceeded"},
+            ),
+        )
+        assert latest_version() is None
+        with pytest.raises(UpdateCheckError) as error:
+            latest_version(raise_errors=True)
+        message = str(error.value)
+        assert "limit on update checks from your network" in message
+        assert "about 10 minutes" in message
+
+    def test_too_many_requests_uses_retry_after(self, monkeypatch):
+        _github(
+            monkeypatch,
+            page=_unreachable,
+            api=lambda r: httpx.Response(429, headers={"retry-after": "60"}),
+        )
+        with pytest.raises(UpdateCheckError, match="about 1 minute\\."):
+            latest_version(raise_errors=True)
+
+    def test_a_secondary_limit_waits_for_retry_after(self, monkeypatch):
+        # Secondary limit: a 403 with Retry-After, while the primary window
+        # (x-ratelimit-reset) still has 50 minutes to run.
+        _github(
+            monkeypatch,
+            page=_unreachable,
+            api=lambda r: httpx.Response(
+                403,
+                headers={
+                    "retry-after": "60",
+                    "x-ratelimit-remaining": "41",
+                    "x-ratelimit-reset": str(int(time.time() + 50 * 60)),
+                },
+            ),
+        )
+        with pytest.raises(UpdateCheckError) as error:
+            latest_version(raise_errors=True)
+        assert "limit on update checks" in str(error.value)
+        assert "about 1 minute." in str(error.value)
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            lambda r: httpx.Response(200, text="<html>Sign in to the Wi-Fi</html>"),
+            lambda r: httpx.Response(200, json=["not", "an", "object"]),
+        ],
+    )
+    def test_an_answer_that_is_not_githubs_says_so(self, monkeypatch, answer):
+        _github(monkeypatch, page=_unreachable, api=answer)
+        with pytest.raises(UpdateCheckError, match="isn't GitHub's"):
+            latest_version(raise_errors=True)
+
+    def test_other_http_errors_name_the_status(self, monkeypatch):
+        _github(monkeypatch, page=_unreachable, api=lambda r: httpx.Response(503))
+        with pytest.raises(UpdateCheckError, match="HTTP 503"):
+            latest_version(raise_errors=True)
+
+    def test_a_forbidden_answer_that_is_not_the_rate_limit_names_the_status(
+        self, monkeypatch
+    ):
+        _github(
+            monkeypatch,
+            page=_unreachable,
+            api=lambda r: httpx.Response(403, headers={"x-ratelimit-remaining": "12"}),
+        )
+        with pytest.raises(UpdateCheckError, match="HTTP 403"):
+            latest_version(raise_errors=True)
+
+    def test_an_answer_without_a_version_is_explained(self, monkeypatch):
+        _github(
+            monkeypatch,
+            page=_unreachable,
+            api=lambda r: httpx.Response(200, json={"tag_name": "nightly"}),
+        )
+        with pytest.raises(UpdateCheckError, match="named no release version"):
+            latest_version(raise_errors=True)
+
+    def test_update_prints_the_reason(self, monkeypatch, isolated_config):
+        _github(
+            monkeypatch,
+            page=_unreachable,
+            api=lambda r: httpx.Response(
+                403,
+                headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset": "0"},
+            ),
+        )
+        result = _invoke(["update"])
+        assert result.exit_code != 0
+        assert "limit on update checks from your network" in result.output
+        assert "internet connection" not in result.output
 
 
 class TestParseVersion:

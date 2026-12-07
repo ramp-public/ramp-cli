@@ -1,13 +1,15 @@
 """Passive version-update detection with daily caching.
 
-Checks the GitHub releases API at most once per day. When a newer version
+Checks GitHub for the latest release at most once per day. When a newer version
 is available, provides warning strings for both human and agent output modes.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 import sys
 import threading
 import time
@@ -20,6 +22,8 @@ from ramp_cli.config.settings import config_dir
 from ramp_cli.install_record import npm_install_record
 
 _PUBLIC_REPO = "ramp-public/ramp-cli"
+_RELEASES_URL = f"https://github.com/{_PUBLIC_REPO}/releases"
+_RELEASES_API = f"https://api.github.com/repos/{_PUBLIC_REPO}/releases/latest"
 _COOLDOWN_SECONDS = 86400  # 24 hours
 _SUPPRESS_NEXT_UPDATE_NOTICE = False
 
@@ -29,22 +33,140 @@ def parse_version(v: str) -> tuple[int, ...]:
     return tuple(int(x) for x in v.split("."))
 
 
-def latest_version() -> str | None:
-    """Fetch the latest release version from the public GitHub API."""
+class UpdateCheckError(Exception):
+    """Why the latest version couldn't be found, worded for the person updating."""
+
+
+def latest_version(*, raise_errors: bool = False) -> str | None:
+    """The latest public release's version, or None when it can't be found.
+
+    With ``raise_errors``, raise UpdateCheckError saying why instead."""
     try:
-        with httpx.Client(timeout=10.0) as client:
+        return _fetch_latest_version()
+    except UpdateCheckError:
+        if raise_errors:
+            raise
+    except Exception as exc:  # never fail a command over the update check
+        if raise_errors:
+            raise UpdateCheckError(
+                f"Could not check for updates ({type(exc).__name__})."
+            ) from exc
+    return None
+
+
+# One budget for the whole lookup, so a network that drops packets waits for
+# it once, not once for the release page and again for the API.
+_LOOKUP_SECONDS = 10.0
+
+
+def _fetch_latest_version() -> str:
+    deadline = time.monotonic() + _LOOKUP_SECONDS
+    with httpx.Client(timeout=_LOOKUP_SECONDS) as client:
+        # The release page redirects to the latest tag. Unlike the API, it isn't
+        # limited to 60 unsigned requests an hour per address, which everyone
+        # behind one office network, VPN or proxy shares. install.sh downloads
+        # from the same place.
+        try:
+            page = client.get(f"{_RELEASES_URL}/latest", follow_redirects=False)
+        except httpx.HTTPError:
+            page = None
+        version = _version_from_redirect(page)
+        if version:
+            return version
+        left = deadline - time.monotonic()
+        try:
+            if left <= 0:
+                raise httpx.TimeoutException("no time left for the API")
             resp = client.get(
-                f"https://api.github.com/repos/{_PUBLIC_REPO}/releases/latest",
+                _RELEASES_API,
                 headers={"Accept": "application/vnd.github+json"},
                 follow_redirects=True,
+                timeout=left,
             )
-            if resp.status_code == 200:
-                tag = resp.json().get("tag_name", "")
-                if tag:
-                    return tag.lstrip("v")
-    except Exception:
-        pass
-    return None
+        except httpx.HTTPError as exc:
+            raise UpdateCheckError(
+                "Could not reach GitHub to check for updates. "
+                "Check your internet connection or proxy."
+            ) from exc
+    if resp.status_code == 200:
+        try:
+            body = resp.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            # A proxy or captive portal's page, not GitHub's JSON.
+            raise UpdateCheckError(
+                "The update check got an answer that isn't GitHub's; a proxy or "
+                "sign-in page on your network may be answering for it."
+            )
+        tag = body.get("tag_name")
+        if isinstance(tag, str) and _is_version(tag.lstrip("v")):
+            return tag.lstrip("v")
+        raise UpdateCheckError(
+            "GitHub's answer named no release version; try again later."
+        )
+    if _rate_limited(resp):
+        raise UpdateCheckError(
+            "GitHub's limit on update checks from your network was reached"
+            f"{_retry_hint(resp)}. It is shared by everyone on the same "
+            "network, VPN or proxy."
+        )
+    raise UpdateCheckError(
+        f"GitHub answered the update check with HTTP {resp.status_code}; "
+        "try again later."
+    )
+
+
+def _rate_limited(resp: httpx.Response) -> bool:
+    """GitHub's primary limit (403, none remaining) or secondary one (403 or 429
+    with Retry-After)."""
+    if resp.status_code == 429:
+        return True
+    return resp.status_code == 403 and (
+        resp.headers.get("x-ratelimit-remaining") == "0"
+        or "retry-after" in resp.headers
+    )
+
+
+def _version_from_redirect(page: httpx.Response | None) -> str | None:
+    """The tag GitHub's release page redirects to. Only GitHub's own tag page
+    counts: a proxy or captive portal that redirects anywhere else names no
+    version, so the lookup falls back to the API."""
+    if page is None or not page.is_redirect:
+        return None
+    try:
+        target = page.url.join(page.headers.get("location", ""))
+    except httpx.InvalidURL:
+        return None
+    if target.scheme != "https" or target.host != "github.com":
+        return None
+    prefix = f"/{_PUBLIC_REPO}/releases/tag/".lower()
+    path = target.path
+    if not path.lower().startswith(prefix):
+        return None
+    version = path[len(prefix) :].removeprefix("v")
+    return version if _is_version(version) else None
+
+
+def _is_version(text: str) -> bool:
+    return re.fullmatch(r"\d+(\.\d+)+", text) is not None
+
+
+def _retry_hint(resp: httpx.Response) -> str:
+    """ "; try again in about N minutes" from GitHub's answer, if it gave a time.
+
+    Retry-After comes first: with a secondary limit it is the wait GitHub asks
+    for, while x-ratelimit-reset is still the primary limit's window."""
+    retry_after = resp.headers.get("retry-after", "")
+    if retry_after.isdigit():
+        reset = time.time() + int(retry_after)
+    else:
+        try:
+            reset = float(resp.headers["x-ratelimit-reset"])
+        except (KeyError, ValueError):
+            return "; try again later"
+    minutes = max(1, math.ceil((reset - time.time()) / 60))
+    return f"; try again in about {minutes} minute{'s' if minutes != 1 else ''}"
 
 
 def _cache_path() -> Path:
