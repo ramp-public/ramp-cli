@@ -1,6 +1,7 @@
 import type { Plugin } from "@opencode/plugin"
 
 import {
+  CONTEXT_WINDOW_CAPS_HEADER,
   RAMP_CLI_VERSION_HEADER,
   REQUEST_CLASS_HEADER,
   discoverRouterCatalog,
@@ -159,7 +160,14 @@ export function toV2Provider(input: {
   baseURL: string
   apiKey: string
   rampCliVersion?: string
+  contextWindowCaps?: string
 }): V2ProviderInfo {
+  const headers = {
+    ...(input.rampCliVersion ? { [RAMP_CLI_VERSION_HEADER]: input.rampCliVersion } : {}),
+    ...(input.contextWindowCaps
+      ? { [CONTEXT_WINDOW_CAPS_HEADER]: input.contextWindowCaps }
+      : {}),
+  }
   return {
     id: input.providerID,
     name: input.name,
@@ -173,9 +181,7 @@ export function toV2Provider(input: {
     },
     // Sent on every inference request, as v1's options.headers were. A
     // user's own `providers.<id>.headers` are merged on top by OpenCode.
-    ...(input.rampCliVersion
-      ? { headers: { [RAMP_CLI_VERSION_HEADER]: input.rampCliVersion } }
-      : {}),
+    ...(Object.keys(headers).length > 0 ? { headers } : {}),
   }
 }
 
@@ -236,15 +242,14 @@ export async function setupRouterProviderV2(
   )
   // OpenCode cannot hide a model it can still use, so the compact view keeps
   // only the shortlist and the configured model.
-  const discovered = (
-    await discoverRouterCatalog({
-      baseURL,
-      apiKey,
-      ...(rampCliVersion ? { rampCliVersion } : {}),
-      ...(modelView ? { modelView } : {}),
-      ...(keepVisible.length > 0 ? { keepVisible } : {}),
-    })
-  ).filter((model) => !model.hidden)
+  const catalog = await discoverRouterCatalog({
+    baseURL,
+    apiKey,
+    ...(rampCliVersion ? { rampCliVersion } : {}),
+    ...(modelView ? { modelView } : {}),
+    ...(keepVisible.length > 0 ? { keepVisible } : {}),
+  })
+  const discovered = catalog.models.filter((model) => !model.hidden)
   const models = discovered.map((model) => toV2Model(providerID, model))
   const info = toV2Provider({
     providerID,
@@ -252,6 +257,8 @@ export async function setupRouterProviderV2(
     baseURL,
     apiKey,
     ...(rampCliVersion ? { rampCliVersion } : {}),
+    // Describes the listing these models came from, so both are registered together.
+    ...(catalog.contextWindowCaps ? { contextWindowCaps: catalog.contextWindowCaps } : {}),
   })
 
   // A user's own `providers.<id>` entry (extra headers, a model's name or

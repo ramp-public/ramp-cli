@@ -462,7 +462,8 @@ def test_experimental_preset_saves_model_pair_and_auto_without_legacy_toggle(rou
             )
             await pilot.resize_terminal(120, 40)
             form.query_one("#auto-model-1", Select).value = Select.NULL
-            await pilot.pause()
+            # A slower runner can still be applying the change when this reads it.
+            await settle(app, pilot)
             assert form.query_one("#editor-save").disabled
             with pytest.raises(ValueError, match="at least 2 different"):
                 form.collect()

@@ -45,7 +45,11 @@ the Responses adapter without requiring a native Pi catalog entry.
 Router inference requests carry the session's attribution headers:
 `X-Gateway-Client: pi`, `X-Session-Id`, `X-Turn-Id` (the turn's user message
 entry), `X-Parent-Session-Id` and `X-Forked-From-Session-Id` for forks, and
-`X-Gateway-Ramp-Cli-Version`. Requests that summarize a compaction also carry
+`X-Gateway-Ramp-Cli-Version`. They also carry `X-Router-Context-Window-Caps`,
+copied from the response header of the model listing (or offline cache) that
+gave the request's model its context window, including direct model-registry
+calls; it is absent when Router or an older cache has none.
+Requests that summarize a compaction also carry
 `X-Gateway-Request-Class: compaction`; no other value is sent.
 
 Router sessions also show a native widget above Pi's editor after settled

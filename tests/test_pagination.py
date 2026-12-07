@@ -17,6 +17,11 @@ class TestExtractPagination:
                 id="next_page_cursor",
             ),
             pytest.param(
+                {"items": [], "next_cursor": "nc_789"},
+                {"next_cursor": "nc_789"},
+                id="next_cursor",
+            ),
+            pytest.param(
                 {"bills": [], "page_cursor": "cur_123"},
                 {"next_cursor": "cur_123"},
                 id="page_cursor",

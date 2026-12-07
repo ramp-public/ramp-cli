@@ -73,6 +73,8 @@ export type RouterClassifier = {
 export type RouterCatalog = {
   models: RouterModel[]
   classifiers: RouterClassifier[]
+  /** Router's context-window caps marker for this listing, verbatim. */
+  contextWindowCaps?: string
 }
 
 type OpenAIModel = {
@@ -91,6 +93,8 @@ const DEFAULT_DISCOVERY_TIMEOUT_MS = 10_000
 // config and grants nothing for it.
 export const RAMP_CLI_VERSION_HEADER = "X-Gateway-Ramp-Cli-Version"
 const MODEL_VIEW_HEADER = "X-Gateway-Model-View"
+/** Router marks whether a listing was capped; echoed on inference as an analysis label. */
+export const CONTEXT_WINDOW_CAPS_HEADER = "X-Router-Context-Window-Caps"
 
 /** The metadata shape this client understands. */
 const SUPPORTED_SCHEMA_VERSION = 1
@@ -403,7 +407,8 @@ export async function discoverRouterModels(input: {
   if (models.length === 0) {
     throw new Error("Ramp Router model discovery returned no models for this API key")
   }
-  return { models, classifiers }
+  const contextWindowCaps = response.headers.get(CONTEXT_WINDOW_CAPS_HEADER)
+  return { models, classifiers, ...(contextWindowCaps ? { contextWindowCaps } : {}) }
 }
 
 /**

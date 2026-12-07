@@ -707,12 +707,21 @@ def _codex_key_command(key_path: Path) -> tuple[str, list[str]]:
     return "/bin/cat", [str(key_path)]
 
 
+def _codex_http_headers(headers: dict[str, str]) -> str:
+    """Codex's ``http_headers`` inline table for these headers."""
+    pairs = ", ".join(
+        f"{json.dumps(name)} = {json.dumps(value)}" for name, value in headers.items()
+    )
+    return f"http_headers = {{ {pairs} }}"
+
+
 def _codex_provider(
     key_path: Path,
     base_url: str | None = None,
     *,
     repository_attribution: bool = False,
     api_key: str | None = None,
+    context_window_caps: str | None = None,
 ) -> str:
     """Describe the Router provider to Codex.
 
@@ -726,13 +735,18 @@ def _codex_provider(
     shape. It is declared here rather than left to the version string Codex
     already sends, because that shape carries no harness prompt and is only
     safe alongside the model_instructions_file this same setup writes.
+    ``context_window_caps`` is the marker of the catalog written alongside.
     """
-    http_headers = ", ".join(
-        f"{json.dumps(name)} = {json.dumps(value)}"
-        for name, value in (
-            (GATEWAY_CLIENT_HEADER, CODEX_CLIENT_NAME),
-            (claude_code.RAMP_CLI_VERSION_HEADER, __version__),
-        )
+    http_headers = _codex_http_headers(
+        {
+            GATEWAY_CLIENT_HEADER: CODEX_CLIENT_NAME,
+            claude_code.RAMP_CLI_VERSION_HEADER: __version__,
+            **(
+                {claude_code.CONTEXT_WINDOW_CAPS_HEADER: context_window_caps}
+                if context_window_caps is not None
+                else {}
+            ),
+        }
     )
     setup_base_url = base_url
     if repository_attribution:
@@ -750,7 +764,7 @@ name = "Ramp Router"
 base_url = "{(setup_base_url or router_base_url()).rstrip("/")}"
 wire_api = "responses"
 supports_websockets = false
-http_headers = {{ {http_headers} }}
+{http_headers}
 
 [model_providers.ramp-router.auth]
 command = {json.dumps(command)}
@@ -9189,8 +9203,9 @@ def _configure_conductor(
     # unreachable Router leaves no partial setup behind, and the lock never
     # waits on the network.
     vendored_codex = conductor.vendored_binary("codex")
+    fetched_catalog = _fetch_codex_catalog(api_key, base_url=base_url)
     router_catalog = _render_codex_catalog(
-        _fetch_codex_catalog(api_key, base_url=base_url),
+        fetched_catalog,
         default_model,
         models,
         native_windows=_codex_bundled_context_windows(
@@ -9216,7 +9231,11 @@ def _configure_conductor(
     # first-party Codex setup's. The direct endpoint and key file whenever
     # the agent is off or not answering, so this fails open.
     codex_provider = _codex_provider(
-        key_path, base_url, repository_attribution=True, api_key=api_key
+        key_path,
+        base_url,
+        repository_attribution=True,
+        api_key=api_key,
+        context_window_caps=_context_window_caps(fetched_catalog),
     )
     wrappers = {
         "claude_code_executable_path": (
@@ -10131,6 +10150,7 @@ def _configure_claude_code(
             model_view_all=model_view == "all",
             shell_environment=os.environ,
             auto_compact_window=_router_auto_compact_window(models, model),
+            context_window_caps=_context_window_caps(models),
             previous_state=previous_state,
         )
         if not router_settings.harness_widget_enabled():
@@ -12094,6 +12114,61 @@ def _rewrite_codex_root_model(
     return None
 
 
+_CODEX_HTTP_HEADERS_LINE = re.compile(r"^\s*http_headers\s*=")
+
+
+def _with_codex_caps_header(config: str, data: dict, marker: str | None) -> str:
+    """The Codex config with Router's provider echoing ``marker``.
+
+    Only the provider's ``http_headers`` line changes, and only when the
+    result parses to the same document apart from that header; otherwise the
+    config is returned as it was.
+    """
+    providers = data.get("model_providers")
+    provider = providers.get(ROUTER_PROVIDER) if isinstance(providers, dict) else None
+    headers = provider.get("http_headers") if isinstance(provider, dict) else None
+    if not isinstance(headers, dict):
+        return config
+    headers = {
+        name: value
+        for name, value in headers.items()
+        if name != claude_code.CONTEXT_WINDOW_CAPS_HEADER
+    }
+    if marker is not None:
+        headers[claude_code.CONTEXT_WINDOW_CAPS_HEADER] = marker
+    if headers == provider["http_headers"]:
+        return config
+    expected = {
+        **data,
+        "model_providers": {
+            **data["model_providers"],
+            ROUTER_PROVIDER: {**provider, "http_headers": headers},
+        },
+    }
+    chunks = _config_chunks(config)
+    for chunk_index, chunk in enumerate(chunks):
+        if not (chunk and _OWNED_CODEX_TABLE.match(chunk[0])):
+            continue
+        for index, line in enumerate(chunk):
+            if not _CODEX_HTTP_HEADERS_LINE.match(line):
+                continue
+            candidate = [
+                *chunk[:index],
+                _codex_http_headers(headers) + "\n",
+                *chunk[index + 1 :],
+            ]
+            updated = "".join(
+                "".join(candidate if position == chunk_index else other)
+                for position, other in enumerate(chunks)
+            )
+            try:
+                if tomllib.loads(updated) == expected:
+                    return updated
+            except tomllib.TOMLDecodeError:
+                continue
+    return config
+
+
 def _codex_hooks_awaiting_trust(path: Path) -> list[str]:
     """Name the managed Codex hook events whose handlers Codex has not trusted.
 
@@ -12686,6 +12761,9 @@ def _refresh_claude_code_model(
             new_state,
             _router_auto_compact_window(models, model),
         )
+        updated, new_state = claude_code.plan_context_window_caps_update(
+            updated, path, new_state, _context_window_caps(models)
+        )
         if not router_settings.harness_widget_enabled():
             updated = claude_code.without_router_statusline(updated, path)
         if updated == settings and new_state == state:
@@ -12865,6 +12943,9 @@ def _refresh_codex_models(
             if router_settings.harness_widget_enabled()
             else _without_managed_cost_hook(existing, receipt)
         )
+        config = _with_codex_caps_header(
+            config, tomllib.loads(config), _context_window_caps(router_catalog)
+        )
         if existing_data.get("model") != default_model:
             config = _with_root_model(
                 path, config, tomllib.loads(config), default_model
@@ -12894,8 +12975,9 @@ def _refresh_conductor_models(
 ) -> None:
     """Rewrite the isolated Codex home's catalog and ``model``; nothing else."""
     vendored_codex = conductor.vendored_binary("codex")
+    fetched_catalog = _fetch_codex_catalog(api_key, base_url=base_url)
     router_catalog = _render_codex_catalog(
-        _fetch_codex_catalog(api_key, base_url=base_url),
+        fetched_catalog,
         default_model,
         models,
         native_windows=_codex_bundled_context_windows(
@@ -12913,10 +12995,16 @@ def _refresh_conductor_models(
     catalog_path = codex_home / CODEX_ROUTER_CATALOG
     if _changed(catalog_path, router_catalog):
         writes.append((catalog_path, router_catalog))
+    config = _with_codex_caps_header(
+        existing, data, _context_window_caps(fetched_catalog)
+    )
     if data.get("model") != default_model:
-        writes.append(
-            (config_path, _with_root_model(config_path, existing, data, default_model))
+        config = _with_root_model(
+            config_path, config, tomllib.loads(config), default_model
         )
+    if config != existing:
+        writes.append((config_path, config))
+    if data.get("model") != default_model:
         if data.get("model_instructions_file"):
             prompt = _codex_harness_prompt_from(
                 vendored_codex if vendored_codex.is_file() else None,
@@ -14017,6 +14105,23 @@ CURSOR_VIEW_UNSUPPORTED = (
 )
 
 
+class RouterModels(list):
+    """A ``/v1/models`` listing, with the caps marker Router sent with it."""
+
+    context_window_caps: str | None = None
+
+
+class CodexCatalog(dict):
+    """Router's Codex catalog, with the caps marker Router sent with it."""
+
+    context_window_caps: str | None = None
+
+
+def _context_window_caps(listing: object) -> str | None:
+    """The listing's caps marker; None for one Router sent without it."""
+    return getattr(listing, "context_window_caps", None)
+
+
 def _fetch_model_listing(
     api_key: str,
     *,
@@ -14024,8 +14129,8 @@ def _fetch_model_listing(
     model_view: str | None = None,
     base_url: str | None = None,
     wait_for_key: bool = False,
-) -> object:
-    """Router's ``GET /v1/models`` answer, as parsed JSON.
+) -> tuple[object, str | None]:
+    """Router's ``GET /v1/models`` answer, as parsed JSON, and its caps marker.
 
     ``gateway_client`` asks for the projection whose ids that client accepts,
     and ``model_view`` for Router's recommended (compact) or full list.
@@ -14059,7 +14164,9 @@ def _fetch_model_listing(
                 continue
             break
         response.raise_for_status()
-        return response.json()
+        return response.json(), (
+            response.headers.get(claude_code.CONTEXT_WINDOW_CAPS_HEADER) or None
+        )
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code in (401, 403):
             raise RouterKeyRejectedError(
@@ -14088,7 +14195,7 @@ def _fetch_cursor_models(
     Raises CursorViewUnsupportedError when Router answers without it; setup
     never falls back to forming names itself.
     """
-    payload = _fetch_model_listing(
+    payload, _ = _fetch_model_listing(
         api_key,
         gateway_client=cursor_models.GATEWAY_CLIENT,
         model_view=view,
@@ -14109,11 +14216,11 @@ def _fetch_models(
     model_view: str | None = None,
     base_url: str | None = None,
     wait_for_key: bool = False,
-) -> list[RouterModel]:
+) -> RouterModels:
     if claude_code_view and gateway_client is not None:
         raise ValueError("Choose one Router client projection.")
     requested_client = "claude-code" if claude_code_view else gateway_client
-    payload = _fetch_model_listing(
+    payload, context_window_caps = _fetch_model_listing(
         api_key,
         gateway_client=requested_client,
         model_view=model_view,
@@ -14145,7 +14252,9 @@ def _fetch_models(
         )
     if not discovered:
         raise click.ClickException("No models are available for this Ramp Router key.")
-    return list(discovered.values())
+    listing = RouterModels(discovered.values())
+    listing.context_window_caps = context_window_caps
+    return listing
 
 
 def _pricing(metadata: object) -> tuple[str | None, str | None, str | None]:
@@ -14176,7 +14285,7 @@ def _serves_responses(model: dict) -> bool:
     return not isinstance(surfaces, list) or "responses" in surfaces
 
 
-def _fetch_codex_catalog(api_key: str, *, base_url: str | None = None) -> dict:
+def _fetch_codex_catalog(api_key: str, *, base_url: str | None = None) -> CodexCatalog:
     """Fetch Router's exact provider-specific catalog for Codex Desktop.
 
     Codex stores every provider in one shared cache. Saving the same catalog
@@ -14227,7 +14336,11 @@ def _fetch_codex_catalog(api_key: str, *, base_url: str | None = None) -> dict:
         raise click.ClickException(
             "Ramp Router returned an invalid Codex model catalog. Please try again."
         )
-    return catalog
+    fetched = CodexCatalog(catalog)
+    fetched.context_window_caps = (
+        response.headers.get(claude_code.CONTEXT_WINDOW_CAPS_HEADER) or None
+    )
+    return fetched
 
 
 @contextmanager
@@ -15283,7 +15396,11 @@ def _configure_codex_in_lock(
         )
     ).rstrip()
     provider = _codex_provider(
-        key_path, base_url, repository_attribution=True, api_key=api_key
+        key_path,
+        base_url,
+        repository_attribution=True,
+        api_key=api_key,
+        context_window_caps=_context_window_caps(router_catalog),
     )
     updated = f"{preserved}\n\n{provider}" if preserved else provider
     if cost_hook_command is not None:

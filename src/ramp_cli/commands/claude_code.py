@@ -171,6 +171,10 @@ MODEL_VIEW_HEADER = "X-Gateway-Model-View"
 # version is baked into each written config and goes stale until the next
 # configure or sync rewrites it.
 RAMP_CLI_VERSION_HEADER = "X-Gateway-Ramp-Cli-Version"
+# Analysis label only: echoes Router's marker on the listing a config was
+# written from (capped or uncapped context windows), so Router can tell which
+# experiment users really ran capped. Not sent when the listing had none.
+CONTEXT_WINDOW_CAPS_HEADER = "X-Router-Context-Window-Caps"
 
 _STATE_FILENAME = "ramp-router-state.json"
 _ORIGINAL_SETTINGS_FILENAME = "original.settings.json"
@@ -534,6 +538,39 @@ def plan_auto_compact_update(
         "written": {
             **state["written"],
             "env": {**state["written"]["env"], AUTO_COMPACT_WINDOW_ENV: written},
+        },
+    }
+
+
+def plan_context_window_caps_update(
+    settings: dict, path: Path, state: dict, marker: str | None
+) -> tuple[dict, dict]:
+    """Echo the caps marker of the listing a background refresh wrote from.
+
+    Kept with the auto-compact window it describes. A receipt from before
+    managed headers is left alone; the next configure brings it up to date.
+    """
+    managed = state.get(CUSTOM_HEADERS_STATE_KEY)
+    if not isinstance(managed, dict):
+        return settings, state
+    environment = dict(_environment(settings, path))
+    current = environment.get("ANTHROPIC_CUSTOM_HEADERS")
+    if (
+        _custom_header_value(current, CONTEXT_WINDOW_CAPS_HEADER) == marker
+        and managed.get(CONTEXT_WINDOW_CAPS_HEADER) == marker
+    ):
+        return settings, state
+    rendered = _set_custom_header(current, CONTEXT_WINDOW_CAPS_HEADER, marker)
+    if rendered is None:
+        environment.pop("ANTHROPIC_CUSTOM_HEADERS", None)
+    else:
+        environment["ANTHROPIC_CUSTOM_HEADERS"] = rendered
+    return {**settings, "env": environment}, {
+        **state,
+        CUSTOM_HEADERS_STATE_KEY: {**managed, CONTEXT_WINDOW_CAPS_HEADER: marker},
+        "written": {
+            **state["written"],
+            "env": {**state["written"]["env"], "ANTHROPIC_CUSTOM_HEADERS": rendered},
         },
     }
 
@@ -927,6 +964,7 @@ def plan_configuration(
     model_view_all: bool = False,
     shell_environment: Mapping[str, str] | None = None,
     auto_compact_window: int | None = None,
+    context_window_caps: str | None = None,
     previous_state: dict | None = None,
 ) -> tuple[dict, dict]:
     """Return the settings to write and the state needed to undo them.
@@ -947,6 +985,7 @@ def plan_configuration(
     the settings file; it decides whether the auto-compact cap must override
     a variable exported there. ``auto_compact_window`` is the window Router's
     listing asks Claude Code to compact at; it can only lower the cap.
+    ``context_window_caps`` is that same listing's caps marker, if any.
     ``previous_state`` is the receipt this configure replaces, which says
     what Router last wrote there and what that write displaced.
     """
@@ -969,6 +1008,7 @@ def plan_configuration(
             GATEWAY_CLIENT_HEADER: GATEWAY_CLIENT_HEADER_VALUE,
             MODEL_VIEW_HEADER: "all" if model_view_all else None,
             RAMP_CLI_VERSION_HEADER: __version__,
+            CONTEXT_WINDOW_CAPS_HEADER: context_window_caps,
         },
     }
     custom_headers = _set_custom_header(
@@ -981,6 +1021,9 @@ def plan_configuration(
     )
     custom_headers = _set_custom_header(
         custom_headers, RAMP_CLI_VERSION_HEADER, __version__
+    )
+    custom_headers = _set_custom_header(
+        custom_headers, CONTEXT_WINDOW_CAPS_HEADER, context_window_caps
     )
     updated = dict(settings)
     updated["env"] = {
@@ -1622,7 +1665,12 @@ def _valid_state(state: object) -> bool:
         or not all(isinstance(model, str) for model in automatic_defaults.values())
         or not isinstance(managed_headers, dict)
         or not set(managed_headers)
-        <= {GATEWAY_CLIENT_HEADER, MODEL_VIEW_HEADER, RAMP_CLI_VERSION_HEADER}
+        <= {
+            GATEWAY_CLIENT_HEADER,
+            MODEL_VIEW_HEADER,
+            RAMP_CLI_VERSION_HEADER,
+            CONTEXT_WINDOW_CAPS_HEADER,
+        }
         or not all(
             value is None or isinstance(value, str)
             for value in managed_headers.values()

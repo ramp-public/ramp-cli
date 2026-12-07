@@ -3460,6 +3460,75 @@ describe("Pi session lineage headers", () => {
     })
   })
 
+  it("echoes the caps marker of the listing each request's model came from", async () => {
+    const home = process.env.PI_CODING_AGENT_DIR
+    const cachePath = join(home, "ramp-router-model-cache.json")
+    writeFileSync(join(home, "auth.json"), JSON.stringify({
+      "ramp-router": { type: "api_key", key: "stored-secret" },
+    }))
+    let listing = { marker: "capped", contextWindow: 100000 }
+    mock.method(globalThis, "fetch", async () => {
+      const router = routerMetadata("gpt-5.4")
+      router.limits.context_window = listing.contextWindow
+      return new Response(
+        JSON.stringify({ data: [{ id: "gpt-5.4", owned_by: "openai", router }] }),
+        { headers: listing.marker ? { "X-Router-Context-Window-Caps": listing.marker } : {} },
+      )
+    })
+    const launch = async () => {
+      let provider
+      await registerRouterProvider({ registerProvider: (registered) => { provider = registered } })
+      return provider
+    }
+    // The provider's own request path, which direct modelRegistry calls also take.
+    const caps = async (provider, model = provider.getModels()[0]) => {
+      let sent
+      await provider.streamSimple(model, { messages: [{ role: "user", content: "hi", timestamp: Date.now() }] }, {
+        apiKey: "stored-secret",
+        headers: { "x-router-context-window-caps": "stale" },
+        maxRetries: 0,
+        fetch: async (_url, init) => {
+          sent = new Headers(init.headers).get("X-Router-Context-Window-Caps")
+          return new Response(JSON.stringify({ error: { message: "fixture stop" } }), {
+            status: 400, headers: { "content-type": "application/json" },
+          })
+        },
+      }).result()
+      return sent
+    }
+
+    const online = await launch()
+    const selected = online.getModels()[0]
+    assert.equal(await caps(online), "capped")
+    assert.equal(JSON.parse(readFileSync(cachePath, "utf8")).contextWindowCaps, "capped")
+
+    // After a rediscovery, new selections follow the new listing, while a
+    // model Pi selected earlier keeps its window and that listing's marker.
+    listing = { marker: "uncapped", contextWindow: 128000 }
+    await online.refreshModels({
+      credential: { type: "api_key", key: "stored-secret" },
+      allowNetwork: true,
+      signal: new AbortController().signal,
+      publish: async ({ update }) => { update?.(); return true },
+    })
+    assert.equal(await caps(online), "uncapped")
+    assert.equal(await caps(online, selected), "capped")
+
+    process.env.PI_OFFLINE = "1"
+    globalThis.fetch.mock.mockImplementation(async () => {
+      throw new Error("offline launch attempted a network request")
+    })
+    assert.equal(await caps(await launch()), "uncapped")
+
+    // A cache written before the marker existed has none to echo.
+    const older = JSON.parse(readFileSync(cachePath, "utf8"))
+    delete older.contextWindowCaps
+    writeFileSync(cachePath, JSON.stringify(older))
+    const fromOlderCache = await launch()
+    assert.deepEqual(fromOlderCache.getModels().map((model) => model.id), ["gpt-5.4"])
+    assert.equal(await caps(fromOlderCache), null)
+  })
+
   it("resolves a fork source from only the parent session header", async () => {
     const directory = mkdtempSync(join(tmpdir(), "pi-parent-"))
     const parent = join(directory, "parent.jsonl")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from unittest.mock import ANY
 
 import click
 import httpx
@@ -152,7 +153,7 @@ def test_applications_create__prints_success_message(monkeypatch):
 
     captured: dict[str, object] = {}
 
-    def fake_post(self, path: str, json_body: bytes) -> bytes:
+    def fake_post(self, path: str, json_body: bytes, headers=None) -> bytes:
         captured["path"] = path
         captured["body"] = json.loads(json_body)
         return b'{"ignored":"response"}'
@@ -177,7 +178,7 @@ def test_applications_create__prints_agent_json(monkeypatch):
 
     monkeypatch.setattr(
         "ramp_cli.client.api.RampClient.post",
-        lambda self, path, json_body: b'{"ignored":"response"}',
+        lambda self, path, json_body, headers=None: b'{"ignored":"response"}',
     )
 
     runner = CliRunner()
@@ -240,7 +241,7 @@ def test_applications_create__uses_dev_console_token(monkeypatch):
     monkeypatch.setattr("ramp_cli.client.api.RampClient.__init__", spy_init)
     monkeypatch.setattr(
         "ramp_cli.client.api.RampClient.post",
-        lambda self, path, json_body: b'{"ok":true}',
+        lambda self, path, json_body, headers=None: b'{"ok":true}',
     )
 
     runner = CliRunner()
@@ -276,7 +277,7 @@ def test_applications_create__access_token_env_overrides_dev_console_token(monke
     monkeypatch.setattr("ramp_cli.client.api.RampClient.__init__", spy_init)
     monkeypatch.setattr(
         "ramp_cli.client.api.RampClient.post",
-        lambda self, path, json_body: b'{"ok":true}',
+        lambda self, path, json_body, headers=None: b'{"ok":true}',
     )
 
     runner = CliRunner()
@@ -298,7 +299,7 @@ def test_applications_create__access_token_env_overrides_dev_console_token(monke
 
 def test_applications_create__dry_run_prints_request_without_sending(monkeypatch):
 
-    def fail_post(self, path: str, json_body: bytes) -> bytes:
+    def fail_post(self, path: str, json_body: bytes, headers=None) -> bytes:
         raise AssertionError("dry-run should not send the request")
 
     monkeypatch.setattr("ramp_cli.client.api.RampClient.post", fail_post)
@@ -363,7 +364,7 @@ def test_applications_create__missing_json_shows_usage_error():
 
 def test_applications_create__dry_run_prints_agent_json(monkeypatch):
 
-    def fail_post(self, path: str, json_body: bytes) -> bytes:
+    def fail_post(self, path: str, json_body: bytes, headers=None) -> bytes:
         raise AssertionError("dry-run should not send the request")
 
     monkeypatch.setattr("ramp_cli.client.api.RampClient.post", fail_post)
@@ -394,6 +395,7 @@ def test_applications_create__dry_run_prints_agent_json(monkeypatch):
                 "dry_run": True,
                 "method": "POST",
                 "url": f"{base_url('sandbox')}/developer/v1/applications",
+                "headers": {"X-Ramp-Application-Attempt-Id": ANY},
                 "body": request_body,
             }
         ],
@@ -407,7 +409,7 @@ def test_applications_create__wait_for_auth_injects_pkce_and_saves_tokens(
     captured: dict[str, object] = {}
     callback = _FakePkceCallback()
 
-    def fake_post(self, path: str, json_body: bytes) -> bytes:
+    def fake_post(self, path: str, json_body: bytes, headers=None) -> bytes:
         captured["path"] = path
         captured["body"] = json.loads(json_body)
         return b'{"ignored":"response"}'
@@ -471,7 +473,7 @@ def test_applications_create__wait_for_auth_overrides_user_oauth_params(
     captured: dict[str, object] = {}
     callback = _FakePkceCallback()
 
-    def fake_post(self, path: str, json_body: bytes) -> bytes:
+    def fake_post(self, path: str, json_body: bytes, headers=None) -> bytes:
         captured["body"] = json.loads(json_body)
         return b"{}"
 
@@ -524,7 +526,7 @@ def test_applications_create__wait_for_auth_timeout_returns_fallback(
 
     monkeypatch.setattr(
         "ramp_cli.client.api.RampClient.post",
-        lambda self, path, json_body: b"{}",
+        lambda self, path, json_body, headers=None: b"{}",
     )
     monkeypatch.setattr(
         "ramp_cli.commands.applications.start_pkce_callback", lambda: callback
@@ -568,7 +570,7 @@ def test_applications_create__wait_for_auth_interrupt_returns_invite_link(
 
     monkeypatch.setattr(
         "ramp_cli.client.api.RampClient.post",
-        lambda self, path, json_body: json.dumps(
+        lambda self, path, json_body, headers=None: json.dumps(
             {"invite_link": "https://app.ramp.com/invite/test-token"}
         ).encode(),
     )
@@ -616,7 +618,7 @@ def test_applications_create__main_interrupt_exits_130_with_invite_link(
     _write_cache("999.0.0")
     monkeypatch.setattr(
         "ramp_cli.client.api.RampClient.post",
-        lambda self, path, json_body: json.dumps(
+        lambda self, path, json_body, headers=None: json.dumps(
             {"invite_link": "https://app.ramp.com/invite/test-token"}
         ).encode(),
     )
@@ -702,7 +704,7 @@ def test_applications_create__wait_for_auth_exchange_error_returns_fallback(
 
     monkeypatch.setattr(
         "ramp_cli.client.api.RampClient.post",
-        lambda self, path, json_body: b"{}",
+        lambda self, path, json_body, headers=None: b"{}",
     )
     monkeypatch.setattr(
         "ramp_cli.commands.applications.start_pkce_callback", lambda: callback
@@ -743,7 +745,7 @@ def test_applications_create__wait_for_auth_persistence_error_returns_fallback(
 
     monkeypatch.setattr(
         "ramp_cli.client.api.RampClient.post",
-        lambda self, path, json_body: b"{}",
+        lambda self, path, json_body, headers=None: b"{}",
     )
     monkeypatch.setattr(
         "ramp_cli.commands.applications.start_pkce_callback", lambda: callback
@@ -812,7 +814,7 @@ def test_applications_create__wait_for_auth_rejects_non_object_oauth_params(
 ):
     callback = _FakePkceCallback()
 
-    def fail_post(self, path: str, json_body: bytes) -> bytes:
+    def fail_post(self, path: str, json_body: bytes, headers=None) -> bytes:
         raise AssertionError("invalid body should not be sent")
 
     monkeypatch.setattr("ramp_cli.client.api.RampClient.post", fail_post)

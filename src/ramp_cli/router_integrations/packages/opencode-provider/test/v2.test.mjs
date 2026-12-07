@@ -302,6 +302,21 @@ describe("toV2Provider", () => {
     )
   })
 
+  it("sends the listing's context-window caps marker beside the version", () => {
+    const info = toV2Provider({
+      providerID: "ramp-router",
+      name: "Ramp Router",
+      baseURL: "https://router.example/v1",
+      apiKey: "secret",
+      rampCliVersion: "0.2.38",
+      contextWindowCaps: "capped",
+    })
+    assert.deepEqual(info.headers, {
+      "X-Gateway-Ramp-Cli-Version": "0.2.38",
+      "X-Router-Context-Window-Caps": "capped",
+    })
+  })
+
   it("sends no version header for a hand-written entry", () => {
     const info = toV2Provider({
       providerID: "ramp-router",
@@ -389,6 +404,22 @@ describe("OpenCode v2 setup", () => {
     await plugin.setup(ctx)
 
     assert.deepEqual(added[0].models.map(({ id }) => id), ["recommended", "configured"])
+  })
+
+  it("registers the listing's context-window caps marker with its models", async () => {
+    mock.method(globalThis, "fetch", async (url) =>
+      url.endsWith("/v1/models")
+        ? new Response(
+            JSON.stringify({ object: "list", data: [{ id: "m", router: routerMetadata("m") }] }),
+            { status: 200, headers: { "X-Router-Context-Window-Caps": "capped" } },
+          )
+        : new Response("", { status: 404 }),
+    )
+    const { ctx, added } = fakeContext({ apiKey: "inline-secret" })
+
+    await plugin.setup(ctx)
+
+    assert.deepEqual(added[0].info.headers, { "X-Router-Context-Window-Caps": "capped" })
   })
 
   it("replaces an earlier registration of the same provider id", async () => {

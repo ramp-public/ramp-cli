@@ -84,6 +84,10 @@ async fn proxy_peer(settings: Option<PathBuf>, verified: bool) -> (String, tokio
 }
 
 async fn serve_proxy(settings: Option<PathBuf>, verified: bool, upstream_addr: std::net::SocketAddr, log: Option<PathBuf>) -> (String, tokio::task::JoinHandle<()>) {
+    serve_proxy_with(settings, verified, upstream_addr, log, false).await
+}
+
+async fn serve_proxy_with(settings: Option<PathBuf>, verified: bool, upstream_addr: std::net::SocketAddr, log: Option<PathBuf>, shadow: bool) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let cleanup = Cleanup(settings.is_none().then(|| std::env::temp_dir().join(format!("rrh-auth-{}-{}", std::process::id(), addr.port()))));
@@ -100,6 +104,7 @@ async fn serve_proxy(settings: Option<PathBuf>, verified: bool, upstream_addr: s
     std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
     let mut server = Server::new(addr.port(), log, Some(settings), "test".into(), None);
     Arc::get_mut(&mut server).unwrap().upstream_override = Some(format!("http://{upstream_addr}"));
+    Arc::get_mut(&mut server).unwrap().shadow = shadow;
     let task = tokio::spawn(async move {
         let _cleanup = cleanup;
         loop {
@@ -313,6 +318,10 @@ fn large_error() -> Vec<u8> {
 type Seen = Arc<std::sync::Mutex<Vec<(Option<String>, Option<String>, Vec<u8>, Vec<u8>)>>>;
 
 async fn compressing_proxy(settings_json: &str, answer: Arc<std::sync::Mutex<Answer>>) -> (String, Seen, PathBuf, PathBuf, Vec<tokio::task::JoinHandle<()>>) {
+    compressing_proxy_with(settings_json, answer, false).await
+}
+
+async fn compressing_proxy_with(settings_json: &str, answer: Arc<std::sync::Mutex<Answer>>, shadow: bool) -> (String, Seen, PathBuf, PathBuf, Vec<tokio::task::JoinHandle<()>>) {
     let root = std::env::temp_dir().join(format!("rrh-compress-{}-{}", std::process::id(), rand_suffix()));
     let repo = root.join("repo");
     std::fs::create_dir_all(repo.join(".git")).unwrap();
@@ -383,7 +392,7 @@ async fn compressing_proxy(settings_json: &str, answer: Arc<std::sync::Mutex<Ans
         }
     });
     let log = root.join("requests.log");
-    let (url, task) = serve_proxy(Some(settings), true, upstream_addr, Some(log.clone())).await;
+    let (url, task) = serve_proxy_with(Some(settings), true, upstream_addr, Some(log.clone()), shadow).await;
     (url, seen, repo, log, vec![task, upstream_task])
 }
 
@@ -439,19 +448,69 @@ fn stop(tasks: Vec<tokio::task::JoinHandle<()>>, repo: &std::path::Path) {
 }
 
 #[tokio::test]
-async fn request_bodies_go_uncompressed_without_the_setting() {
-    let (url, seen, repo, log, tasks) = compressing_proxy(r#"{"enabled":true}"#, Arc::new(std::sync::Mutex::new(Answer::Decode))).await;
-    let (status, _) = post(&url, "/v1/messages", model_body(&repo, 100_000), &[]).await;
-    assert_eq!(status, 200);
-    let (encoding, length, wire, _) = seen.lock().unwrap()[0].clone();
-    assert_eq!(encoding, None);
-    assert_eq!(length, Some(wire.len().to_string()));
-    let line = &log_lines(&log, 1).await[0];
-    // Without a compression attempt the line carries none of the compression fields.
-    for k in ["wire_bytes", "encoding", "compress_ms", "compression_fallback", "compression_outcome"] {
-        assert!(line.get(k).is_none(), "{k}");
+async fn request_bodies_go_to_router_as_zstd_without_the_setting() {
+    for settings in [r#"{"enabled":true}"#, r#"{"enabled":true,"upstream_compression":null}"#] {
+        let (url, seen, repo, log, tasks) = compressing_proxy(settings, Arc::new(std::sync::Mutex::new(Answer::Decode))).await;
+        let (status, echoed) = post(&url, "/v1/messages", model_body(&repo, 100_000), &[]).await;
+        assert_eq!(status, 200, "{settings}");
+        {
+            let seen = seen.lock().unwrap();
+            let (encoding, length, wire, decoded) = &seen[0];
+            assert_eq!(encoding.as_deref(), Some("zstd"), "{settings}");
+            assert_eq!(length.as_deref(), Some(wire.len().to_string().as_str()), "{settings}");
+            assert!(wire.len() < decoded.len(), "{settings}");
+            assert_eq!(decoded[..], echoed[..], "{settings}");
+        }
+        assert_eq!(log_lines(&log, 1).await[0]["compression_outcome"], "compressed", "{settings}");
+        assert_eq!(health(&url).await["upstream_compression"], "zstd", "{settings}");
+        stop(tasks, &repo);
     }
-    assert_eq!(line["body_bytes"], wire.len());
+}
+
+#[tokio::test]
+async fn opting_out_sends_request_bodies_uncompressed() {
+    for settings in [r#"{"enabled":true,"upstream_compression":"off"}"#, r#"{"enabled":true,"upstream_compression":false}"#] {
+        let (url, seen, repo, log, tasks) = compressing_proxy(settings, Arc::new(std::sync::Mutex::new(Answer::Decode))).await;
+        let (status, echoed) = post(&url, "/v1/messages", model_body(&repo, 100_000), &[]).await;
+        assert_eq!(status, 200, "{settings}");
+        let (encoding, length, wire, _) = seen.lock().unwrap()[0].clone();
+        assert_eq!(encoding, None, "{settings}");
+        assert_eq!(length, Some(wire.len().to_string()), "{settings}");
+        assert_eq!(wire[..], echoed[..], "{settings}");
+        let line = &log_lines(&log, 1).await[0];
+        // Without a compression attempt the line carries none of the compression fields.
+        for k in ["wire_bytes", "encoding", "compress_ms", "compression_fallback", "compression_outcome"] {
+            assert!(line.get(k).is_none(), "{settings} {k}");
+        }
+        assert_eq!(line["body_bytes"], wire.len(), "{settings}");
+        assert_eq!(health(&url).await["upstream_compression"], "off", "{settings}");
+        stop(tasks, &repo);
+    }
+}
+
+#[tokio::test]
+async fn an_unrecognised_setting_sends_request_bodies_uncompressed() {
+    let (url, seen, repo, _, tasks) = compressing_proxy(r#"{"enabled":true,"upstream_compression":"gzip"}"#, Arc::new(std::sync::Mutex::new(Answer::Decode))).await;
+    let (status, echoed) = post(&url, "/v1/messages", model_body(&repo, 100_000), &[]).await;
+    assert_eq!(status, 200);
+    let (encoding, _, wire, _) = seen.lock().unwrap()[0].clone();
+    assert_eq!(encoding, None);
+    assert_eq!(wire[..], echoed[..]);
+    assert_eq!(health(&url).await["upstream_compression"], "off");
+    stop(tasks, &repo);
+}
+
+#[tokio::test]
+async fn shadow_mode_sends_request_bodies_uncompressed() {
+    let (url, seen, repo, _, tasks) = compressing_proxy_with(r#"{"enabled":true}"#, Arc::new(std::sync::Mutex::new(Answer::Decode)), true).await;
+    let big = model_body(&repo, 100_000);
+    let (status, echoed) = post(&url, "/v1/messages", big.clone(), &[]).await;
+    assert_eq!(status, 200);
+    let (encoding, _, wire, _) = seen.lock().unwrap()[0].clone();
+    assert_eq!(encoding, None);
+    // Shadow mode computes the tag without applying it, so the client's body goes through as sent.
+    assert_eq!(wire[..], big[..]);
+    assert_eq!(echoed[..], big[..]);
     stop(tasks, &repo);
 }
 

@@ -91,6 +91,37 @@ brew install ramp-public/ramp/ramp-cli
 uv tool install git+https://github.com/ramp-public/ramp-cli.git
 ```
 
+## Application-create attribution
+
+To attach a copy reference supplied by a Ramp signup skill, pass it explicitly
+on that create invocation (replace the placeholder with the supplied reference):
+
+```bash
+ramp applications create --attribution-ref '<COPY_REFERENCE>' --json '<APPLICATION_JSON>' --dry_run
+```
+
+The optional reference must be `ar1_` followed by exactly 26 uppercase Crockford
+Base32 characters (`0-9`, `A-H`, `J-K`, `M-N`, `P-T`, `V-Z`). It sets
+`lead_referral_partner_code` to the reference and
+`lead_referral_partner_channel` to `cli`. The flag may appear only once.
+Conflicting explicit JSON values in either field or in
+`lead_referral_attribution_ref` cause a local usage error (exit 2), including
+explicit null or empty values. Equal values are preserved; the CLI never adds
+the internal `lead_referral_attribution_ref` field. To preserve other explicit
+attribution, including a real partner code, omit the flag: JSON is forwarded
+unchanged. No reference is inferred from environment variables, profiles,
+credentials, or previous commands, and none is saved. For an existing application,
+use `ramp applications progress` instead; this flag applies only to create.
+
+Each create request also carries a fresh random UUID in
+`X-Ramp-Application-Attempt-Id`, independent of applicant details or reference
+presence. The existing transport auth-refresh retry preserves it; a new command
+gets a new UUID. This is correlation metadata, **not an idempotency key** and not
+proof of a unique applicant, invite acceptance, or completed application.
+`--dry_run` displays the body and correlation header without creating a client,
+authenticating, or sending the request. As with any dry run, its displayed body
+can contain the supplied applicant details; no new applicant logging is added.
+
 ## Codex model picker
 
 Codex CLI and Desktop use Router's recommended model shortlist by default.
@@ -165,6 +196,17 @@ passthrough listener stays until repair succeeds; run refresh and disable again.
 If a client refresh fails during enable, the background preference remains on.
 The command and `status` report the failed clients under `refresh_failures` in
 the tagging diagnostics. Repair those clients, then run enable again.
+
+While tagging is on, the agent compresses large model requests with zstd before
+sending them to Router, which shortens uploads; responses are unchanged. If
+something between you and Router rejects compressed requests, the agent resends
+that request uncompressed, so it is uploaded twice. Request log lines in
+`~/.config/ramp/router-repo-helper.log` with `compression_outcome` set to
+`resent_plain` show this happening. To turn compression off, add
+`"upstream_compression": "off"` to `~/.config/ramp/router-repo-helper.json`
+(both files are under `$XDG_CONFIG_HOME/ramp` when that is set); the agent reads
+it on the next request, and `ramp` keeps the key when it rewrites the file.
+Remove the key to turn compression back on.
 
 Binary releases include the Rust agent, which checks about every five minutes.
 Installs without it use a 15-minute scheduled job when enabled, without repository

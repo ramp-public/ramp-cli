@@ -43,6 +43,7 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 
 import {
+  CONTEXT_WINDOW_CAPS_HEADER,
   RAMP_CLI_VERSION_HEADER,
   discoverRouterCatalog,
   normalizeBaseURL,
@@ -130,7 +131,11 @@ const CLASSIFIER_HOSTS = {
   "openai-decisions": "openai",
 } as const satisfies Record<ClassifierApi, string>
 type RouterClassifier = ClassifierModel<ClassifierApi>
-type RouterCatalog = { models: RouterModel[]; classifiers: RouterClassifier[] }
+type RouterCatalog = {
+  models: RouterModel[]
+  classifiers: RouterClassifier[]
+  contextWindowCaps?: string
+}
 type SessionManager = ExtensionContext["sessionManager"]
 
 function modelBaseURL(api: RouterApi, routerBaseURL: string): string {
@@ -635,6 +640,7 @@ function toPiCatalog(
     models: discovered.models.map((model) => toPiModel(model, baseUrl)),
     classifiers: [...discovered.classifiers, ...nativeDecisionClassifiers(discovered, host)]
       .map((classifier) => toPiClassifier(classifier, baseUrl)),
+    ...(discovered.contextWindowCaps ? { contextWindowCaps: discovered.contextWindowCaps } : {}),
   }
 }
 
@@ -741,10 +747,29 @@ function routerProvider(
   // extensions retain Model references and can mutate them after selection.
   let currentModels = copyModels(catalog.models)
   let currentClassifiers = structuredClone(catalog.classifiers)
+  // Router's caps marker describes a listing. A session can keep a model from
+  // an earlier listing after a refresh, so remember which listing gave each
+  // model its window and echo that listing's marker; the newest listing wins.
+  let currentContextWindowCaps = catalog.contextWindowCaps
+  const listingMarkers = new Map<string, string | undefined>()
+  const listingKey = (id: string, contextWindow: number) => `${contextWindow}:${id}`
+  const recordListing = (listing: RouterCatalog) => {
+    for (const model of [...listing.models, ...listing.classifiers]) {
+      listingMarkers.set(listingKey(model.id, model.contextWindow), listing.contextWindowCaps)
+    }
+  }
+  /** The marker of the listing this window came from, else the current one. */
+  const listingMarker = (id: string, contextWindow: number) => {
+    const key = listingKey(id, contextWindow)
+    return listingMarkers.has(key) ? listingMarkers.get(key) : currentContextWindowCaps
+  }
+  recordListing(catalog)
   let catalogCredentialIdentity = initialCredentialIdentity
   const adoptCatalog = (next: RouterCatalog | undefined, identity: string | undefined) => {
     currentModels = copyModels(next?.models ?? [])
     currentClassifiers = structuredClone(next?.classifiers ?? [])
+    currentContextWindowCaps = next?.contextWindowCaps
+    if (next) recordListing(next)
     catalogCredentialIdentity = identity
   }
   // An adapter fallback for a new GPT's request shape does not make that
@@ -816,12 +841,18 @@ function routerProvider(
   }
   const guardedRequestOptions = <T extends ProviderRequestOptions>(
     expectedModelID: string,
+    expectedContextWindow: number,
     api: RouterApi,
     options: T | undefined,
   ): T => {
     const transformPayload = options?.onPayload
+    // Set here rather than in Pi's session header hook, which direct
+    // modelRegistry calls bypass.
+    const headers: Record<string, string | null> = { ...options?.headers }
+    replaceHeader(headers, CONTEXT_WINDOW_CAPS_HEADER, listingMarker(expectedModelID, expectedContextWindow))
     return {
       ...options,
+      headers,
       ...(api === "anthropic-messages"
         ? {
             // Pi's Anthropic adapter normally sends x-api-key. Router's
@@ -829,7 +860,7 @@ function routerProvider(
             // Responses; give the adapter header-owned auth instead.
             apiKey: undefined,
             headers: {
-              ...options?.headers,
+              ...headers,
               Authorization: `Bearer ${options?.apiKey}`,
               // Keep inference's client identity consistent with discovery.
               "user-agent": "ramp-cli-pi-provider",
@@ -964,7 +995,10 @@ function routerProvider(
         return (await getApi(api)).stream(
           { ...canonical, baseUrl: modelBaseURL(api, connection.baseUrl) },
           context,
-          guardedRequestOptions(expectedModelID, api, { ...requestOptions, apiKey: connection.apiKey }),
+          guardedRequestOptions(expectedModelID, canonical.contextWindow, api, {
+            ...requestOptions,
+            apiKey: connection.apiKey,
+          }),
         )
       }),
     streamSimple: (model, context, options) =>
@@ -977,7 +1011,10 @@ function routerProvider(
         return (await getApi(api)).streamSimple(
           { ...canonical, baseUrl: modelBaseURL(api, connection.baseUrl) },
           context,
-          guardedRequestOptions(expectedModelID, api, { ...requestOptions, apiKey: connection.apiKey }),
+          guardedRequestOptions(expectedModelID, canonical.contextWindow, api, {
+            ...requestOptions,
+            apiKey: connection.apiKey,
+          }),
         )
       }),
   })
@@ -1028,6 +1065,7 @@ function routerProvider(
   }
   const guardedClassifierOptions = (
     expectedModelID: string,
+    expectedContextWindow: number,
     options: ClassifierOptions | undefined,
   ): ClassifierOptions => {
     const transformPayload = options?.onPayload
@@ -1035,6 +1073,7 @@ function routerProvider(
     const headers: Record<string, string | null> = { ...options?.headers }
     applyAttribution(headers, sessionAttributionHeaders(activeSession(), rampCliVersion))
     replaceHeader(headers, "user-agent", "ramp-cli-pi-provider")
+    replaceHeader(headers, CONTEXT_WINDOW_CAPS_HEADER, listingMarker(expectedModelID, expectedContextWindow))
     return {
       ...options,
       headers,
@@ -1074,7 +1113,10 @@ function routerProvider(
       return await hostClassifier.classify(
         { ...canonical, baseUrl: connection.baseUrl },
         context,
-        guardedClassifierOptions(canonical.id, { ...requestOptions, apiKey: connection.apiKey }),
+        guardedClassifierOptions(canonical.id, canonical.contextWindow, {
+          ...requestOptions,
+          apiKey: connection.apiKey,
+        }),
       )
     } catch (error) {
       // Pi's contract: classify reports failures in its result, never rejects.
@@ -1752,6 +1794,7 @@ function readModelCache(
       modelView?: unknown
       models?: unknown
       classifiers?: unknown
+      contextWindowCaps?: unknown
     }
     if (
       cache.version !== MODEL_CACHE_VERSION ||
@@ -1779,7 +1822,14 @@ function readModelCache(
     ) {
       return EMPTY_CATALOG
     }
-    return { models, classifiers }
+    // A cache written before the marker existed has none, so nothing is echoed.
+    return {
+      models,
+      classifiers,
+      ...(typeof cache.contextWindowCaps === "string" && cache.contextWindowCaps
+        ? { contextWindowCaps: cache.contextWindowCaps }
+        : {}),
+    }
   } catch {
     return EMPTY_CATALOG
   }
@@ -1805,6 +1855,7 @@ function writeModelCache(
       modelView,
       models: catalog.models,
       classifiers: catalog.classifiers,
+      contextWindowCaps: catalog.contextWindowCaps,
     }),
   )
 }

@@ -1,6 +1,7 @@
 import type { Config, Plugin } from "@opencode-ai/plugin"
 
 import {
+  CONTEXT_WINDOW_CAPS_HEADER,
   RAMP_CLI_VERSION_HEADER,
   REQUEST_CLASS_HEADER,
   discoverRouterCatalog,
@@ -138,15 +139,14 @@ export const RouterProviderV1: Plugin = async (_input, rawOptions) => {
       )
       // OpenCode cannot hide a model it can still use, so the compact view
       // keeps only the shortlist and the configured model.
-      const discovered = (
-        await discoverRouterCatalog({
-          baseURL,
-          apiKey,
-          ...(rampCliVersion ? { rampCliVersion } : {}),
-          ...(modelView ? { modelView } : {}),
-          ...(keepVisible.length > 0 ? { keepVisible } : {}),
-        })
-      ).filter((model) => !model.hidden)
+      const catalog = await discoverRouterCatalog({
+        baseURL,
+        apiKey,
+        ...(rampCliVersion ? { rampCliVersion } : {}),
+        ...(modelView ? { modelView } : {}),
+        ...(keepVisible.length > 0 ? { keepVisible } : {}),
+      })
+      const discovered = catalog.models.filter((model) => !model.hidden)
       const existing = providerConfig(config, providerID)
       const existingModels = existing?.models ?? {}
       const models = Object.fromEntries(
@@ -186,6 +186,13 @@ export const RouterProviderV1: Plugin = async (_input, rawOptions) => {
 
       config.provider ??= {}
       const existingHeaders = existing?.options?.headers
+      const routerHeaders = {
+        ...(rampCliVersion ? { [RAMP_CLI_VERSION_HEADER]: rampCliVersion } : {}),
+        // Describes the listing these models came from, so both are written together.
+        ...(catalog.contextWindowCaps
+          ? { [CONTEXT_WINDOW_CAPS_HEADER]: catalog.contextWindowCaps }
+          : {}),
+      }
       config.provider[providerID] = {
         ...existing,
         npm: "@ai-sdk/openai",
@@ -206,11 +213,11 @@ export const RouterProviderV1: Plugin = async (_input, rawOptions) => {
           // OpenCode spreads these options into the @ai-sdk/openai factory,
           // which sends `headers` on every request; a user's own headers on
           // the existing entry are kept alongside.
-          ...(rampCliVersion
+          ...(Object.keys(routerHeaders).length > 0
             ? {
                 headers: {
                   ...(isRecord(existingHeaders) ? existingHeaders : {}),
-                  [RAMP_CLI_VERSION_HEADER]: rampCliVersion,
+                  ...routerHeaders,
                 },
               }
             : {}),

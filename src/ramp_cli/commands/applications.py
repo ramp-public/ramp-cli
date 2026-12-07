@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from typing import Any
+from uuid import uuid4
 
 import click
 import httpx
@@ -34,6 +36,8 @@ APPLICATION_CREATED_MESSAGE = (
 )
 
 _APPLICATIONS_API_PATH = "/developer/v1/applications"
+_ATTRIBUTION_REF_PATTERN = re.compile(r"ar1_[0-9A-HJKMNP-TV-Z]{26}")
+_APPLICATION_ATTEMPT_HEADER = "X-Ramp-Application-Attempt-Id"
 _APPLICATION_INVITE_LINK_KEYS = (
     "invite_link",
     "invite_url",
@@ -130,6 +134,43 @@ def _parse_json_body(raw_json: str) -> dict[str, Any]:
         )
 
     return body
+
+
+def _parse_attribution_ref(
+    ctx: click.Context, param: click.Parameter, values: tuple[str, ...]
+) -> str | None:
+    if len(values) > 1:
+        raise click.BadParameter("must be supplied at most once", ctx=ctx, param=param)
+    if not values:
+        return None
+    if not _ATTRIBUTION_REF_PATTERN.fullmatch(values[0]):
+        raise click.BadParameter(
+            "must be ar1_ followed by exactly 26 uppercase Crockford Base32 "
+            "characters (0-9, A-H, J-K, M-N, P-T, V-Z)",
+            ctx=ctx,
+            param=param,
+        )
+    return values[0]
+
+
+def _apply_attribution_ref(body: dict[str, Any], attribution_ref: str | None) -> None:
+    # Attribution belongs only to this explicit create invocation. Never read or
+    # persist it in credentials, environment variables, profiles, or session state.
+    if attribution_ref is None:
+        return
+    expected = {
+        "lead_referral_partner_code": attribution_ref,
+        "lead_referral_partner_channel": "cli",
+        "lead_referral_attribution_ref": attribution_ref,
+    }
+    for field, value in expected.items():
+        if field in body and body[field] != value:
+            raise click.UsageError(
+                f"--attribution-ref conflicts with explicit JSON field '{field}'. "
+                "Remove --attribution-ref to preserve explicit JSON attribution."
+            )
+    body.setdefault("lead_referral_partner_code", attribution_ref)
+    body.setdefault("lead_referral_partner_channel", "cli")
 
 
 def _render_success_message(format_flag: str | None, config_format: str) -> None:
@@ -268,7 +309,11 @@ def _application_create_access_token(env: str) -> str:
 
 
 def _render_dry_run(
-    env: str, body: dict[str, Any], format_flag: str | None, config_format: str
+    env: str,
+    body: dict[str, Any],
+    format_flag: str | None,
+    config_format: str,
+    headers: dict[str, str],
 ) -> None:
     fmt = resolve_format(format_flag, config_format)
     url = api_url(env, _APPLICATIONS_API_PATH)
@@ -279,6 +324,7 @@ def _render_dry_run(
                 "dry_run": True,
                 "method": "POST",
                 "url": url,
+                "headers": headers,
                 "body": body,
             },
             pagination={"has_more": False, "next": None},
@@ -286,6 +332,8 @@ def _render_dry_run(
         return
 
     click.echo(f"DRY RUN: POST {url}", err=True)
+    for name, value in headers.items():
+        click.echo(f"{name}: {value}", err=True)
     print_json(body)
 
 
@@ -344,6 +392,16 @@ def applications_group() -> None:
     help="Raw JSON body (see --example for the expected schema)",
 )
 @click.option(
+    "--attribution-ref",
+    multiple=True,
+    allow_from_autoenv=False,
+    callback=_parse_attribution_ref,
+    help=(
+        "Attach one ar1_ copy reference to this create only; sets referral code "
+        "and channel cli. Refuses conflicting JSON attribution; never saved."
+    ),
+)
+@click.option(
     "--dry_run",
     "-n",
     is_flag=True,
@@ -379,6 +437,7 @@ def applications_group() -> None:
 def create_application(
     ctx: click.Context,
     json_body: str | None,
+    attribution_ref: str | None,
     dry_run: bool,
     example: bool,
     wait_for_auth: bool,
@@ -408,23 +467,31 @@ def create_application(
 
     env = ctx.obj["env"]
     body = _parse_json_body(json_body)
+    _apply_attribution_ref(body, attribution_ref)
     callback = None
     invite_link = None
 
     if dry_run and wait_for_auth:
         raise click.UsageError("--wait_for_auth cannot be used with --dry_run")
 
+    # Correlation only, not an idempotency key. The transport reuses these
+    # operation headers on its existing auth refresh retry; new creates do not.
+    headers = {_APPLICATION_ATTEMPT_HEADER: str(uuid4())}
     try:
         if wait_for_auth:
             callback = start_pkce_callback()
             _inject_pkce_authorize_params(body, callback)
 
         if dry_run:
-            _render_dry_run(env, body, ctx.obj["format"], ctx.obj["config_format"])
+            _render_dry_run(
+                env, body, ctx.obj["format"], ctx.obj["config_format"], headers
+            )
             return
 
         client = RampClient(env, access_token=_application_create_access_token(env))
-        response = client.post(_APPLICATIONS_API_PATH, json.dumps(body).encode())
+        response = client.post(
+            _APPLICATIONS_API_PATH, json.dumps(body).encode(), headers=headers
+        )
         invite_link = _extract_application_invite_link(response)
         if not callback:
             _render_success_message(ctx.obj["format"], ctx.obj["config_format"])

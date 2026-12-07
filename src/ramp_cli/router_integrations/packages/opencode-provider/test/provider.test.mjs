@@ -74,7 +74,7 @@ describe("discoverRouterModels", () => {
       ),
     )
 
-    const discovered = await discoverRouterModels({
+    const { models: discovered } = await discoverRouterModels({
       baseURL: "http://localhost:8002",
       apiKey: "test-secret",
       rampCliVersion: "0.2.38",
@@ -104,6 +104,26 @@ describe("discoverRouterModels", () => {
       "X-Gateway-Ramp-Cli-Version": "0.2.38",
       "X-Gateway-Model-View": "compact",
     })
+  })
+
+  it("returns Router's context-window caps marker verbatim, and none when absent", async () => {
+    const listing = (headers) =>
+      mock.fn(async () =>
+        new Response(
+          JSON.stringify({ data: [{ id: "model-a", router: routerMetadata("model-a") }] }),
+          { status: 200, headers },
+        ),
+      )
+    const input = { baseURL: "http://localhost:8002", apiKey: "test-secret" }
+
+    const marked = await discoverRouterModels({
+      ...input,
+      fetch: listing({ "X-Router-Context-Window-Caps": "capped" }),
+    })
+    assert.equal(marked.contextWindowCaps, "capped")
+    // An older Router sends no marker, so there is nothing to echo.
+    const unmarked = await discoverRouterModels({ ...input, fetch: listing({}) })
+    assert.equal("contextWindowCaps" in unmarked, false)
   })
 
   it("does not include credentials or response bodies in errors", async () => {
@@ -143,7 +163,7 @@ describe("discoverRouterModels", () => {
       ),
     )
 
-    const discovered = await discoverRouterModels({
+    const { models: discovered } = await discoverRouterModels({
       baseURL: "http://localhost:8002",
       apiKey: "test-secret",
       fetch: fetcher,
@@ -317,6 +337,28 @@ describe("OpenCode provider plugin", () => {
       "X-Mine": "keep",
       "X-Gateway-Ramp-Cli-Version": "0.2.38",
     })
+  })
+
+  it("echoes the served listing's context-window caps marker, and none without one", async () => {
+    let marker = "uncapped"
+    mock.method(globalThis, "fetch", async () =>
+      new Response(
+        JSON.stringify({ object: "list", data: [{ id: "model-a", router: routerMetadata("model-a") }] }),
+        { status: 200, headers: marker ? { "X-Router-Context-Window-Caps": marker } : {} },
+      ),
+    )
+    const hooks = await plugin.server({}, { apiKey: "inline-secret" })
+
+    const config = {}
+    await hooks.config(config)
+    assert.deepEqual(config.provider["ramp-router"].options.headers, {
+      "X-Router-Context-Window-Caps": "uncapped",
+    })
+
+    marker = undefined
+    const older = {}
+    await hooks.config(older)
+    assert.equal(older.provider["ramp-router"].options.headers, undefined)
   })
 
   it("sends the current user message ID as Router's turn ID", async () => {

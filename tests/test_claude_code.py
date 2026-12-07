@@ -36,7 +36,7 @@ def _router_metadata(identifier):
     }
 
 
-def _mock_models(monkeypatch, models=None):
+def _mock_models(monkeypatch, models=None, caps=None):
     models = models or [{"id": "gpt-5.4", "owned_by": "openai"}]
     # Router describes every model it serves, and the CLI now requires it.
     models = [
@@ -47,8 +47,12 @@ def _mock_models(monkeypatch, models=None):
 
     def get(url, *, headers, timeout):
         seen.append(headers)
+        marked = caps and headers.get("X-Gateway-Client") == "claude-code"
         return httpx.Response(
-            200, json={"data": models}, request=httpx.Request("GET", url)
+            200,
+            json={"data": models},
+            headers={"X-Router-Context-Window-Caps": caps} if marked else {},
+            request=httpx.Request("GET", url),
         )
 
     monkeypatch.setattr(router_module.httpx, "get", get)
@@ -1678,6 +1682,69 @@ def test_discovery_is_enabled_with_the_projection_marker(monkeypatch, tmp_path):
     # The default model has to come from the list Claude Code itself will see,
     # or the id written here is one its picker does not recognize.
     assert any(headers.get("X-Gateway-Client") == "claude-code" for headers in seen)
+
+
+def test_configure_echoes_the_listings_caps_marker(monkeypatch, tmp_path):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    _mock_models(monkeypatch, caps="capped")
+
+    result = CliRunner().invoke(
+        cli, ["--human", "router", "configure", "claude-code", "--api-key", "secret"]
+    )
+
+    assert result.exit_code == 0, result.output
+    env = json.loads((tmp_path / "settings.json").read_text())["env"]
+    assert env["ANTHROPIC_CUSTOM_HEADERS"].splitlines()[-1] == (
+        "X-Router-Context-Window-Caps: capped"
+    )
+
+    # A background refresh moves the header with the listing it writes from.
+    _mock_models(monkeypatch, caps="uncapped")
+    router_module._refresh_claude_code_model(
+        tmp_path / "settings.json",
+        "secret",
+        router_module._fetch_models("secret", claude_code_view=True, model_view="all"),
+        base_url=None,
+        selected_model=None,
+    )
+    env = json.loads((tmp_path / "settings.json").read_text())["env"]
+    assert env["ANTHROPIC_CUSTOM_HEADERS"].splitlines()[-1] == (
+        "X-Router-Context-Window-Caps: uncapped"
+    )
+
+
+def test_caps_marker_follows_refreshes_and_is_restored(tmp_path):
+    path = tmp_path / "settings.json"
+    original = {"env": {"ANTHROPIC_CUSTOM_HEADERS": "X-Unrelated: keep"}}
+    configured, state = claude_code.plan_configuration(
+        original,
+        path,
+        "https://router.example",
+        "secret",
+        "model",
+        context_window_caps="capped",
+    )
+    assert "X-Router-Context-Window-Caps: capped" in (
+        configured["env"]["ANTHROPIC_CUSTOM_HEADERS"].splitlines()
+    )
+
+    refreshed, state = claude_code.plan_context_window_caps_update(
+        configured, path, state, "uncapped"
+    )
+    assert "X-Router-Context-Window-Caps: uncapped" in (
+        refreshed["env"]["ANTHROPIC_CUSTOM_HEADERS"].splitlines()
+    )
+    assert claude_code.plan_restoration(refreshed, path, state) == original
+
+    # A listing without a marker (an older Router) sends no header.
+    unmarked, state = claude_code.plan_context_window_caps_update(
+        refreshed, path, state, None
+    )
+    assert (
+        "X-Router-Context-Window-Caps"
+        not in (unmarked["env"]["ANTHROPIC_CUSTOM_HEADERS"])
+    )
+    assert claude_code.plan_restoration(unmarked, path, state) == original
 
 
 def test_configuration_merges_custom_headers_and_restores_them(tmp_path):

@@ -6719,6 +6719,8 @@ def test_fetch_models_reads_the_router_metadata_extension(monkeypatch):
     class _Response:
         status_code = 200
 
+        headers: dict = {}
+
         def raise_for_status(self):
             return None
 
@@ -13271,6 +13273,8 @@ def test_a_model_router_does_not_describe_is_an_error(monkeypatch):
         class _Response:
             status_code = 200
 
+            headers: dict = {}
+
             def raise_for_status(self):
                 return None
 
@@ -13295,6 +13299,8 @@ def test_a_model_without_token_limits_is_an_error(monkeypatch):
     class _Response:
         status_code = 200
 
+        headers: dict = {}
+
         def raise_for_status(self):
             return None
 
@@ -13314,6 +13320,8 @@ def test_a_model_without_an_id_is_an_error(monkeypatch):
 
     class _Response:
         status_code = 200
+
+        headers: dict = {}
 
         def raise_for_status(self):
             return None
@@ -13348,6 +13356,8 @@ def test_models_that_cannot_serve_responses_are_left_out(
 
     class _Response:
         status_code = 200
+
+        headers: dict = {}
 
         def raise_for_status(self):
             return None

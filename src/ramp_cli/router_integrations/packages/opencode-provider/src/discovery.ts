@@ -53,6 +53,12 @@ export type RouterModel = {
   hidden?: true
 }
 
+export type RouterCatalog = {
+  models: RouterModel[]
+  /** Router's context-window caps marker for this listing, verbatim. */
+  contextWindowCaps?: string
+}
+
 type OpenAIModel = {
   id?: unknown
   owned_by?: unknown
@@ -71,6 +77,8 @@ export const RAMP_CLI_VERSION_HEADER = "X-Gateway-Ramp-Cli-Version"
 /** Tells Router a request is an OpenCode compaction; the only value Router accepts is "compaction". */
 export const REQUEST_CLASS_HEADER = "X-Gateway-Request-Class"
 const MODEL_VIEW_HEADER = "X-Gateway-Model-View"
+/** Router marks whether a listing was capped; echoed on inference as an analysis label. */
+export const CONTEXT_WINDOW_CAPS_HEADER = "X-Router-Context-Window-Caps"
 
 /** The metadata shape this client understands. */
 const SUPPORTED_SCHEMA_VERSION = 1
@@ -251,7 +259,7 @@ export async function discoverRouterModels(input: {
   modelView?: string
   fetch?: typeof globalThis.fetch
   timeoutMs?: number
-}): Promise<RouterModel[]> {
+}): Promise<RouterCatalog> {
   const fetcher = input.fetch ?? globalThis.fetch
   const baseURL = normalizeBaseURL(input.baseURL)
   const response = await fetcher(`${baseURL}/models`, {
@@ -302,7 +310,11 @@ export async function discoverRouterModels(input: {
   if (models.size === 0) {
     throw new Error("Ramp Router model discovery returned no models for this API key")
   }
-  return [...models.values()]
+  const contextWindowCaps = response.headers.get(CONTEXT_WINDOW_CAPS_HEADER)
+  return {
+    models: [...models.values()],
+    ...(contextWindowCaps ? { contextWindowCaps } : {}),
+  }
 }
 
 /**
@@ -311,14 +323,17 @@ export async function discoverRouterModels(input: {
  */
 export async function discoverRouterCatalog(
   input: Parameters<typeof discoverRouterModels>[0] & { keepVisible?: string | string[] },
-): Promise<RouterModel[]> {
+): Promise<RouterCatalog> {
   const { modelView, keepVisible, ...full } = input
-  const [models, shortlist] = await Promise.all([
+  const [catalog, shortlist] = await Promise.all([
     discoverRouterModels(full),
     modelView ? discoverRouterModels({ ...full, modelView }).catch(() => undefined) : undefined,
   ])
-  if (!shortlist) return models
+  if (!shortlist) return catalog
   const kept = Array.isArray(keepVisible) ? keepVisible : [keepVisible]
-  const shown = new Set([...shortlist.map((model) => model.id), ...kept])
-  return models.map((model) => (shown.has(model.id) ? model : { ...model, hidden: true }))
+  const shown = new Set([...shortlist.models.map((model) => model.id), ...kept])
+  return {
+    ...catalog,
+    models: catalog.models.map((model) => (shown.has(model.id) ? model : { ...model, hidden: true })),
+  }
 }

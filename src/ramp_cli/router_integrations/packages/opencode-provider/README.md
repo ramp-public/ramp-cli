@@ -92,6 +92,7 @@ Requests to Router carry these plugin headers:
 | Header | OpenCode v1 | OpenCode v2 |
 | --- | --- | --- |
 | `X-Gateway-Ramp-Cli-Version` | every request, when `rampCliVersion` is set | same |
+| `X-Router-Context-Window-Caps` | every request, copied from the model listing's response header; absent when Router sent none | same |
 | `X-Turn-Id` | the current user message's ID | same |
 | `X-Gateway-Request-Class` | `compaction`, on requests from OpenCode's `compaction` agent | `compaction`, on compaction requests only |
 

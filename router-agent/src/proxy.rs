@@ -153,7 +153,7 @@ impl Chunks {
     }
 }
 
-/// Compression the settings file asks for on request bodies sent to Router.
+/// Compression applied to request bodies sent to Router, per the settings file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Compression {
     Off,
@@ -169,15 +169,19 @@ impl Compression {
     }
 }
 
-/// `"upstream_compression": "zstd"` turns compression on; anything else, or no key, leaves it off.
+/// Compression is on unless `"upstream_compression"` opts out with `"off"` or `false`. No key, null,
+/// or `"zstd"` means zstd. Any other value also turns it off: a value someone wrote but the agent
+/// cannot read, such as a typo or an unsupported codec, is more likely an attempt to change the
+/// default than to keep it.
 fn upstream_compression(settings: Option<&serde_json::Value>) -> Compression {
-    match settings.and_then(|v| v.get("upstream_compression")).and_then(|v| v.as_str()) {
-        Some("zstd") => Compression::Zstd,
-        _ => Compression::Off,
+    match settings.and_then(|v| v.get("upstream_compression")) {
+        None | Some(serde_json::Value::Null) => Compression::Zstd,
+        Some(serde_json::Value::String(s)) if s == "zstd" => Compression::Zstd,
+        Some(_) => Compression::Off,
     }
 }
 
-/// A value that leaves compression off without saying so, such as a typo or an unsupported codec.
+/// A value that turns compression off without saying so, such as a typo or an unsupported codec.
 fn unrecognised_compression(settings: Option<&serde_json::Value>) -> Option<String> {
     match settings?.get("upstream_compression")? {
         serde_json::Value::Null | serde_json::Value::Bool(false) => None,
@@ -428,14 +432,14 @@ impl Server {
 
     /// Tagging and upstream compression, from one read of the settings file per request.
     fn request_settings(&self) -> (bool, Compression) {
-        let Some(p) = &self.settings_path else { return (true, Compression::Off) };
+        let Some(p) = &self.settings_path else { return (true, Compression::Zstd) };
         let v = std::fs::read(p).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
         // With a settings file, fail closed: a retained listener must forward without
         // attribution as soon as tagging is disabled, even on existing connections.
         let tagging = v.as_ref().is_some_and(|v| v.get("enabled").and_then(|v| v.as_bool()) == Some(true));
         if let Some(value) = unrecognised_compression(v.as_ref()) {
             if !self.compression_value_warned.swap(true, Ordering::Relaxed) {
-                eprintln!("ramp-router-agent: upstream_compression {value} is not \"zstd\" or \"off\"; request bodies go uncompressed");
+                eprintln!("ramp-router-agent: upstream_compression {value} is not \"zstd\" or \"off\"; request bodies go uncompressed until it is corrected or removed");
             }
         }
         (tagging, upstream_compression(v.as_ref()))
@@ -1137,13 +1141,16 @@ mod tests {
     }
 
     #[test]
-    fn upstream_compression_is_off_unless_set_to_zstd() {
+    fn upstream_compression_is_zstd_unless_turned_off() {
         let parse = |v: &str| upstream_compression(Some(&serde_json::from_str(v).unwrap()));
-        assert_eq!(upstream_compression(None), Compression::Off);
-        for off in [r#"{"enabled":true}"#, r#"{"upstream_compression":"off"}"#, r#"{"upstream_compression":"gzip"}"#, r#"{"upstream_compression":true}"#, r#"{"upstream_compression":"ZSTD"}"#] {
+        // An unreadable settings file says nothing, so the default applies.
+        assert_eq!(upstream_compression(None), Compression::Zstd);
+        for on in [r#"{}"#, r#"{"enabled":true}"#, r#"{"upstream_compression":null}"#, r#"{"upstream_compression":"zstd"}"#] {
+            assert_eq!(parse(on), Compression::Zstd, "{on}");
+        }
+        for off in [r#"{"upstream_compression":"off"}"#, r#"{"upstream_compression":false}"#, r#"{"upstream_compression":"gzip"}"#, r#"{"upstream_compression":true}"#, r#"{"upstream_compression":"ZSTD"}"#, r#"{"upstream_compression":""}"#] {
             assert_eq!(parse(off), Compression::Off, "{off}");
         }
-        assert_eq!(parse(r#"{"upstream_compression":"zstd"}"#), Compression::Zstd);
         let unrecognised = |v: &str| unrecognised_compression(Some(&serde_json::from_str(v).unwrap()));
         for quiet in [r#"{}"#, r#"{"upstream_compression":"zstd"}"#, r#"{"upstream_compression":"off"}"#, r#"{"upstream_compression":null}"#, r#"{"upstream_compression":false}"#] {
             assert_eq!(unrecognised(quiet), None, "{quiet}");
@@ -1153,14 +1160,40 @@ mod tests {
 
         let path = std::env::temp_dir().join(format!("rrh-compression-{}.json", std::process::id()));
         let server = Server::new(0, None, Some(path.clone()), "test".into(), None);
-        assert_eq!(server.request_settings(), (false, Compression::Off));
-        std::fs::write(&path, br#"{"enabled":true,"upstream_compression":"zstd"}"#).unwrap();
+        assert_eq!(server.request_settings(), (false, Compression::Zstd));
+        std::fs::write(&path, br#"{"enabled":true}"#).unwrap();
         assert_eq!(server.request_settings(), (true, Compression::Zstd));
+        std::fs::write(&path, br#"{"enabled":true,"upstream_compression":"off"}"#).unwrap();
+        assert_eq!(server.request_settings(), (true, Compression::Off));
         std::fs::write(&path, br#"{"enabled":false,"upstream_compression":"zstd"}"#).unwrap();
         assert_eq!(server.request_settings(), (false, Compression::Zstd));
         std::fs::remove_file(path).unwrap();
-        // Without a settings file (tests, ad hoc runs) tagging stays on and compression off.
-        assert_eq!(Server::new(0, None, None, "test".into(), None).request_settings(), (true, Compression::Off));
+        // Without a settings path (tests, ad hoc runs) tagging stays on and compression follows the default.
+        assert_eq!(Server::new(0, None, None, "test".into(), None).request_settings(), (true, Compression::Zstd));
+    }
+
+    #[test]
+    fn only_an_unrecognised_compression_value_sets_the_warned_flag() {
+        let path = std::env::temp_dir().join(format!("rrh-compression-warn-{}.json", std::process::id()));
+        let server = Server::new(0, None, Some(path.clone()), "test".into(), None);
+        for (settings, compression) in [
+            (r#"{"enabled":true}"#, Compression::Zstd),
+            (r#"{"enabled":true,"upstream_compression":null}"#, Compression::Zstd),
+            (r#"{"enabled":true,"upstream_compression":"zstd"}"#, Compression::Zstd),
+            (r#"{"enabled":true,"upstream_compression":"off"}"#, Compression::Off),
+            (r#"{"enabled":true,"upstream_compression":false}"#, Compression::Off),
+        ] {
+            std::fs::write(&path, settings).unwrap();
+            assert_eq!(server.request_settings().1, compression, "{settings}");
+            assert!(!server.compression_value_warned.load(Ordering::Relaxed), "{settings}");
+        }
+        std::fs::write(&path, br#"{"enabled":true,"upstream_compression":"gzip"}"#).unwrap();
+        assert_eq!(server.request_settings().1, Compression::Off);
+        assert!(server.compression_value_warned.load(Ordering::Relaxed));
+        // A later bad value keeps compression off too.
+        std::fs::write(&path, br#"{"enabled":true,"upstream_compression":"zsdt"}"#).unwrap();
+        assert_eq!(server.request_settings().1, Compression::Off);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -1416,7 +1416,7 @@ def _declared_cursor_param(tool: ToolDef) -> str | None:
     return None
 
 
-_PAGINATION_KEYS = ("next_page_cursor", "page_cursor", "cursor", "next")
+_PAGINATION_KEYS = ("next_page_cursor", "next_cursor", "page_cursor", "cursor", "next")
 
 
 def _extract_pagination(

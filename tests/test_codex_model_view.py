@@ -191,7 +191,13 @@ def model_server(monkeypatch):
         view = headers.get("X-Gateway-Model-View")
         requests.append(client or view)
         if client == "codex":
-            return httpx.Response(200, json=copy.deepcopy(catalog), request=request)
+            caps = state.get("caps")
+            return httpx.Response(
+                200,
+                json=copy.deepcopy(catalog),
+                headers={"X-Router-Context-Window-Caps": caps} if caps else {},
+                request=request,
+            )
         if view == "compact" or (client == "claude-code" and view != "all"):
             if state["fail_compact"]:
                 return httpx.Response(503, request=request)
@@ -477,6 +483,40 @@ def test_background_compact_discovery_failure_preserves_all_files(
         )
 
     assert {path: path.read_bytes() for path in paths} == before
+
+
+def _codex_router_headers(home):
+    config = tomllib.loads((home / "config.toml").read_text())
+    return config["model_providers"]["ramp-router"]["http_headers"]
+
+
+def test_codex_echoes_the_catalogs_caps_marker(tmp_path, model_server):
+    _, _, state = model_server
+    home = tmp_path / "codex"
+    state["caps"] = "capped"
+    _configure(CliRunner())
+    assert _codex_router_headers(home)["X-Router-Context-Window-Caps"] == "capped"
+
+    # A background refresh rewrites the header with the catalog it writes.
+    for caps, expected in (("uncapped", "uncapped"), (None, None)):
+        state["caps"] = caps
+        router._refresh_codex_models(
+            home / "config.toml",
+            "test-key",
+            router._fetch_models("test-key"),
+            base_url=None,
+            selected_model=None,
+        )
+        headers = _codex_router_headers(home)
+        assert headers.get("X-Router-Context-Window-Caps") == expected
+        assert headers["X-Gateway-Client"] == "codex"
+
+
+def test_codex_sends_no_caps_header_for_an_older_router(tmp_path, model_server):
+    _configure(CliRunner())
+    assert "X-Router-Context-Window-Caps" not in _codex_router_headers(
+        tmp_path / "codex"
+    )
 
 
 @pytest.mark.parametrize("clients", [[], ["claude-code"], ["codex", "claude-code"]])
