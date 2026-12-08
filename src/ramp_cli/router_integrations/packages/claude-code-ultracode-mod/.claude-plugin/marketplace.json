@@ -1,0 +1,14 @@
+{
+  "name": "ramp-router-ultracode",
+  "description": "Session-only Ultracode toggle for Ramp Router workloads in Claude Code.",
+  "owner": {
+    "name": "Ramp"
+  },
+  "plugins": [
+    {
+      "name": "router-ultracode",
+      "source": "./",
+      "description": "Automatically enables session-only Ultracode when an Ultracode-enabled Router workload is selected."
+    }
+  ]
+}

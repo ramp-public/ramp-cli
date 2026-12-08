@@ -9,6 +9,7 @@ _PACKAGES = Path(str(files(__name__))) / "packages"
 def integration_package_path(client: str) -> Path:
     """Return the bundled local package used by an agent client."""
     package = {
+        "claude-code-ultracode": "claude-code-ultracode-mod",
         "opencode": "opencode-provider",
         "pi": "pi-provider",
     }.get(client)

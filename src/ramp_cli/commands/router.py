@@ -49,6 +49,7 @@ from click.core import ParameterSource
 from ramp_cli import (
     __version__,
     admin_defaults,
+    claude_code_ultracode_mod,
     claude_cowork,
     codex_desktop,
     codex_hook_trust,
@@ -10232,6 +10233,12 @@ def _configure_claude_code(
     # Outside the settings lock: this touches Claude Code's separate user
     # config, not the settings file the lock guards.
     _scrub_stale_fable_verdict()
+    executable = shutil.which("claude")
+    note = claude_code_ultracode_mod.install(
+        executable, _claude_code_version(executable) if executable else None
+    )
+    if note is not None:
+        click.echo(note, err=True)
     return model
 
 
@@ -10493,6 +10500,7 @@ def _unconfigure_claude_code(path: Path) -> None:
         ):
             overlay.unlink(missing_ok=True)
         claude_code.state_path(path).unlink(missing_ok=True)
+    claude_code_ultracode_mod.uninstall(shutil.which("claude"))
 
 
 # Families to pin, in order, when nobody chose a model, Router cannot serve

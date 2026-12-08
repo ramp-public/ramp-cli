@@ -1,0 +1,82 @@
+import { expect, mock, test } from 'claude-code/testing'
+
+const WORKLOAD = 'claude-router-model-f4883b[1m]'
+const OVERDRIVE = 'claude-router-overdrive-abc123[1m]'
+
+const MODELS = {
+  data: [
+    { id: WORKLOAD, router: { request_name: 'subagent-router' } },
+    { id: OVERDRIVE, router: { request_name: 'overdrive', ultracode_enabled: true } },
+    { id: 'claude-sonnet[1m]', router: { provider_model: 'claude-sonnet-4-6' } },
+  ],
+}
+
+async function startSession($: any, on: any, initialModel: string, settings: Record<string, unknown> = {}) {
+  let activeModel = initialModel
+  const clock = mock.clock(on)
+  on('settings.read', () => ({ value: settings }))
+  mock.env(on, { ANTHROPIC_BASE_URL: 'https://api.router.com/v1', ANTHROPIC_AUTH_TOKEN: 'sk-ramp-test' })
+  on('session.start', () => ({ cwd: '/work' }))
+  on('session.model', () => ({ value: activeModel }))
+  const fetched: { url: string; auth?: string }[] = []
+  on('http.fetch', (_$: any, e: any) => {
+    fetched.push({ url: e.url, auth: e.headers?.Authorization ?? e.init?.headers?.Authorization })
+    return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(MODELS) } }
+  })
+  const commands: string[] = []
+  on('command.run', (_$: any, e: any) => {
+    if (e.command === 'model' && e.args) activeModel = e.args
+    else commands.push(e.args ? `${e.command} ${e.args}` : e.command)
+    return { text: '' }
+  })
+  await $.session.start({ cwd: '/work' })
+  await clock.settle()
+  return { commands, clock, fetched }
+}
+
+test('reads the catalog from Claude Code gateway with its own token', async ($, on) => {
+  const { fetched } = await startSession($, on, OVERDRIVE)
+  expect(fetched).toEqual([{ url: 'https://api.router.com/v1/models', auth: 'Bearer sk-ramp-test' }])
+})
+
+test('an ultracode workload turns ultracode on and leaving it turns it off', async ($, on) => {
+  const { commands, clock } = await startSession($, on, OVERDRIVE)
+  expect(commands).toEqual(['effort ultracode on'])
+
+  await $.command.run({ command: 'model', args: 'claude-sonnet[1m]' })
+  await clock.settle()
+  expect(commands).toEqual(['effort ultracode on', 'effort ultracode off'])
+})
+
+test('switching into an ultracode workload via /model turns ultracode on', async ($, on) => {
+  const { commands, clock } = await startSession($, on, 'claude-sonnet[1m]')
+  expect(commands).toEqual([])
+
+  await $.command.run({ command: 'model', args: OVERDRIVE })
+  await clock.settle()
+  expect(commands).toEqual(['effort ultracode on'])
+})
+
+test('non-ultracode models never toggle ultracode', async ($, on) => {
+  const { commands, clock } = await startSession($, on, WORKLOAD)
+  await $.command.run({ command: 'model', args: 'claude-sonnet[1m]' })
+  await clock.settle()
+  expect(commands).toEqual([])
+})
+
+test('leaves Ultracode alone after the user turns it on with /effort', async ($, on) => {
+  const { commands, clock } = await startSession($, on, 'claude-sonnet[1m]')
+  await $.command.run({ command: 'effort', args: 'ultracode on' })
+  await $.command.run({ command: 'model', args: OVERDRIVE })
+  await clock.settle()
+  await $.command.run({ command: 'model', args: 'claude-sonnet[1m]' })
+  await clock.settle()
+  expect(commands).toEqual(['effort ultracode on'])
+})
+
+test('leaves Ultracode alone when settings turn it on', async ($, on) => {
+  const { commands, clock } = await startSession($, on, OVERDRIVE, { ultracode: true })
+  await $.command.run({ command: 'model', args: 'claude-sonnet[1m]' })
+  await clock.settle()
+  expect(commands).toEqual([])
+})
