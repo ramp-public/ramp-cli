@@ -1,10 +1,11 @@
 """Router's Cursor view: the model names Cursor setup writes.
 
-Router computes every Cursor name (``ramp-opus-5-5``, ``ramp-gpt-6-1-sol``,
-``ramp-opus-5-5-xhigh``) and serves them from ``GET /v1/models`` with
-``X-Gateway-Client: cursor``; setup copies the ids and never forms one.
-The choice saved for later runs is which list (Router's recommended list or
-every model) and whether the effort variants come too.
+Router computes every Cursor name (``ramp-claude-opus-5-5``,
+``ramp-gpt-6-1-sol``, ``ramp-claude-opus-5-5-xhigh``) and serves them from
+``GET /v1/models`` with ``X-Gateway-Client: cursor``; setup copies the ids and
+never forms one. The choice saved for later runs is which list (Router's
+recommended list or every model) and which effort variants come too: none,
+Router's recommended ones, or the chosen levels.
 
 This module holds the choice, reads the view, and reads what an older
 setup left behind; the prompts and output live with the commands in
@@ -23,8 +24,18 @@ from ramp_cli.config.settings import config_dir
 GATEWAY_CLIENT = "cursor"
 VIEW_COMPACT = "compact"
 VIEW_ALL = "all"
+RECOMMENDED = "recommended"
+# Kept as another name for "recommended", so scripts from before still run.
 EFFORTS_ON = "on"
 EFFORTS_OFF = "off"
+EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+# The levels of Router's recommended variants, above each model's default.
+RECOMMENDED_LEVELS = ("high", "xhigh")
+# Asks Router's Cursor view for a variant at every level each model serves
+# exactly, not only the recommended ones. Sent only for chosen levels; a
+# Router that predates it ignores it.
+EFFORTS_HEADER = "X-Gateway-Cursor-Efforts"
+EFFORTS_HEADER_ALL = "all"
 # Where ramp-cli 0.2.108 kept the effort-variant aliases it created.
 LEGACY_VARIANTS_FILENAME = "router-cursor-variants.json"
 
@@ -32,13 +43,36 @@ LEGACY_VARIANTS_FILENAME = "router-cursor-variants.json"
 @dataclass(frozen=True)
 class ModelScope:
     """Which models Cursor lists: Router's recommended list or all, and
-    whether each model's effort variants come with it."""
+    which effort variants come with them."""
 
     view: str = VIEW_ALL
     efforts: bool = False
+    # The levels each model Router recommends effort names for gets; None
+    # for Router's recommended variants, as choosing high and xhigh (its
+    # levels) counts.
+    effort_levels: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        levels = self.effort_levels
+        if levels is not None:
+            levels = tuple(level for level in EFFORT_LEVELS if level in levels)
+            if not levels:
+                object.__setattr__(self, "efforts", False)
+        if not self.efforts or levels == RECOMMENDED_LEVELS:
+            levels = None
+        object.__setattr__(self, "effort_levels", levels)
+
+    @property
+    def needs_every_level(self) -> bool:
+        """Whether Router must list every level, not only its recommended."""
+        return self.effort_levels is not None
 
     def to_json(self) -> dict:
-        return {"view": self.view, "efforts": self.efforts}
+        # Router's recommended variants keep the format older releases read.
+        saved: dict = {"view": self.view, "efforts": self.efforts}
+        if self.effort_levels is not None:
+            saved["effort_levels"] = list(self.effort_levels)
+        return saved
 
     @classmethod
     def from_json(cls, raw: object) -> ModelScope | None:
@@ -47,7 +81,17 @@ class ModelScope:
             VIEW_ALL,
         ):
             return None
-        return cls(view=raw["view"], efforts=raw.get("efforts") is True)
+        levels = raw.get("effort_levels")
+        known = (
+            tuple(level for level in levels if level in EFFORT_LEVELS)
+            if isinstance(levels, list)
+            else ()
+        )
+        return cls(
+            view=raw["view"],
+            efforts=raw.get("efforts") is True,
+            effort_levels=known or None,
+        )
 
     def describe(self) -> str:
         if self.view == VIEW_COMPACT:
@@ -68,6 +112,10 @@ class CursorModel:
     variant_of: str = ""
     recommended: bool = False
     display_name: str = ""
+    # Router marks the variants it recommends only when asked for every
+    # level (EFFORTS_HEADER); a Router that predates the mark lists only
+    # those.
+    recommended_effort: bool = False
 
     @property
     def is_variant(self) -> bool:
@@ -102,6 +150,7 @@ def parse_view(payload: object) -> list[CursorModel] | None:
                 variant_of=_text(meta.get("variant_of")),
                 recommended=meta.get("recommended") is True,
                 display_name=_text(router.get("display_name")),
+                recommended_effort=meta.get("recommended_effort") is True,
             )
         )
     return models
@@ -111,14 +160,65 @@ def _text(value: object) -> str:
     return value if isinstance(value, str) else ""
 
 
-def names(models: Iterable[CursorModel], efforts: bool) -> list[str]:
+def parse_levels(value: str) -> str | tuple[str, ...]:
+    """``--cursor-efforts``: ``recommended`` (or ``on``), ``off``, or
+    comma-separated levels, in Router's order. Raises ValueError naming the
+    valid values."""
+    text = value.strip().lower()
+    if text in (RECOMMENDED, EFFORTS_ON):
+        return RECOMMENDED
+    if text == EFFORTS_OFF:
+        return EFFORTS_OFF
+    if text == "none":
+        # A level, but on its own it reads as "no effort names".
+        raise ValueError(
+            "'none' is the effort level that turns reasoning off; did you mean "
+            f"{EFFORTS_OFF!r}? List 'none' with other levels, such as none,high, "
+            "to get names at it."
+        )
+    picked = [part.strip() for part in text.split(",") if part.strip()]
+    unknown = [level for level in picked if level not in EFFORT_LEVELS]
+    if unknown or not picked:
+        problem = (
+            "unknown effort level " + ", ".join(repr(level) for level in unknown)
+            if unknown
+            else "no effort level given"
+        )
+        raise ValueError(
+            f"{problem}. Use {RECOMMENDED}, {EFFORTS_OFF}, or comma-separated "
+            f"levels from: {', '.join(EFFORT_LEVELS)}."
+        )
+    return tuple(level for level in EFFORT_LEVELS if level in picked)
+
+
+def _listed_variants(rows: list[CursorModel], scope: ModelScope) -> set[str]:
+    """The variant ids ``scope`` lists: none, every one Router lists without
+    the opt-in (its recommended ones), or the chosen levels of each model
+    Router recommends a variant of."""
+    variants = [model for model in rows if model.is_variant] if scope.efforts else []
+    if scope.effort_levels is None:
+        return {model.id for model in variants}
+    # With none marked, Router ignored the opt-in (it predates it) and lists
+    # only its recommended variants, all on models on its recommended list.
+    owners = {model.variant_of for model in variants if model.recommended_effort} or {
+        model.variant_of for model in variants if model.recommended
+    }
+    return {
+        model.id
+        for model in variants
+        if model.variant_of in owners and model.reasoning_effort in scope.effort_levels
+    }
+
+
+def names(models: Iterable[CursorModel], scope: ModelScope) -> list[str]:
     """The names Cursor lists, in Router's order, each variant right after
-    its model; variants only when ``efforts`` is on."""
+    its model; only the variants ``scope`` picks."""
     rows = list(models)
     bases = [model for model in rows if not model.is_variant]
+    listed_variants = _listed_variants(rows, scope)
     variants: dict[str, list[str]] = {}
     for model in rows:
-        if model.is_variant and efforts:
+        if model.id in listed_variants:
             variants.setdefault(model.variant_of, []).append(model.id)
     listed: list[str] = []
     for model in bases:

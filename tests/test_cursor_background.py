@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from dataclasses import replace as dataclass_replace
 
 import pytest
 from click.testing import CliRunner
@@ -436,3 +437,35 @@ def test_a_revoked_cursor_key_does_not_loop_with_another_healthy_connection(
     router_module._write_agent_manifest([cursor_conn, other])
     manifest = json.loads(schedule.manifest_path().read_text())
     assert manifest["due_at"] > now + 3600
+
+
+def test_a_refresh_keeps_chosen_levels_with_the_opt_in(cursor_setup, monkeypatch):
+    cursor.configure(
+        KEY,
+        BASE_URL,
+        ["ramp-opus-5-5"],
+        encrypt=lambda key, prompt=True: CIPHERTEXT,
+        model_scope={"view": "all", "efforts": True, "effort_levels": ["low"]},
+    )
+    asked = []
+
+    def fetch(api_key, **kwargs):
+        asked.append(kwargs.get("every_level"))
+        return [
+            _cursor_model("ramp-opus-5-5", "claude-opus-5-5"),
+            _cursor_model(
+                "ramp-opus-5-5-low", variant_of="ramp-opus-5-5", effort="low"
+            ),
+            dataclass_replace(
+                _cursor_model(
+                    "ramp-opus-5-5-xhigh", variant_of="ramp-opus-5-5", effort="xhigh"
+                ),
+                recommended_effort=True,
+            ),
+        ]
+
+    monkeypatch.setattr(router_module, "_fetch_cursor_models", fetch)
+    router_module._refresh_cursor_models()
+    assert asked == [True]
+    assert _added() == ["mine", "ramp-opus-5-5", "ramp-opus-5-5-low"]
+    assert cursor.saved_model_scope()["effort_levels"] == ["low"]

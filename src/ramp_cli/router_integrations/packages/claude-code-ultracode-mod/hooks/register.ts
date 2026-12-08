@@ -1,5 +1,7 @@
 import type { EngineInterface, Register } from 'claude-code'
 
+const GATEWAY_CLIENTS = ['claude-code', 'claude-cowork'] as const
+
 let ultracodeModels = new Set<string>()
 // True only while this mod has turned Ultracode on.
 let applied = false
@@ -9,19 +11,31 @@ let runningOwnEffort = false
 
 const baseId = (id: string) => id.replace(/\[[^\]]+\]$/, '')
 
-// Same URL, token, and view that Claude Code's gateway model discovery uses.
+// Same URL, token, and views that Claude Code CLI and Desktop model discovery use.
 async function loadCatalog($: EngineInterface) {
   const base = (await $.env.get('ANTHROPIC_BASE_URL'))?.replace(/\/+$/, '').replace(/\/v1$/, '')
   const key = await $.env.get('ANTHROPIC_AUTH_TOKEN')
   if (!base || !key) return
-  try {
-    const res = await $.http.fetch(`${base}/v1/models`, {
-      headers: { Authorization: `Bearer ${key}`, 'X-Gateway-Client': 'claude-code' },
-    })
-    if (!res.ok) return
-    const models: any[] = JSON.parse(res.text).data ?? []
-    ultracodeModels = new Set(models.filter((m) => m?.router?.ultracode_enabled === true).map((m) => baseId(m.id)))
-  } catch {}
+  const next = new Set<string>()
+  await Promise.all(
+    GATEWAY_CLIENTS.map(async (client) => {
+      try {
+        const res = await $.http.fetch(`${base}/v1/models`, {
+          headers: { Authorization: `Bearer ${key}`, 'X-Gateway-Client': client },
+        })
+        if (!res.ok) return
+        const models: any[] = JSON.parse(res.text).data ?? []
+        for (const m of models) {
+          if (m?.router?.ultracode_enabled !== true) continue
+          if (typeof m.id === 'string') next.add(baseId(m.id))
+          if (typeof m.router.request_name === 'string' && m.router.request_name) {
+            next.add(m.router.request_name)
+          }
+        }
+      } catch {}
+    }),
+  )
+  ultracodeModels = next
 }
 
 async function reconcile($: EngineInterface) {

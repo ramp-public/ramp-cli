@@ -343,3 +343,226 @@ def test_an_upgrade_names_the_variants_router_no_longer_offers(served):
     result = _configure("--cursor-efforts", "off")
     assert result["effort_variants_removed"] == ["ramp-gpt-6.1-sol-high"]
     assert "effort_variants_removed" not in _configure()
+
+
+# === Effort names: none, Router's recommended ones, or chosen levels ===
+
+
+def _row(identifier, base, effort=None, of=None, marked=False, recommended=True):
+    meta = {
+        "base_model": base,
+        "reasoning_effort": effort,
+        "variant_of": of,
+        "recommended": recommended,
+    }
+    if marked:
+        # As Router sends it: only when true, and only with the opt-in.
+        meta["recommended_effort"] = True
+    return {"id": identifier, "router": {"cursor": meta}}
+
+
+_OPT_IN_ROWS = [
+    _row("ramp-claude-opus-5-5", "claude-opus-5-5"),
+    _row("ramp-claude-opus-5-5-low", "claude-opus-5-5", "low", "ramp-claude-opus-5-5"),
+    _row(
+        "ramp-claude-opus-5-5-xhigh",
+        "claude-opus-5-5",
+        "xhigh",
+        "ramp-claude-opus-5-5",
+        marked=True,
+    ),
+    _row("ramp-gpt-6-1-sol", "gpt-6.1-sol"),
+    _row("ramp-gpt-6-1-sol-low", "gpt-6.1-sol", "low", "ramp-gpt-6-1-sol"),
+    _row("ramp-gpt-6-1-sol-high", "gpt-6.1-sol", "high", "ramp-gpt-6-1-sol", True),
+    # Router recommends no variant of Terra: it gets none at any level.
+    _row("ramp-gpt-6-1-terra", "gpt-6.1-terra", recommended=False),
+    _row(
+        "ramp-gpt-6-1-terra-low",
+        "gpt-6.1-terra",
+        "low",
+        "ramp-gpt-6-1-terra",
+        recommended=False,
+    ),
+]
+# Today's Router, or one ignoring the opt-in: its recommended variants alone,
+# unmarked.
+_DEFAULT_ROWS = [
+    _row(r["id"], c["base_model"], c["reasoning_effort"], c["variant_of"])
+    for r in _OPT_IN_ROWS
+    for c in [r["router"]["cursor"]]
+    if not c["variant_of"] or c.get("recommended_effort")
+    if c["recommended"]
+]
+_BASES = ["ramp-claude-opus-5-5", "ramp-gpt-6-1-sol", "ramp-gpt-6-1-terra"]
+
+
+def _efforts_view(headers):
+    every = (headers or {}).get(cursor_models.EFFORTS_HEADER) == "all"
+    rows = _OPT_IN_ROWS if every else _DEFAULT_ROWS
+    return {"data": rows}
+
+
+@pytest.mark.parametrize(
+    ("rows", "levels", "variants"),
+    [
+        (_DEFAULT_ROWS, "off", []),
+        (
+            _DEFAULT_ROWS,
+            "recommended",
+            ["ramp-claude-opus-5-5-xhigh", "ramp-gpt-6-1-sol-high"],
+        ),
+        # Below-default levels for each model Router recommends a variant of.
+        (
+            _OPT_IN_ROWS,
+            ("low",),
+            ["ramp-claude-opus-5-5-low", "ramp-gpt-6-1-sol-low"],
+        ),
+        # Today's Router marks none: every variant it lists is recommended.
+        (_DEFAULT_ROWS, ("xhigh", "max"), ["ramp-claude-opus-5-5-xhigh"]),
+    ],
+)
+def test_effort_names_follow_the_chosen_levels(rows, levels, variants):
+    scope = cursor_models.ModelScope(
+        efforts=levels != "off",
+        effort_levels=levels if isinstance(levels, tuple) else None,
+    )
+    names = cursor_models.names(cursor_models.parse_view({"data": rows}), scope)
+    assert [name for name in names if name not in _BASES] == variants
+
+
+@pytest.mark.parametrize(
+    ("flag", "variants", "saved"),
+    [
+        # "on" is "recommended": no opt-in, saved as older releases read it.
+        ("on", ["ramp-claude-opus-5-5-xhigh", "ramp-gpt-6-1-sol-high"], {}),
+        (
+            "LOW",
+            ["ramp-claude-opus-5-5-low", "ramp-gpt-6-1-sol-low"],
+            {"effort_levels": ["low"]},
+        ),
+    ],
+)
+def test_effort_flags_ask_for_every_level_only_for_chosen_levels(
+    served, flag, variants, saved
+):
+    served.view = _efforts_view
+    db = _fresh_cursor()
+    result = _configure("--cursor-models", "all", "--cursor-efforts", flag)
+    added, _enabled = _lists(db)
+    assert [name for name in added if name not in _BASES] == variants
+    (request,) = [r for r in served.requests if r["url"].endswith("/models")]
+    assert (cursor_models.EFFORTS_HEADER in request) == bool(saved)
+    assert cursor.saved_model_scope() == {"view": "all", "efforts": True, **saved}
+    assert result["model_scope"] == cursor.saved_model_scope()
+
+
+@pytest.mark.parametrize(
+    ("flag", "message"),
+    [
+        ("high,ultra", "none, minimal, low, medium, high, xhigh, max"),
+        # "none" alone reads as no effort names, which "off" is.
+        ("none", "did you mean 'off'?"),
+    ],
+)
+def test_bad_effort_flags_stop_before_cursor_is_written(served, flag, message):
+    served.view = _efforts_view
+    db = _fresh_cursor(userAddedModels=["mine"])
+    before = _rows(db)
+    result = CliRunner().invoke(
+        cli,
+        [
+            "--human",
+            "router",
+            "configure",
+            "cursor",
+            "--api-key",
+            "k",
+            "--cursor-efforts",
+            flag,
+        ],
+    )
+    assert result.exit_code == 2
+    assert message in " ".join(result.output.split())
+    assert _rows(db) == before
+
+
+def test_saved_scopes_read_old_and_chosen_levels():
+    # As older releases saved it: the efforts switch alone.
+    for efforts in (True, False):
+        assert cursor_models.ModelScope.from_json(
+            {"view": "all", "efforts": efforts}
+        ) == cursor_models.ModelScope(view="all", efforts=efforts)
+    chosen = cursor_models.ModelScope(efforts=True, effort_levels=("xhigh", "low"))
+    assert chosen.to_json() == {
+        "view": "all",
+        "efforts": True,
+        "effort_levels": ["low", "xhigh"],
+    }
+    assert cursor_models.ModelScope.from_json(chosen.to_json()) == chosen
+
+
+_REAL_PICK_SCOPE = router_module._pick_cursor_model_scope
+
+
+def _answer(value):
+    return type("Question", (), {"ask": lambda self: value})()
+
+
+@pytest.mark.parametrize(
+    ("saved", "current"),
+    [
+        (cursor_models.ModelScope(view="all"), "No (current)"),
+        (
+            cursor_models.ModelScope(view="all", efforts=True),
+            "Yes, at high and xhigh (current)",
+        ),
+        (
+            cursor_models.ModelScope(
+                view="all", efforts=True, effort_levels=("low", "high")
+            ),
+            "Yes, at low and high (current)",
+        ),
+    ],
+)
+def test_one_enter_keeps_the_saved_effort_choice(monkeypatch, saved, current):
+    defaults = []
+
+    def select(message, choices, default=None, **_kwargs):
+        defaults.append(next(c.title for c in choices if c.value == default))
+        return _answer(default)
+
+    monkeypatch.setattr(router_module.questionary, "select", select)
+    monkeypatch.setattr(
+        router_module.questionary,
+        "checkbox",
+        lambda *a, **k: pytest.fail("asked for levels"),
+    )
+    assert _REAL_PICK_SCOPE(saved) == saved
+    assert defaults[1] == current
+
+
+@pytest.mark.parametrize("cancelled", ["efforts", "levels"])
+def test_cancelling_an_effort_question_leaves_cursor_untouched(
+    served, monkeypatch, cancelled
+):
+    served.view = _efforts_view
+    db = _fresh_cursor(userAddedModels=["mine"])
+    before = _rows(db)
+    monkeypatch.setattr(router_module, "_pick_cursor_model_scope", _REAL_PICK_SCOPE)
+    monkeypatch.setattr(router_module, "_can_prompt", lambda *a: True)
+
+    def select(message, choices, default=None, **_kwargs):
+        if message.startswith("Which models"):
+            return _answer(default)
+        return _answer(None if cancelled == "efforts" else "choose")
+
+    monkeypatch.setattr(router_module.questionary, "select", select)
+    monkeypatch.setattr(
+        router_module.questionary, "checkbox", lambda *a, **k: _answer(None)
+    )
+    result = CliRunner().invoke(
+        cli, ["--human", "router", "configure", "cursor", "--api-key", "k"]
+    )
+    assert result.exit_code != 0 and "Aborted" in result.output
+    assert _rows(db) == before and not cursor.has_receipt()
+    assert not served.requests

@@ -1643,8 +1643,8 @@ class _CursorOptions:
     """The Cursor model-list flags, as typed."""
 
     models_view: str | None = None
-    # "on" or "off" from --cursor-efforts.
-    efforts: str | None = None
+    # --cursor-efforts: "recommended", "off", or the levels named.
+    efforts: str | tuple[str, ...] | None = None
     # A retired effort-variant flag was passed; it changes nothing.
     retired_flag: str | None = None
 
@@ -1654,7 +1654,7 @@ class _CursorOptions:
 
 _RETIRED_VARIANT_FLAG_NOTE = (
     "{flag} no longer does anything: Router lists Cursor's effort variants "
-    "itself. Use --cursor-efforts on|off to include them or not."
+    "itself. Use --cursor-efforts recommended|off|<levels> to choose them."
 )
 
 
@@ -1665,6 +1665,14 @@ def _cursor_options(
     no_effort_variants: bool = False,
 ) -> _CursorOptions:
     """Check the flags' shapes before any browser or network work."""
+    try:
+        efforts = (
+            cursor_models.parse_levels(cursor_efforts)
+            if cursor_efforts is not None
+            else None
+        )
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="'--cursor-efforts'") from None
     retired = (
         "--effort-variants"
         if effort_variants
@@ -1674,7 +1682,7 @@ def _cursor_options(
     )
     return _CursorOptions(
         models_view=cursor_models_view.lower() if cursor_models_view else None,
-        efforts=cursor_efforts.lower() if cursor_efforts else None,
+        efforts=efforts,
         retired_flag=retired,
     )
 
@@ -1698,13 +1706,13 @@ def _cursor_model_options(command):
     command = click.option(
         "--cursor-efforts",
         "cursor_efforts",
-        type=click.Choice(
-            (cursor_models.EFFORTS_ON, cursor_models.EFFORTS_OFF),
-            case_sensitive=False,
-        ),
-        help="Also list each model's higher-effort names from Router, such as "
-        "ramp-opus-5-5-xhigh (on), or not (off, the default). Saved for later "
-        "runs.",
+        metavar="LEVELS",
+        help="Also list effort names from Router, such as "
+        "ramp-claude-opus-5-5-xhigh: recommended (Router's, also 'on'), off "
+        "(the default), or comma-separated levels such as low or high,max, "
+        f"from {', '.join(cursor_models.EFFORT_LEVELS)}, for each model Router "
+        "recommends effort names for. A level a model doesn't serve is left "
+        "out for it. Saved for later runs.",
     )(command)
     return click.option(
         "--cursor-models",
@@ -3572,8 +3580,13 @@ def _refresh_cursor_models(
     scope = _saved_cursor_scope() or cursor_models.ModelScope()
     legacy_variants = cursor_models.legacy_variants()
     try:
-        models = _fetch_cursor_models(api_key, view=scope.view, base_url=base_url)
-        names = cursor_models.names(models, scope.efforts)
+        models = _fetch_cursor_models(
+            api_key,
+            view=scope.view,
+            base_url=base_url,
+            every_level=scope.needs_every_level,
+        )
+        names = cursor_models.names(models, scope)
         renamed = cursor_models.renamed(
             models, cursor.legacy_model_names(), legacy_variants
         )
@@ -4603,7 +4616,11 @@ def _saved_cursor_scope() -> cursor_models.ModelScope | None:
         if saved is not None and "efforts" in (raw or {})
         else bool(cursor_models.legacy_variant_names())
     )
-    return cursor_models.ModelScope(view=view, efforts=efforts)
+    return cursor_models.ModelScope(
+        view=view,
+        efforts=efforts,
+        effort_levels=saved.effort_levels if saved is not None else None,
+    )
 
 
 def _requested_cursor_scope(
@@ -4613,29 +4630,34 @@ def _requested_cursor_scope(
 ) -> cursor_models.ModelScope:
     """The model list this run asks for, decided before any sign-in.
 
-    The flags decide first. Otherwise an interactive run asks which list,
-    with the saved choice preselected (the recommended list on a first run);
-    an unattended run keeps the saved choice, or lists every model on a first
-    run, so scripts don't change silently. Effort variants come only with
-    --cursor-efforts on, saved after. Needs no key or catalog, so a cancelled
-    question leaves no key behind.
+    The flags decide first, each only what it names. Otherwise an
+    interactive run asks which list and about effort names, with the saved
+    choice preselected (the recommended list, no effort names, on a first
+    run); an unattended run keeps the saved choice, or lists every model on
+    a first run, so scripts don't change silently. Needs no key or catalog,
+    so a cancelled question leaves no key behind.
     """
     previous = _saved_cursor_scope()
-    efforts = (
-        options.efforts == cursor_models.EFFORTS_ON
-        if options.efforts is not None
-        else bool(previous and previous.efforts)
-    )
-    if options.models_view is not None:
-        view = options.models_view
-    elif ask is not None and options.efforts is None:
+    if ask is not None and not options.given():
         picked = ask(lambda: _pick_cursor_model_scope(previous))
         if picked is None:
             raise click.Abort()
-        view = picked.view
-    else:
-        view = previous.view if previous else cursor_models.VIEW_ALL
-    return cursor_models.ModelScope(view=view, efforts=efforts)
+        assert isinstance(picked, cursor_models.ModelScope)
+        return picked
+    view = options.models_view or (
+        previous.view if previous else cursor_models.VIEW_ALL
+    )
+    if options.efforts is None:
+        return dataclass_replace(previous or cursor_models.ModelScope(), view=view)
+    if options.efforts == cursor_models.EFFORTS_OFF:
+        return cursor_models.ModelScope(view=view)
+    return cursor_models.ModelScope(
+        view=view,
+        efforts=True,
+        effort_levels=None
+        if options.efforts == cursor_models.RECOMMENDED
+        else tuple(options.efforts),
+    )
 
 
 def _plan_cursor_models(
@@ -4658,23 +4680,49 @@ def _plan_cursor_models(
     if scope is None:
         scope = _requested_cursor_scope(options, ask=ask)
     models = _fetch_cursor_models(
-        api_key, view=scope.view, base_url=base_url, wait_for_key=wait_for_key
+        api_key,
+        view=scope.view,
+        base_url=base_url,
+        wait_for_key=wait_for_key,
+        every_level=scope.needs_every_level,
     )
+    names = cursor_models.names(models, scope)
     return _CursorModelPlan(
         scope=scope,
         models=models,
-        names=cursor_models.names(models, scope.efforts),
-        notes=[]
-        if scope.efforts or not any(model.is_variant for model in models)
-        else [_CURSOR_EFFORTS_HINT],
+        names=names,
+        notes=_cursor_effort_notes(models, scope, names),
         saves=writes,
     )
 
 
 _CURSOR_EFFORTS_HINT = (
-    "Router also offers higher-effort names, such as ramp-opus-5-5-xhigh; add "
-    "--cursor-efforts on to list them."
+    "Router also offers higher-effort names, such as ramp-claude-opus-5-5-xhigh; "
+    "add --cursor-efforts recommended, or levels such as low,max, to list them."
 )
+
+
+def _cursor_effort_notes(
+    models: list[cursor_models.CursorModel],
+    scope: cursor_models.ModelScope,
+    names: list[str],
+) -> list[str]:
+    """What the effort choice left out that the user may have expected."""
+    if not scope.efforts:
+        return [_CURSOR_EFFORTS_HINT] if any(m.is_variant for m in models) else []
+    listed = {m.reasoning_effort for m in models if m.is_variant and m.id in names}
+    missing = [level for level in scope.effort_levels or () if level not in listed]
+    if not missing:
+        return []
+    # A model gets a level only when it serves it exactly, above or below its
+    # default, within the company's effort limit; a limit below Router's
+    # recommended levels can leave no model to give one to.
+    return [
+        f"Router lists no {_human_join(missing)} names for the models it "
+        "recommends effort names for, so none were added; a model gets a "
+        "level only when it serves it exactly, within your company's effort "
+        "limit."
+    ]
 
 
 def _pick_cursor_model_scope(
@@ -4687,7 +4735,7 @@ def _pick_cursor_model_scope(
     recommended = "Recommended models"
     if current.view == cursor_models.VIEW_COMPACT:
         recommended += " (default)"
-    choice = questionary.select(
+    view = questionary.select(
         "Which models should Cursor show?",
         choices=[
             questionary.Choice(title=recommended, value=cursor_models.VIEW_COMPACT),
@@ -4700,9 +4748,71 @@ def _pick_cursor_model_scope(
         pointer=_PICKER_POINTER,
         instruction="(enter to confirm)",
     ).ask()
-    if choice is None:
+    if view is None:
         return None
-    return cursor_models.ModelScope(view=choice)
+    return _pick_cursor_efforts(
+        dataclass_replace(previous or cursor_models.ModelScope(), view=view),
+        first_run=previous is None,
+    )
+
+
+_EFFORTS_CHOOSE = "choose"
+
+
+def _pick_cursor_efforts(
+    scope: cursor_models.ModelScope, *, first_run: bool
+) -> cursor_models.ModelScope | None:
+    """Ask about effort names, with the saved choice as the default; None
+    when a question was cancelled. Needs no Router list."""
+    # Each answer's levels: () for none, None for Router's recommended.
+    saved = scope.effort_levels if scope.efforts else ()
+    answers: list[tuple[str, tuple[str, ...] | None]] = [
+        ("No", ()),
+        (f"Yes, at {_human_join(list(cursor_models.RECOMMENDED_LEVELS))}", None),
+    ]
+    if saved:
+        answers.append((f"Yes, at {_human_join(list(saved))}", saved))
+    current = next(i for i, (_, levels) in enumerate(answers) if levels == saved)
+    mark = " (default)" if first_run else " (current)"
+    picked = questionary.select(
+        "Cursor has no effort setting for Router models. Add extra names that "
+        "set one, such as ramp-claude-opus-5-5-xhigh?",
+        choices=[
+            *(
+                questionary.Choice(
+                    title=title + (mark if index == current else ""),
+                    value=str(index),
+                )
+                for index, (title, _) in enumerate(answers)
+            ),
+            questionary.Choice(title="Yes, choose levels…", value=_EFFORTS_CHOOSE),
+        ],
+        default=str(current),
+        style=_picker_style(),
+        pointer=_PICKER_POINTER,
+        instruction="(enter to confirm)",
+    ).ask()
+    if picked is None:
+        return None
+    if picked != _EFFORTS_CHOOSE:
+        levels = answers[int(picked)][1]
+        return dataclass_replace(
+            scope, efforts=levels != (), effort_levels=levels or None
+        )
+    checked = set(saved or cursor_models.RECOMMENDED_LEVELS)
+    chosen = questionary.checkbox(
+        "Which effort levels?",
+        choices=[
+            questionary.Choice(title=level, value=level, checked=level in checked)
+            for level in cursor_models.EFFORT_LEVELS
+        ],
+        style=_picker_style(),
+        pointer=_PICKER_POINTER,
+        instruction="(space to toggle, enter to confirm)",
+    ).ask()
+    if chosen is None:
+        return None
+    return dataclass_replace(scope, efforts=True, effort_levels=tuple(chosen))
 
 
 def _keep_cancelled_cursor_key(
@@ -14147,6 +14257,7 @@ def _fetch_model_listing(
     model_view: str | None = None,
     base_url: str | None = None,
     wait_for_key: bool = False,
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[object, str | None]:
     """Router's ``GET /v1/models`` answer, as parsed JSON, and its caps marker.
 
@@ -14170,6 +14281,7 @@ def _fetch_model_listing(
                         if model_view is not None
                         else {}
                     ),
+                    **(extra_headers or {}),
                 },
                 timeout=10,
             )
@@ -14207,11 +14319,14 @@ def _fetch_cursor_models(
     view: str,
     base_url: str | None = None,
     wait_for_key: bool = False,
+    every_level: bool = False,
 ) -> list[cursor_models.CursorModel]:
     """Router's Cursor view: the exact names Cursor lists, in Router's order.
 
-    Raises CursorViewUnsupportedError when Router answers without it; setup
-    never falls back to forming names itself.
+    ``every_level`` asks for a variant at every level each model serves, with
+    Router's recommended ones marked. Raises CursorViewUnsupportedError when
+    Router answers without the view; setup never falls back to forming names
+    itself.
     """
     payload, _ = _fetch_model_listing(
         api_key,
@@ -14219,6 +14334,9 @@ def _fetch_cursor_models(
         model_view=view,
         base_url=base_url,
         wait_for_key=wait_for_key,
+        extra_headers={cursor_models.EFFORTS_HEADER: cursor_models.EFFORTS_HEADER_ALL}
+        if every_level
+        else None,
     )
     models = cursor_models.parse_view(payload)
     if models is None:
