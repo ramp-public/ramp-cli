@@ -20,7 +20,7 @@ const MODELS_BY_CLIENT: Record<string, unknown> = {
   },
 }
 
-async function startSession($: any, on: any, initialModel: string, settings: Record<string, unknown> = {}) {
+async function startSession($: any, on: any, initialModel: string, settings: Record<string, unknown> = {}, failFirst = false) {
   let activeModel = initialModel
   const clock = mock.clock(on)
   on('settings.read', () => ({ value: settings }))
@@ -37,8 +37,11 @@ async function startSession($: any, on: any, initialModel: string, settings: Rec
   })
   const commands: string[] = []
   on('command.run', (_$: any, e: any) => {
-    if (e.command === 'model' && e.args) activeModel = e.args
-    else commands.push(e.args ? `${e.command} ${e.args}` : e.command)
+    if (e.command === 'model') activeModel = e.args || activeModel
+    else if (failFirst) {
+      failFirst = false
+      throw new Error('command unavailable')
+    } else commands.push(e.args ? `${e.command} ${e.args}` : e.command)
     return { text: '' }
   })
   await $.session.start({ cwd: '/work' })
@@ -54,8 +57,16 @@ test('reads both CLI and Desktop catalogs from Claude Code gateway with its own 
   ])
 })
 
-test('an ultracode workload turns ultracode on and leaving it turns it off', async ($, on) => {
-  const { commands, clock } = await startSession($, on, OVERDRIVE)
+test('reselecting a workload retries a failed toggle', async ($, on) => {
+  const { commands, clock } = await startSession($, on, OVERDRIVE, {}, true)
+  expect(commands).toEqual([])
+  await $.command.run({ command: 'model', args: OVERDRIVE })
+  await clock.settle()
+  expect(commands).toEqual(['effort ultracode on'])
+})
+
+test('a switch policy still allows startup and confirmed CLI model changes', async ($, on) => {
+  const { commands, clock } = await startSession($, on, OVERDRIVE, { hooks: { PreModelSwitch: [{}] } })
   expect(commands).toEqual(['effort ultracode on'])
 
   await $.command.run({ command: 'model', args: 'claude-sonnet[1m]' })
@@ -107,4 +118,17 @@ test('leaves Ultracode alone when settings turn it on', async ($, on) => {
   await $.command.run({ command: 'model', args: 'claude-sonnet[1m]' })
   await clock.settle()
   expect(commands).toEqual([])
+})
+
+test('canceling /model preserves manual off until the user re-enters the workload', async ($, on) => {
+  const { commands, clock } = await startSession($, on, OVERDRIVE)
+  await $.command.run({ command: 'effort', args: 'ultracode off' })
+  await $.command.run({ command: 'model', args: '' })
+  await clock.settle()
+  expect(commands).toEqual(['effort ultracode on', 'effort ultracode off'])
+  await $.command.run({ command: 'model', args: WORKLOAD })
+  await clock.settle()
+  await $.command.run({ command: 'model', args: OVERDRIVE })
+  await clock.settle()
+  expect(commands).toEqual(['effort ultracode on', 'effort ultracode off', 'effort ultracode on'])
 })

@@ -235,11 +235,12 @@ a billing guarantee: a large prompt or tool result can still cross the threshold
 
 Connecting a harness with `ramp router configure` also installs the skills
 bundled with this CLI into that harness's global skill directory, so an agent
-already has them when its next session starts. Today that is one skill:
+already has them when its next session starts. Today those are:
 
 | Skill | What it does |
 |-------|-------------|
 | `ramp-add-router` | Moves an app's LLM calls onto Router: scans the code, creates a dedicated key, wires a central client, tags requests, and checks one call in Logs |
+| `ramp-choose-model` | Picks models from Router's live catalog and benchmarks, designs new Auto Jev routing workloads, and audits existing ones |
 
 A bundled skill ships with its scripts, templates, and references, which the
 public catalog's single `SKILL.md` cannot carry. Nothing in it runs at install
@@ -258,7 +259,7 @@ time; the agent runs its script only when you ask for that work.
   off for later refreshes. `ramp skills uninstall add-router --target DIR` does
   the same for one directory. `ramp skills install add-router --target DIR`
   brings it back.
-- **Disconnecting:** `ramp router configure disconnect` removes the copy Router
+- **Disconnecting:** `ramp router unconfigure` removes the copy Router
   installed for that harness.
 - **What removal deletes:** turning the skill off or disconnecting deletes the
   files this CLI shipped and keeps any file you added to the directory. If
@@ -269,8 +270,9 @@ time; the agent runs its script only when you ask for that work.
   connected harness's directory it is kept current like Router's own copy;
   anywhere else, run `ramp skills install add-router --target DIR` again.
 
-A `ramp-add-router` directory without a Ramp installation receipt is yours and
-is never written to, whatever it holds. Setup warns and skips it.
+A bundled skill directory (such as `ramp-add-router` or `ramp-choose-model`)
+without a Ramp installation receipt is yours and is never written to, whatever
+it holds. Setup warns and skips it.
 
 ## Router connectors MCP
 

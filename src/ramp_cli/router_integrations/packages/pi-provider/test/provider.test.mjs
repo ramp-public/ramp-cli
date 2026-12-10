@@ -1434,8 +1434,9 @@ describe("Pi provider extension", () => {
     const registered = mock.fn()
     await registerRouterProvider({ registerProvider: registered })
     const [provider] = registered.mock.calls[0].arguments
-    assert.deepEqual(provider.getModels().map((model) => model.id), [id, terra.id])
-    const [model, terraModel] = provider.getModels()
+    assert.deepEqual(provider.getModels().map((model) => model.id), [id, terra.id, "claude-user-only-fixture"])
+    const [model, terraModel, userOnly] = provider.getModels()
+    assert.equal(userOnly.compat?.forceAdaptiveThinking, undefined)
     assert.deepEqual(model.promptCache, native.promptCache)
     assert.deepEqual(terraModel.promptCache, terra.promptCache)
     assert.equal(fetcher.mock.calls.length, 1)
@@ -1455,7 +1456,7 @@ describe("Pi provider extension", () => {
     assert.equal(requests[0].model, id)
   })
 
-  it("hides unsupported Anthropic models until Pi's native catalog includes them", async () => {
+  it("lists Anthropic models missing from Pi's native catalog and upgrades them once Pi adds it", async () => {
     const home = process.env.PI_CODING_AGENT_DIR
     writeFileSync(join(home, "auth.json"), JSON.stringify({
       "ramp-router": { type: "api_key", key: "current-secret" },
@@ -1478,10 +1479,10 @@ describe("Pi provider extension", () => {
     const registerProvider = mock.fn()
     await registerRouterProvider({ registerProvider })
     const [provider] = registerProvider.mock.calls[0].arguments
-    assert.deepEqual(provider.getModels(), [])
+    assert.deepEqual(provider.getModels().map(({ id }) => id), ["claude-unreleased-fixture"])
     const [cached] = JSON.parse(readFileSync(join(home, "ramp-router-model-cache.json"), "utf8")).models
     assert.equal(cached.id, "claude-unreleased-fixture")
-    assert.deepEqual(provider.filterModels([cached], { type: "api_key", key: "current-secret" }), [])
+    assert.deepEqual(provider.filterModels([cached], { type: "api_key", key: "current-secret" }), [cached])
 
     const requests = []
     const capture = async (_url, init) => {
@@ -1491,15 +1492,14 @@ describe("Pi provider extension", () => {
       })
     }
     const context = { messages: [{ role: "user", content: [{ type: "text", text: "hello" }], timestamp: Date.now() }] }
-    const blocked = await provider.streamSimple(cached, context, {
+    await provider.streamSimple(cached, context, {
       apiKey: "current-secret", fetch: capture, maxRetries: 0, reasoning: "high",
     }).result()
-    assert.equal(blocked.stopReason, "error")
-    assert.match(blocked.errorMessage, /Update Pi to use this model/)
-    assert.equal(requests.length, 0)
+    assert.equal(requests.length, 1)
+    assert.equal(requests[0].model, "claude-unreleased-fixture")
+    requests.length = 0
 
-    // A host upgrade makes the same cached Router catalog selectable, even
-    // offline. Its native model metadata is then used for Messages requests.
+    // A host upgrade then supplies native model metadata, even offline.
     const createRuntime = ModelRuntime.create.bind(ModelRuntime)
     mock.method(ModelRuntime, "create", async (options) => {
       const runtime = await createRuntime(options)
@@ -1587,7 +1587,7 @@ describe("Pi provider extension", () => {
     assert.equal(requests[0].output_config.effort, "high")
   })
 
-  it("hides unknown OpenAI models while retaining Router-only Responses models", async () => {
+  it("lists OpenAI and Router-only Responses models missing from Pi's native catalog", async () => {
     const home = process.env.PI_CODING_AGENT_DIR
     writeFileSync(join(home, "auth.json"), JSON.stringify({
       "ramp-router": { type: "api_key", key: "current-secret" },
@@ -1596,22 +1596,23 @@ describe("Pi provider extension", () => {
       { id: "unlisted-openai-model", owned_by: "openai", router: routerMetadata("unlisted-openai-model") },
       { id: "router-only-model", owned_by: "xai", router: routerMetadata("router-only-model") },
       // No Pi release lists this ID, though the Responses adapter has a
-      // request-format fallback for its family. An OpenAI-owned entry is still hidden.
+      // request-format fallback for its family.
       { id: "gpt-99-fixture", owned_by: "openai", router: routerMetadata("gpt-99-fixture") },
     ] }), { status: 200 }))
     const registered = mock.fn()
     await registerRouterProvider({ registerProvider: registered })
     const [provider] = registered.mock.calls[0].arguments
-    assert.deepEqual(provider.getModels().map(({ id }) => id), ["router-only-model"])
+    const allIDs = ["unlisted-openai-model", "router-only-model", "gpt-99-fixture"]
+    assert.deepEqual(provider.getModels().map(({ id }) => id), allIDs)
     const cached = JSON.parse(readFileSync(join(home, "ramp-router-model-cache.json"), "utf8")).models
     assert.deepEqual(cached.map(({ routerOwner }) => routerOwner), ["openai", "other", "openai"])
-    assert.deepEqual(provider.filterModels(cached, { type: "api_key", key: "current-secret" }).map(({ id }) => id), ["router-only-model"])
+    assert.deepEqual(provider.filterModels(cached, { type: "api_key", key: "current-secret" }).map(({ id }) => id), allIDs)
     // Pi's models.json composer rebuilds definitions from a fixed field list;
     // it does not preserve the private owner marker on either candidate.
     const [composedOpenAI, composedRouterOnly] = cached.map(({ routerOwner, ...model }) => model)
     assert.deepEqual(provider.filterModels([composedOpenAI, composedRouterOnly], {
       type: "api_key", key: "current-secret",
-    }), [composedRouterOnly])
+    }), [composedOpenAI, composedRouterOnly])
     assert.deepEqual(provider.filterModels([
       { ...composedRouterOnly, api: "anthropic-messages" },
       { ...composedRouterOnly, id: "unknown-model" },
@@ -1619,18 +1620,6 @@ describe("Pi provider extension", () => {
     const capture = mock.fn(async () => new Response(JSON.stringify({ error: { message: "fixture stop" } }), {
       status: 400, headers: { "content-type": "application/json" },
     }))
-    const blocked = await provider.streamSimple(cached[0], { messages: [] }, {
-      apiKey: "current-secret", fetch: capture, maxRetries: 0,
-    }).result()
-    assert.equal(blocked.stopReason, "error")
-    assert.match(blocked.errorMessage, /Update Pi to use this model/)
-    assert.equal(capture.mock.callCount(), 0)
-    const gatedGPT = await provider.streamSimple(cached[2], { messages: [] }, {
-      apiKey: "current-secret", fetch: capture, maxRetries: 0,
-    }).result()
-    assert.equal(gatedGPT.stopReason, "error")
-    assert.match(gatedGPT.errorMessage, /Update Pi to use this model/)
-    assert.equal(capture.mock.callCount(), 0)
     await provider.streamSimple(composedRouterOnly, { messages: [] }, {
       apiKey: "current-secret", fetch: capture, maxRetries: 0,
     }).result()
@@ -1654,7 +1643,7 @@ describe("Pi provider extension", () => {
     const updated = mock.fn()
     await registerRouterProvider({ registerProvider: updated })
     const [updatedProvider] = updated.mock.calls[0].arguments
-    assert.deepEqual(updatedProvider.getModels().map(({ id }) => id), ["unlisted-openai-model", "router-only-model"])
+    assert.deepEqual(updatedProvider.getModels().map(({ id }) => id), allIDs)
     await updatedProvider.streamSimple(updatedProvider.getModels()[0], { messages: [] }, {
       apiKey: "current-secret", fetch: capture, maxRetries: 0,
       onPayload: (payload, requestModel) => {

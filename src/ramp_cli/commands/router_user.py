@@ -1184,6 +1184,80 @@ def _show_workload(client: RouterUserClient, workload_id: str, company: bool) ->
     raise RampCLIError(f"No company workload {workload_id}.", code=4)
 
 
+_COMPACT_MODEL_FIELDS = (
+    "id",
+    "public_model_id",
+    "display_name",
+    "provider",
+    "status",
+    "context_window",
+    "max_output_tokens",
+    "input_modalities",
+    "reasoning_efforts",
+    "pricing",
+    "long_context_token_threshold",
+    "long_context_pricing",
+    "byok_only",
+    "policy_denial",
+    "managed_aliases",
+    "requestable_models",
+    "benchmark_scores",
+)
+
+
+def _get_workload_list(client: RouterUserClient, path: str) -> list[dict]:
+    try:
+        return client.get(path).get("data") or []
+    except ApiError as error:
+        if error.status_code in (403, 404):
+            return []
+        raise
+
+
+def _list_workloads(client: RouterUserClient) -> dict:
+    return {
+        "personal": _get_workload_list(client, "/client/routing-profiles"),
+        "company": _get_workload_list(client, "/client/coding-workloads"),
+    }
+
+
+def _is_callable_model(row: dict) -> bool:
+    if row.get("policy_denial"):
+        return False
+    status = row.get("status")
+    if status and status != "active":
+        return False
+    if "requestable_models" in row and not row["requestable_models"]:
+        return False
+    return True
+
+
+def _compact_model(row: dict) -> dict:
+    compacted = {field: row[field] for field in _COMPACT_MODEL_FIELDS if field in row}
+    if row.get("managed_alias") is not None:
+        compacted["managed_alias"] = row["managed_alias"]
+    return compacted
+
+
+def _workload_models(
+    client: RouterUserClient, *, callable_only: bool, compact: bool
+) -> dict:
+    models_payload = client.get("/admin/models")
+    benchmarks_payload = client.get("/admin/benchmarks")
+    rows = models_payload.get("data") or []
+    if callable_only:
+        rows = [row for row in rows if _is_callable_model(row)]
+    if compact:
+        rows = [_compact_model(row) for row in rows]
+    return {
+        "models": rows,
+        "benchmarks": benchmarks_payload.get("data") or [],
+        "coding_agent_recommended_model_ids": (
+            models_payload.get("coding_agent_recommended_model_ids") or []
+        ),
+    }
+
+
 def _strategy_source(strategies: dict) -> str:
     profile = strategies.get("routing_profile")
     if isinstance(profile, dict) and profile.get("name"):
@@ -1844,6 +1918,39 @@ def register_router_user_commands(
         for option in reversed(strategy_options):
             command = option(command)
         return command
+
+    @workload_group.command(
+        "list",
+        help="List your personal and company workloads with their routing settings.",
+    )
+    @click.pass_context
+    def list_workloads(ctx):
+        _output(ctx, _list_workloads(_client(ctx)))
+
+    @workload_group.command(
+        "models",
+        help="List Router's live model catalog and benchmark definitions.",
+    )
+    @click.option(
+        "--callable-only",
+        is_flag=True,
+        help="Exclude policy-denied, non-active, or unrequestable models.",
+    )
+    @click.option(
+        "--compact",
+        is_flag=True,
+        help="Keep only the model fields needed for workload selection.",
+    )
+    @click.pass_context
+    def workload_models(ctx, callable_only, compact):
+        _output(
+            ctx,
+            _workload_models(
+                _client(ctx),
+                callable_only=callable_only,
+                compact=compact,
+            ),
+        )
 
     @workload_group.command(
         "show",

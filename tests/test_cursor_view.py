@@ -14,6 +14,9 @@ from pathlib import Path
 import httpx
 import pytest
 from click.testing import CliRunner
+from prompt_toolkit.application import create_app_session
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
 
 from ramp_cli.commands import cursor, cursor_models
 from ramp_cli.commands import router as router_module
@@ -533,8 +536,8 @@ def test_one_enter_keeps_the_saved_effort_choice(monkeypatch, saved, current):
 
     monkeypatch.setattr(router_module.questionary, "select", select)
     monkeypatch.setattr(
-        router_module.questionary,
-        "checkbox",
+        router_module,
+        "_agent_checkbox",
         lambda *a, **k: pytest.fail("asked for levels"),
     )
     assert _REAL_PICK_SCOPE(saved) == saved
@@ -557,12 +560,49 @@ def test_cancelling_an_effort_question_leaves_cursor_untouched(
         return _answer(None if cancelled == "efforts" else "choose")
 
     monkeypatch.setattr(router_module.questionary, "select", select)
-    monkeypatch.setattr(
-        router_module.questionary, "checkbox", lambda *a, **k: _answer(None)
-    )
+    monkeypatch.setattr(router_module, "_agent_checkbox", lambda *a, **k: _answer(None))
     result = CliRunner().invoke(
         cli, ["--human", "router", "configure", "cursor", "--api-key", "k"]
     )
     assert result.exit_code != 0 and "Aborted" in result.output
     assert _rows(db) == before and not cursor.has_receipt()
     assert not served.requests
+
+
+_DOWN, _ENTER = "\x1b[B", "\r"
+
+
+@pytest.mark.parametrize(
+    ("level_keys", "expected"),
+    [
+        # Enter toggles: low on, high off, xhigh off, max on, then Submit.
+        (
+            _DOWN * 2
+            + _ENTER
+            + _DOWN * 2
+            + _ENTER
+            + _DOWN
+            + _ENTER
+            + _DOWN
+            + _ENTER
+            + _DOWN
+            + _ENTER,
+            cursor_models.ModelScope(
+                view="compact", efforts=True, effort_levels=("low", "max")
+            ),
+        ),
+        # Submit right away keeps the preselected high and xhigh.
+        (_DOWN * 7 + _ENTER, cursor_models.ModelScope(view="compact", efforts=True)),
+        # Ctrl-C cancels.
+        ("\x03", None),
+    ],
+)
+def test_effort_levels_toggle_until_submit(level_keys, expected):
+    saved = cursor_models.ModelScope(view="compact", efforts=True)
+    with (
+        create_pipe_input() as pipe,
+        create_app_session(input=pipe, output=DummyOutput()),
+    ):
+        # "Yes, choose levels…" sits below the current answer.
+        pipe.send_text(_DOWN + _ENTER + level_keys)
+        assert router_module._pick_cursor_efforts(saved, first_run=False) == expected

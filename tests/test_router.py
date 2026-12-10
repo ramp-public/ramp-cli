@@ -5361,8 +5361,13 @@ def test_configure_refresh_and_disconnect_manage_the_router_skill(monkeypatch):
     )
 
     assert configured.exit_code == 0, configured.output
-    assert "Router skill installed: ramp-add-router." in configured.output
+    assert (
+        "Router skills installed: ramp-add-router and ramp-choose-model."
+        in configured.output
+    )
     assert "name: ramp-add-router\n" in (skill / "SKILL.md").read_text()
+    choose_skill = connector_skill.target_dir("codex") / "ramp-choose-model"
+    assert "name: ramp-choose-model\n" in (choose_skill / "SKILL.md").read_text()
     shipped = script.read_bytes()
 
     # A CLI upgrade ships a newer skill; refresh brings the copy up to date.
@@ -5383,21 +5388,24 @@ def test_refresh_says_when_it_adds_the_router_skill_to_an_existing_setup(monkeyp
     runner = CliRunner()
     configure = ["--agent", "--no-input", "router", "configure", "codex"]
     assert runner.invoke(cli, [*configure, "--api-key", "router-secret"]).exit_code == 0
-    # A setup made by a CLI from before the skill shipped has no copy of it.
-    assert router_skills.remove("codex", tombstone=False) == ["ramp-add-router"]
+    # A setup made by a CLI from before the skills shipped has no copy of them.
+    assert router_skills.remove("codex", tombstone=False) == [
+        "ramp-add-router",
+        "ramp-choose-model",
+    ]
 
     refreshed = runner.invoke(cli, ["--human", "router", "refresh"])
 
-    # 'ramp update' runs this refresh, so it is where an upgrade adds the skill.
+    # 'ramp update' runs this refresh, so it is where an upgrade adds the skills.
     assert refreshed.exit_code == 0, refreshed.output
     assert (
-        "Router skill installed: ramp-add-router. "
-        "Leave it out with 'ramp router configure --no-skills'." in refreshed.output
+        "Router skills installed: ramp-add-router and ramp-choose-model. "
+        "Leave them out with 'ramp router configure --no-skills'." in refreshed.output
     )
 
     again = runner.invoke(cli, ["--human", "router", "refresh"])
     assert again.exit_code == 0, again.output
-    assert "Router skill installed" not in again.output
+    assert "Router skills installed" not in again.output
 
 
 def test_configure_no_skills_removes_the_router_skill_and_refresh_keeps_it_off(
@@ -6365,8 +6373,8 @@ def test_refresh_groups_rejected_key_failures_and_caches_rejection(
     # The skill comes from this CLI, not the network, so a rejected key does
     # not stop it, and what was installed is still reported.
     assert result.output == (
-        "Router skill installed: ramp-add-router. "
-        "Leave it out with 'ramp router configure --no-skills'.\n"
+        "Router skills installed: ramp-add-router and ramp-choose-model. "
+        "Leave them out with 'ramp router configure --no-skills'.\n"
         "Error: Could not refresh OpenCode, Pi, Conductor: "
         "the saved Ramp Router API key was rejected (expired or revoked). "
         "Run 'ramp router configure' to reconnect with a new key "
@@ -14578,10 +14586,11 @@ def test_bare_strategies_toggles_interactively(monkeypatch):
     )
 
     assert result.exit_code == 0, result.output
-    assert [(choice.value, choice.checked) for choice in picker["choices"]] == [
-        ("cost-efficient-routing", True),
-        ("switchyard-routing", False),
+    assert [choice.value for choice in picker["choices"]] == [
+        "cost-efficient-routing",
+        "switchyard-routing",
     ]
+    assert picker["initial"] == ["cost-efficient-routing"]
     assert captured["json"] == {
         "allow_flex_tier_default": False,
         "switchyard_routing_enabled": True,

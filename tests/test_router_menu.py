@@ -59,23 +59,25 @@ def test_main_router_menu_has_short_choices_and_workspace():
         "strategies",
         "subagents",
         "ui",
+        "unconfigure",
     }
     for name in visible:
         assert len(group.commands[name].short_help) <= 32
         assert "..." not in group.commands[name].short_help
     result = CliRunner().invoke(cli, ["--human", "router", "--help"], terminal_width=60)
     assert result.exit_code == 0, result.output
-    assert "Connect or disconnect harnesses." in result.output
+    assert "Connect harnesses." in result.output
+    assert "Disconnect harnesses." in result.output
     assert "Choose subagent models." in result.output
     assert "Manage the Router agent." in result.output
 
 
-def test_configure_help_contains_cursor_and_disconnect():
+def test_configure_help_points_to_unconfigure():
     result = CliRunner().invoke(cli, ["router", "configure", "--help"])
     assert result.exit_code == 0, result.output
     assert "connect" in result.output
     assert "cursor" in result.output
-    assert "disconnect" in result.output
+    assert "ramp router unconfigure" in result.output
 
 
 def test_bare_configure_without_the_workspace_starts_configuration(monkeypatch):

@@ -1,0 +1,22 @@
+"""Wait for this session's mod before Claude accepts the SDK model change."""
+
+import json
+import os
+import select
+import sys
+from pathlib import Path
+from uuid import UUID
+
+event = json.load(sys.stdin)
+if event.get("source") != "sdk":
+    sys.exit(0)
+
+directory = Path(os.environ["CLAUDE_PLUGIN_DATA"]) / str(UUID(event["session_id"]))
+try:
+    ack = os.open(directory / "ack", os.O_RDWR | os.O_NONBLOCK)
+    request = os.open(directory / "model", os.O_WRONLY | os.O_NONBLOCK)
+    os.write(request, (json.dumps(event["to_model"]) + "\n").encode())
+    select.select([ack], [], [], 1)
+except OSError:
+    # No listener when the catalog has no Ultracode workloads.
+    pass

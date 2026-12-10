@@ -138,10 +138,11 @@ class TestSkillsList:
         assert result.exit_code == 0
 
         data = json.loads(result.output)
-        # The catalog's 19 and the skill bundled with this CLI.
-        assert len(data["data"]) == 20
-        assert "add-router" in {s["name"] for s in data["data"]}
+        # The catalog's 19 and the 2 skills bundled with this CLI.
+        assert len(data["data"]) == 21
         names = {s["name"] for s in data["data"]}
+        assert "add-router" in names
+        assert "choose-model" in names
         assert "get-started" in names
         assert "browser-automation" in names
         assert "card-management" in names
@@ -158,7 +159,7 @@ class TestSkillsList:
         runner = CliRunner()
         result = runner.invoke(cli, ["--human", "skills", "list"])
         assert result.exit_code == 0
-        assert "20 Skills" in result.output
+        assert "21 Skills" in result.output
         assert "browser-automation" in result.output
         assert "manage-procurement" in result.output
         assert "manage-bills" in result.output

@@ -34,11 +34,12 @@ inside the CLI, because the public catalog carries one `SKILL.md` per skill.
 | Skill | What it does |
 |-------|-------------|
 | `add-router` | Move an app's LLM calls onto Ramp Router, with a dedicated key and request metadata |
+| `choose-model` | Pick models from Router's live catalog and benchmarks, design Auto Jev routing workloads, and audit existing workloads |
 
 `ramp router configure` installs bundled skills for each harness it connects;
 see "Router skills" in the repo root README. `ramp skills install add-router`
-installs one by name, with no catalog download. `ramp skills install --all`
-installs the public catalog only.
+or `ramp skills install choose-model` installs one by name, with no catalog
+download. `ramp skills install --all` installs the public catalog only.
 
 ## Install
 

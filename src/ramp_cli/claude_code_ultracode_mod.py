@@ -21,9 +21,12 @@ def install(executable: str | None, version: tuple[int, int, int] | None) -> str
         return None
     path = str(integration_package_path("claude-code-ultracode").resolve())
     steps = [["marketplace", "add", path, "--scope", "user"]]
-    # Reinstalling re-enables the plugin, which would undo a user's disable.
-    if not _is_disabled(executable):
+    # Install leaves an existing Desktop cache stale and re-enables disabled plugins.
+    plugin = _installed_plugin(executable)
+    if plugin is None:
         steps.append(["install", PLUGIN, "--scope", "user"])
+    elif plugin.get("enabled") is not False:
+        steps.append(["update", PLUGIN, "--scope", "user"])
     for args in steps:
         error = _run(executable, args)
         if error is not None:
@@ -39,7 +42,7 @@ def uninstall(executable: str | None) -> None:
     _run(executable, ["marketplace", "remove", MARKETPLACE])
 
 
-def _is_disabled(executable: str) -> bool:
+def _installed_plugin(executable: str) -> dict | None:
     try:
         result = subprocess.run(
             [executable, "plugin", "list", "--json"],
@@ -50,14 +53,16 @@ def _is_disabled(executable: str) -> bool:
         )
         plugins = json.loads(result.stdout)
     except (OSError, subprocess.SubprocessError, ValueError):
-        return False
-    return isinstance(plugins, list) and any(
-        isinstance(plugin, dict)
-        and plugin.get("id") == PLUGIN
-        and plugin.get("scope") == "user"
-        and plugin.get("enabled") is False
-        for plugin in plugins
-    )
+        return None
+    if isinstance(plugins, list):
+        for plugin in plugins:
+            if (
+                isinstance(plugin, dict)
+                and plugin.get("id") == PLUGIN
+                and plugin.get("scope") == "user"
+            ):
+                return plugin
+    return None
 
 
 def _run(executable: str, args: list[str]) -> str | None:

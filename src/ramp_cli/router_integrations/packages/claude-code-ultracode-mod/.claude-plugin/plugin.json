@@ -1,6 +1,6 @@
 {
   "name": "router-ultracode",
-  "version": "0.1.1",
+  "version": "0.2.1",
   "description": "Automatically enables session-only Ultracode when an Ultracode-enabled Router workload is selected.",
   "author": {
     "name": "Ramp"

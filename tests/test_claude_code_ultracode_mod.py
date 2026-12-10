@@ -40,12 +40,20 @@ def test_install_registers_marketplace_and_installs_plugin(monkeypatch):
     assert claude_code_ultracode_mod.PLUGIN in changes[1]
 
 
+def test_refresh_updates_the_cached_plugin(monkeypatch):
+    plugin = {"id": claude_code_ultracode_mod.PLUGIN, "scope": "user", "enabled": True}
+    calls = _fake_claude(monkeypatch, [plugin])
+
+    assert claude_code_ultracode_mod.install("/usr/bin/claude", (2, 1, 327)) is None
+    assert any(c[1:4] == ["plugin", "update", plugin["id"]] for c in calls)
+
+
 def test_install_keeps_a_disabled_plugin_disabled(monkeypatch):
     plugin = {"id": claude_code_ultracode_mod.PLUGIN, "scope": "user", "enabled": False}
     calls = _fake_claude(monkeypatch, [plugin])
 
     assert claude_code_ultracode_mod.install("/usr/bin/claude", (2, 1, 327)) is None
-    assert not any(c[1:3] == ["plugin", "install"] for c in calls)
+    assert not any(c[2] in {"install", "update"} for c in calls)
 
 
 def test_uninstall_removes_plugin_and_marketplace(monkeypatch):

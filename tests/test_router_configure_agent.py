@@ -427,7 +427,7 @@ def test_actual_writers_keep_notes_jsonc_and_one_prompt(
     if not ambiguous_opencode:
         assert "other-provider/model" in result.output
     assert "fixture-key" not in result.output
-    assert "unconfigure" in result.output
+    assert "ramp router unconfigure" in result.output
     for harness in clients:
         assert (
             router._stored_router_api_key(harness, router._client_config_path(harness))

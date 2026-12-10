@@ -24,6 +24,8 @@ from ramp_cli.skills import (
 )
 
 SKILL = "ramp-add-router"
+CHOOSE_MODEL = "ramp-choose-model"
+SKILLS = [SKILL, CHOOSE_MODEL]
 
 
 def _target(harness: str = "claude-code"):
@@ -33,7 +35,7 @@ def _target(harness: str = "claude-code"):
 def test_sync_installs_the_skill_with_its_supporting_files():
     target = _target("codex")
 
-    assert router_skills.sync("codex") == [SKILL]
+    assert router_skills.sync("codex") == SKILLS
 
     installed = target / SKILL
     assert "\nname: ramp-add-router\n" in (installed / "SKILL.md").read_text()
@@ -46,9 +48,14 @@ def test_sync_installs_the_skill_with_its_supporting_files():
         "references/metadata-taxonomy.md",
     ):
         assert (installed / supporting).is_file(), supporting
+    choose = target / CHOOSE_MODEL
+    assert "\nname: ramp-choose-model\n" in (choose / "SKILL.md").read_text()
+    for supporting in ("scripts/estimate.py", "scripts/probe.py"):
+        assert (choose / supporting).is_file(), supporting
     assert not list(installed.rglob("__pycache__"))
-    assert managed_skill_names(target) == [SKILL]
-    assert router_installed_skill_names(target) == [SKILL]
+    assert not list(choose.rglob("__pycache__"))
+    assert managed_skill_names(target) == SKILLS
+    assert router_installed_skill_names(target) == SKILLS
 
 
 def test_sync_restores_shipped_files_and_keeps_the_users_own():
@@ -95,17 +102,19 @@ def test_sync_leaves_nothing_behind_when_a_first_install_stops_part_way(
 
     monkeypatch.setattr(os, "replace", fail_on_the_third_file)
     if isinstance(failure, OSError):
-        assert router_skills.sync("codex", quiet=True) == []
+        # add-router fails on its third file; choose-model still installs cleanly.
+        assert router_skills.sync("codex", quiet=True) == [CHOOSE_MODEL]
     else:
         with pytest.raises(KeyboardInterrupt):
             router_skills.sync("codex")
 
     # A partial copy has no receipt, so no later run would ever complete it.
     assert not (target / SKILL).exists()
-    assert managed_skill_names(target) == []
+    assert SKILL not in managed_skill_names(target)
 
     monkeypatch.setattr(os, "replace", replace)
-    assert router_skills.sync("codex") == [SKILL]
+    expected_added = [SKILL] if isinstance(failure, OSError) else SKILLS
+    assert router_skills.sync("codex") == expected_added
     assert (target / SKILL / "scripts/add_router.py").is_file()
 
 
@@ -139,11 +148,11 @@ def test_sync_never_writes_into_a_directory_without_a_receipt(contents, capsys):
     (own / contents).parent.mkdir(parents=True)
     (own / contents).write_text("mine")
 
-    assert router_skills.sync("claude-code") == []
+    assert router_skills.sync("claude-code") == [CHOOSE_MODEL]
 
     assert [path for path in own.rglob("*") if path.is_file()] == [own / contents]
     assert (own / contents).read_text() == "mine"
-    assert managed_skill_names(target) == []
+    assert managed_skill_names(target) == [CHOOSE_MODEL]
     assert "was not installed by Ramp CLI" in capsys.readouterr().err
 
 
@@ -159,10 +168,10 @@ def test_sync_keeps_a_copy_the_user_installed_current_and_theirs():
 
     # A Router user's 'ramp update' runs this refresh and offers no other
     # skill update, so nothing else would bring their copy up to date.
-    assert router_skills.sync("claude-code") == []
+    assert router_skills.sync("claude-code") == [CHOOSE_MODEL]
 
     assert script.read_bytes() == shipped
-    assert router_installed_skill_names(target) == []
+    assert router_installed_skill_names(target) == [CHOOSE_MODEL]
 
 
 @pytest.mark.posix_only(reason="creating a symlink needs a privilege on Windows")
@@ -221,11 +230,12 @@ def test_disconnect_removes_the_skill_and_reconnecting_installs_it_again():
     target = _target()
     router_skills.sync("claude-code")
 
-    assert router_skills.disconnect("claude-code", ["codex"]) == [SKILL]
+    assert router_skills.disconnect("claude-code", ["codex"]) == SKILLS
 
     assert not (target / SKILL).exists()
+    assert not (target / CHOOSE_MODEL).exists()
     assert not (config_dir() / "skills.toml").exists()
-    assert router_skills.sync("claude-code") == [SKILL]
+    assert router_skills.sync("claude-code") == SKILLS
 
 
 @pytest.mark.parametrize("first", ["the user", "Router"])
@@ -239,9 +249,10 @@ def test_disconnect_keeps_a_copy_the_user_installed(first):
     assert installed.exit_code == 0, installed.output
     router_skills.sync("claude-code")
 
-    assert router_skills.disconnect("claude-code", []) == []
+    assert router_skills.disconnect("claude-code", []) == [CHOOSE_MODEL]
 
     assert (target / SKILL / "scripts/add_router.py").is_file()
+    assert not (target / CHOOSE_MODEL).exists()
     assert managed_skill_names(target) == [SKILL]
 
 
@@ -270,7 +281,8 @@ def test_removal_deletes_only_the_files_router_shipped(removal, monkeypatch):
 
     # What is left is the user's directory now, so reconnecting writes nothing
     # into it until they move it away.
-    assert router_skills.sync("claude-code") == []
+    expected_reconnected = [CHOOSE_MODEL] if removal == "disconnect" else []
+    assert router_skills.sync("claude-code") == expected_reconnected
     assert sorted(p for p in (target / SKILL).rglob("*") if p.is_file()) == [notes]
     if removal == "disconnect":
         shutil.rmtree(target / SKILL)
@@ -285,7 +297,7 @@ def test_disconnect_keeps_a_directory_another_connected_harness_reads(monkeypatc
     assert router_skills.disconnect("codex", ["codex", "pi"]) == []
     assert (shared / SKILL / "SKILL.md").is_file()
 
-    assert router_skills.disconnect("codex", ["hermes"]) == [SKILL]
+    assert router_skills.disconnect("codex", ["hermes"]) == SKILLS
 
 
 @pytest.mark.parametrize("harness", ["hermes", "conductor", "cursor", "desktop"])
@@ -302,7 +314,7 @@ def test_router_marker_survives_other_receipt_writes():
     record_receipt(target, "ramp-something-else")
 
     state = tomllib.loads((config_dir() / "skills.toml").read_text())
-    assert state["targets"][str(target.resolve())]["router"] == [SKILL]
+    assert state["targets"][str(target.resolve())]["router"] == SKILLS
 
 
 @pytest.fixture
@@ -322,7 +334,8 @@ def test_list_shows_the_bundled_skill_without_a_catalog(no_catalog):
 
     assert result.exit_code == 0, result.output
     assert [skill["name"] for skill in json.loads(result.stdout)["data"]] == [
-        "add-router"
+        "add-router",
+        "choose-model",
     ]
     assert "GitHub unavailable" in result.stderr
 
@@ -353,7 +366,7 @@ def test_update_leaves_router_installed_skills_to_router_refresh(monkeypatch):
     # Installing it by name would make Router's copy the user's own, which a
     # later disconnect then leaves behind.
     assert installs == ["something-else"]
-    assert router_installed_skill_names(target) == [SKILL]
+    assert router_installed_skill_names(target) == SKILLS
 
 
 def test_named_install_needs_no_catalog(tmp_path, no_catalog):

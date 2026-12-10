@@ -772,12 +772,6 @@ function routerProvider(
     if (next) recordListing(next)
     catalogCredentialIdentity = identity
   }
-  // An adapter fallback for a new GPT's request shape does not make that
-  // OpenAI-owned model available on an older Pi: require Pi's native catalog
-  // entry. Router-owned models still use the Responses adapter without one.
-  const isSupportedByPi = (model: RouterModel) =>
-    model.routerOwner === "other" ||
-    host.models.get(model.api)?.has(model.id) === true
   // Pi owns the effective credential, including runtime --api-key
   // overrides. Filter against that exact resolved value instead of trying
   // to infer whether a refresh credential came from disk or runtime state.
@@ -795,8 +789,7 @@ function routerProvider(
     )
     return (
       canonical !== undefined &&
-      (!canonical.routerHidden || canonical.id === shownDefault) &&
-      isSupportedByPi(canonical)
+      (!canonical.routerHidden || canonical.id === shownDefault)
     )
   }
   const payloadModelError = () =>
@@ -956,9 +949,6 @@ function routerProvider(
     }
     if (composed.api !== canonical.api) {
       throw new Error("Ramp Router model does not match this provider")
-    }
-    if (!isSupportedByPi(canonical)) {
-      throw new Error("Update Pi to use this model through Ramp Router")
     }
     // Preserve Pi's validated models.json tuning while pinning the four
     // identity-bearing fields to the private active catalog. The adapter and
@@ -1134,7 +1124,7 @@ function routerProvider(
   const hostRunsClassifier = (classifier: RouterClassifier) =>
     host.classifiers.has(classifier.api)
   // The warmer checks TTL and replay safety before calling our stream adapter.
-  const getModels = () => copyModels(currentModels.filter(isSupportedByPi).map((model) => {
+  const getModels = () => copyModels(currentModels.map((model) => {
     const native = host.models.get(model.api)?.get(model.id)
     return withNativeModelMetadata(model, native)
   }))

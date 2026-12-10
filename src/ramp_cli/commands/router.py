@@ -1309,7 +1309,10 @@ _BACK_TO_ROUTER_MENU = object()
 _UNCHECKED = object()
 
 
-def _agent_checkbox(message, *, choices, validate, **kwargs):
+def _agent_checkbox(message, *, choices, validate, initial=(), **kwargs):
+    """A multi-select where Enter and Space toggle the pointed-at choice and a
+    final Submit item confirms, so Enter never submits by surprise. Starts
+    with the ``initial`` values selected. Esc answers _BACK_TO_ROUTER_MENU."""
     from prompt_toolkit.keys import Keys  # noqa: PLC0415
     from questionary.prompts.common import InquirerControl  # noqa: PLC0415
 
@@ -1325,7 +1328,7 @@ def _agent_checkbox(message, *, choices, validate, **kwargs):
         if isinstance(control, InquirerControl)
     )
     labels = {choice.value: choice.title for choice in choices}
-    selected = set()
+    selected = set(initial)
 
     def redraw():
         for choice in choices:
@@ -4799,18 +4802,19 @@ def _pick_cursor_efforts(
         return dataclass_replace(
             scope, efforts=levels != (), effort_levels=levels or None
         )
-    checked = set(saved or cursor_models.RECOMMENDED_LEVELS)
-    chosen = questionary.checkbox(
+    chosen = _agent_checkbox(
         "Which effort levels?",
         choices=[
-            questionary.Choice(title=level, value=level, checked=level in checked)
+            questionary.Choice(title=level, value=level)
             for level in cursor_models.EFFORT_LEVELS
         ],
+        validate=lambda _answer: True,
+        initial=saved or cursor_models.RECOMMENDED_LEVELS,
         style=_picker_style(),
         pointer=_PICKER_POINTER,
-        instruction="(space to toggle, enter to confirm)",
+        instruction="(↑/↓ move, enter/space toggle, a toggle all; Submit confirm)",
     ).ask()
-    if chosen is None:
+    if chosen is None or chosen is _BACK_TO_ROUTER_MENU:
         return None
     return dataclass_replace(scope, efforts=True, effort_levels=tuple(chosen))
 
@@ -6871,21 +6875,19 @@ register_user_strategy_commands(
 def _toggle_strategies_interactively(key: str, payload: dict) -> None:
     """Offer every strategy with its current state and apply what changed."""
     settings = _strategy_states(payload)
-    selected = questionary.checkbox(
+    selected = _agent_checkbox(
         "Toggle Ramp Router routing strategies",
         choices=[
-            questionary.Choice(
-                title=STRATEGY_TITLES[name],
-                value=name,
-                checked=enabled,
-            )
-            for name, enabled in settings.items()
+            questionary.Choice(title=STRATEGY_TITLES[name], value=name)
+            for name in settings
         ],
+        validate=lambda _answer: True,
+        initial=[name for name, enabled in settings.items() if enabled],
         style=_picker_style(),
         pointer=_PICKER_POINTER,
-        instruction="(space to toggle, enter to apply)",
+        instruction="(↑/↓ move, enter/space toggle, a toggle all; Submit apply)",
     ).ask()
-    if selected is None:
+    if selected is None or selected is _BACK_TO_ROUTER_MENU:
         raise click.Abort()
     desired = {name: name in selected for name in settings}
     changes: dict[str, object] = {
@@ -9508,8 +9510,8 @@ def _unconfigure_conductor(path: Path) -> None:
             # Failing closed leaves a working setup and a repair path.
             raise click.ClickException(
                 f"The Conductor Router receipt at {state_path} is unreadable. "
-                "Run 'ramp router configure conductor' to repair it, then "
-                "unconfigure again."
+                "Run 'ramp router configure conductor' to repair it, then run "
+                "'ramp router unconfigure conductor' again."
             )
         previous = state.get("settings")
         if not isinstance(previous, dict):
@@ -16630,8 +16632,9 @@ def _organize_router_menu() -> None:
         cls=ConfigureMenuGroup,
         invoke_without_command=True,
         no_args_is_help=False,
-        help="Connect or disconnect coding harnesses.",
+        help="Connect coding harnesses.",
         epilog="Use 'ramp router configure --connectors' for connector and harness setup. "
+        "To disconnect harnesses, use 'ramp router unconfigure'. "
         "Existing shortcuts still work: configure CLIENTS [OPTIONS]. "
         "For connection options, use 'configure connect --help'. "
         "For guided Cursor setup, use 'ramp router cursor'.",
@@ -16652,9 +16655,14 @@ def _organize_router_menu() -> None:
     # always been; guided Cursor setup stays 'ramp router cursor', which the
     # epilog names rather than the root menu.
     router_group.commands["cursor"].hidden = True
-    move(
-        "unconfigure", configure, "disconnect"
-    ).short_help = "Disconnect coding harnesses."
+    # 'unconfigure' is the name people use, so it stays at the root;
+    # 'configure disconnect' keeps working (the workspace runs it) but
+    # isn't listed.
+    unconfigure = router_group.commands["unconfigure"]
+    unconfigure.short_help = "Disconnect coding harnesses."
+    disconnect = copy(unconfigure)
+    disconnect.hidden = True
+    configure.add_command(disconnect, "disconnect")
     router_group.add_command(configure)
 
     @click.group(
@@ -16690,7 +16698,8 @@ def _organize_router_menu() -> None:
     for name, description in {
         "account": "Manage your Router login.",
         "agent": "Manage the Router agent.",
-        "configure": "Connect or disconnect harnesses.",
+        "configure": "Connect harnesses.",
+        "unconfigure": "Disconnect harnesses.",
         "keys": "Create/edit keys (Router login).",
         "refresh": "Update connected harnesses.",
         "strategies": "Manage routing strategies.",
