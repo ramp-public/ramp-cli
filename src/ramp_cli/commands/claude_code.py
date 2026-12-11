@@ -36,12 +36,9 @@ except ImportError:  # pragma: no cover - POSIX fallback
 
 CLAUDE_SETTINGS_ENV = "CLAUDE_CONFIG_DIR"
 
-# Claude Code dispatches sub-agents with a tier alias (sonnet, opus, haiku,
-# fable) that it resolves to a canonical Anthropic model id unless one of
-# these variables names a different model. They are how sub-agent tiers are
-# pointed at any model Router serves, and how tier requests are kept from
-# defaulting to ids the caller's access policy may not let Router serve.
-# Claude Code reads them at each sub-agent spawn, not just at session start.
+# Legacy tier override env keys written by earlier CLI releases. Kept owned so
+# existing setups can still validate state, clean up automatic defaults on
+# configure/refresh, and restore pre-Router settings on unconfigure.
 SUBAGENT_TIER_ENV_KEYS = {
     "sonnet": "ANTHROPIC_DEFAULT_SONNET_MODEL",
     "opus": "ANTHROPIC_DEFAULT_OPUS_MODEL",
@@ -132,9 +129,9 @@ _OWNED_ENV_KEYS = (
     # Owned so the cap Router needs can be put back to whatever the user had,
     # and so it does not outlive the Router models it protects.
     AUTO_COMPACT_WINDOW_ENV,
-    # Owned because 'ramp router subagents' writes them, and a value naming a
-    # Router-served model is meaningless once Router is unconfigured: left
-    # behind, every sub-agent spawn would fail against the restored gateway.
+    # Owned for backward compatibility with earlier CLIs that wrote them: a
+    # value naming a Router-served model is meaningless once Router is
+    # unconfigured and must be restored cleanly.
     *SUBAGENT_ENV_KEYS,
 )
 # Keys owned only since the feature that writes them shipped. A state file
@@ -152,10 +149,10 @@ _ENV_KEYS_OWNED_LATER = (
     AUTO_COMPACT_WINDOW_ENV,
     *SUBAGENT_ENV_KEYS,
 )
-# Keys plan_configuration itself writes. Tier settings are applied separately
-# through plan_subagent_update, so this first pass must not claim values it
-# merely passed through: doing so would make a later unconfigure mistake the
-# user's own tier edit for a Router write and replace it with an older snapshot.
+# Keys plan_configuration itself writes. Legacy tier settings are not written
+# by configure, so this pass must not claim values it merely passed through:
+# doing so would make a later unconfigure mistake the user's own tier edit for
+# a Router write and replace it with an older snapshot.
 _CONFIGURE_WRITTEN_ENV_KEYS = tuple(
     key for key in _OWNED_ENV_KEYS if key not in SUBAGENT_ENV_KEYS
 )
@@ -1169,87 +1166,6 @@ def plan_original_settings(state: dict) -> dict:
     return overlay
 
 
-def plan_subagent_update(
-    settings: dict,
-    path: Path,
-    state: dict,
-    tiers: dict[str, str | None],
-    *,
-    display_names: dict[str, str] | None = None,
-    automatic_tiers: set[str] | None = None,
-) -> tuple[dict, dict]:
-    """Return the settings and state after pointing sub-agent tiers at models.
-
-    A string points the tier's variable at that model and writes its real
-    display name. Claude Code otherwise labels the tier as Sonnet, Opus, Haiku,
-    or Fable even when a gateway runs a different model. None removes the model
-    and Router-owned name override so the tier falls back to Claude Code's own
-    default.
-
-    ``automatic_tiers`` records which writes came from configure defaults.
-    Passing an empty set marks every tier in this update as a manual choice.
-    Omitting it preserves provenance for callers that only update the receipt.
-
-    The state advances the same way plan_configuration records its writes: the
-    written values move to what Router owns now, and a setting this state never
-    captured takes its snapshot from the settings as they are before this
-    write — the old file cannot say what the key held earlier, and unconfigure
-    has to restore the user's value, not delete it.
-    """
-    environment = _environment(settings, path)
-    updated_state = {
-        **state,
-        "env": dict(state["env"]),
-        "written": {**state["written"], "env": dict(state["written"]["env"])},
-    }
-    updated_environment = dict(environment)
-    display_names = display_names or {}
-    for tier, model in tiers.items():
-        values = {
-            SUBAGENT_TIER_ENV_KEYS[tier]: model,
-            SUBAGENT_TIER_NAME_ENV_KEYS[tier]: (
-                display_names.get(tier) if model is not None else None
-            ),
-        }
-        for key, value in values.items():
-            is_name = key == SUBAGENT_TIER_NAME_ENV_KEYS[tier]
-            if is_name and (
-                (
-                    key in updated_state["written"]["env"]
-                    and environment.get(key) != updated_state["written"]["env"][key]
-                )
-                or (key not in updated_state["written"]["env"] and key in environment)
-            ):
-                # A claimed name changed since Router wrote it, or an older
-                # receipt never claimed the existing name. Either is the
-                # user's label and must survive configure, refresh, and reset.
-                continue
-            # Snapshot on the first write of this key, not the first sighting.
-            # A snapshot taken at configure time cannot speak for a value the
-            # user hand-set between configure and the first subagents write:
-            # restoring that stale snapshot would revert the user's edit.
-            if key not in updated_state["written"]["env"]:
-                updated_state["env"][key] = {
-                    "present": key in environment,
-                    "value": environment.get(key),
-                }
-            if value is None:
-                updated_environment.pop(key, None)
-            else:
-                updated_environment[key] = value
-            updated_state["written"]["env"][key] = value
-    if automatic_tiers is not None:
-        automatic_defaults = dict(state.get(SUBAGENT_DEFAULTS_STATE_KEY, {}))
-        for tier, model in tiers.items():
-            if tier in automatic_tiers and model is not None:
-                automatic_defaults[tier] = model
-            else:
-                automatic_defaults.pop(tier, None)
-        updated_state[SUBAGENT_DEFAULTS_STATE_KEY] = automatic_defaults
-    updated = {**settings, "env": updated_environment}
-    return updated, updated_state
-
-
 def plan_automatic_subagent_cleanup(
     settings: dict, path: Path, state: dict
 ) -> tuple[dict, dict]:
@@ -1526,7 +1442,7 @@ def merge_states(
         "env": environment,
         "top_level": {**fresh["top_level"], **previous["top_level"]},
         # Written values advance to this configure's writes, except keys it
-        # does not write: a tier the subagents command owns keeps its record,
+        # does not write: a tier owned by an earlier CLI keeps its record,
         # or a refresh would orphan that write and unconfigure would leave the
         # Router-only model id behind.
         "written": {

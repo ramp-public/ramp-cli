@@ -49,7 +49,7 @@ function writeEntrypoint(p, packageName, directory = p.dist) {
   fs.copyFileSync(path.join(__dirname, 'npm-update.js'), path.join(directory, 'npm-update.js'));
   if (!p.entry) return;
   const file = path.join(directory, path.basename(p.entry));
-  const body = posixEntrypoint(p.executable, packageName);
+  const body = posixEntrypoint(p.executable, packageName, process.execPath);
   try { if (!fs.lstatSync(file).isSymbolicLink() && fs.readFileSync(file, 'utf8') === body) return; }
   catch { /* Absent: write it. */ }
   const next = `${file}.${process.pid}.tmp`;
@@ -122,7 +122,7 @@ function syncReceipt(options = {}) {
   const packageName = options.package || (options.command === 'router' ? '@ramp/router' : '@ramp/cli');
   if (!state || !options.globalInstall || !fs.existsSync(p.executable)) return;
   const updateContext = installationContext(options);
-  writeState(p, { ...state, package: packageName, ...(updateContext.kind === 'global' ? { updateContext } : {}) });
+  writeState(p, { ...state, package: packageName, nodePath: process.execPath, ...(updateContext.kind === 'global' ? { updateContext } : {}) });
   writeEntrypoint(p, packageName);
   refreshWindowsShortcut(p, packageName, options);
 }
@@ -131,12 +131,22 @@ async function refreshRouter(p, options) {
   const record = readState(p);
   if (!record?.refreshPending) return;
   try {
-    const env = { ...(options.env || process.env), RAMP_NO_UPDATE_CHECK: '1', RAMP_CLI_FORCE_UPDATE: '', RAMP_VERSION: '' };
+    const baseEnv = options.env || process.env;
+    const suppressed = !baseEnv.RAMP_NO_UPDATE_CHECK || baseEnv.RAMP_NPM_SUPPRESSED_UPDATE_CHECK === '1';
+    const env = {
+      ...baseEnv,
+      RAMP_NO_UPDATE_CHECK: '1',
+      ...(suppressed ? { RAMP_NPM_SUPPRESSED_UPDATE_CHECK: '1' } : {}),
+      RAMP_CLI_FORCE_UPDATE: '',
+      RAMP_VERSION: '',
+    };
     if (p.entry) env.PATH = `${p.dist}${path.delimiter}${env.PATH || ''}`;
-    const { stdout, stderr } = await (options.refreshRun || run)(p.executable, ['--no-input', 'router', 'refresh'], { env, timeout: 120_000, maxBuffer: 2_000_000, windowsHide: true });
+    const refreshArgs = ['--no-input', 'router', 'refresh'];
+    if (env.RAMP_ROUTER_REFRESH_MODELS_ONLY === '1' || record.refreshModelsOnly) refreshArgs.push('--models-only');
+    const { stdout, stderr } = await (options.refreshRun || run)(p.executable, refreshArgs, { env, timeout: 120_000, maxBuffer: 2_000_000, windowsHide: true });
     if (stdout) process.stdout.write(stdout);
     if (stderr) process.stderr.write(stderr);
-    writeState(p, { ...record, refreshPending: false });
+    writeState(p, { ...record, refreshPending: false, refreshModelsOnly: false });
   } catch (error) {
     console.error(`Ramp CLI updated, but Router refresh failed: ${error.stderr || error.message}\nRetry \`ramp router refresh\`. No skills were updated.`);
   }
@@ -191,7 +201,7 @@ async function install(options = {}) {
     if (existing && existing.platform === p.key && existing.executable === p.name && fs.existsSync(p.executable) && !force && (requested === 'latest' || requested === existing.version || (!env.RAMP_CLI_VERSION && isNewer(existing.version, requested)))) {
       // A newer runtime installed by another co-installed package stays put;
       // only an explicit pin or force-update may roll the shared runtime back.
-      writeState(p, { ...existing, package: packageName, updateContext });
+      writeState(p, { ...existing, package: packageName, nodePath: process.execPath, updateContext });
       writeEntrypoint(p, packageName);
       refreshWindowsShortcut(p, packageName, options);
       await refreshRouter(p, options);
@@ -227,7 +237,9 @@ async function install(options = {}) {
     }
     if (stdout.match(/\b\d+\.\d+\.\d+(?:-[\w.]+)?\b/)?.[0] !== version.slice(1)) throw new Error(`Downloaded Ramp CLI reported an unexpected version: ${stdout.trim()}`);
     if (!p.entry) writeEntrypoint(p, packageName, next);
-    fs.writeFileSync(path.join(next, 'install.json'), JSON.stringify({ owner: '@ramp/cli', package: packageName, version, platform: p.key, executable: p.name, sha256: expected, updateContext, refreshPending: Boolean(existing && (existing.version !== version || existing.refreshPending)) }, null, 2) + '\n');
+    const refreshPending = Boolean(existing && (existing.version !== version || existing.refreshPending));
+    const refreshModelsOnly = refreshPending && (env.RAMP_ROUTER_REFRESH_MODELS_ONLY === '1' || Boolean(existing?.refreshPending && existing?.refreshModelsOnly));
+    fs.writeFileSync(path.join(next, 'install.json'), JSON.stringify({ owner: '@ramp/cli', package: packageName, version, platform: p.key, executable: p.name, sha256: expected, nodePath: process.execPath, updateContext, refreshPending, ...(refreshModelsOnly ? { refreshModelsOnly: true } : {}) }, null, 2) + '\n');
     if (existing) fs.renameSync(p.dist, backup);
     try { fs.renameSync(next, p.dist); }
     catch (error) { if (existing) fs.renameSync(backup, p.dist); throw error; }

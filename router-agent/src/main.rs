@@ -13,7 +13,7 @@
 // A console program started by Task Scheduler opens a console window; this one has none.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use rrh::proxy::{self, Conn, Server};
+use rrh::proxy::{self, Server};
 use rrh::sync::{self, Scheduler};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -106,9 +106,36 @@ fn scheduler(args: &[String]) -> Option<Arc<Scheduler>> {
     }))
 }
 
+/// Bound graceful drain under launchd's 20s ExitTimeOut (systemd defaults to 90s).
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[cfg(unix)]
+fn spawn_signal_handler(tx: tokio::sync::watch::Sender<bool>) {
+    tokio::spawn(async move {
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+        match (sigterm.as_mut(), sigint.as_mut()) {
+            (Some(t), Some(i)) => {
+                tokio::select! {
+                    _ = t.recv() => {}
+                    _ = i.recv() => {}
+                }
+            }
+            (Some(t), None) => { let _ = t.recv().await; }
+            (None, Some(i)) => { let _ = i.recv().await; }
+            (None, None) => return,
+        }
+        let _ = tx.send(true);
+    });
+}
+
 async fn serve(args: Vec<String>) {
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    #[cfg(unix)]
+    spawn_signal_handler(shutdown_tx.clone());
     let scheduler = scheduler(&args);
     if let Some(s) = &scheduler {
+        s.set_shutdown(shutdown_tx.clone());
         tokio::spawn(s.clone().run());
     }
     let Some(port) = arg(&args, "--port").and_then(|p| p.parse::<u16>().ok()) else {
@@ -117,7 +144,7 @@ async fn serve(args: Vec<String>) {
             std::process::exit(2);
         }
         // background sync only: no listener
-        std::future::pending::<()>().await;
+        let _ = shutdown_rx.wait_for(|&v| v).await;
         return;
     };
     let log = arg(&args, "--log").map(PathBuf::from);
@@ -160,7 +187,10 @@ async fn serve(args: Vec<String>) {
                 // Keep syncing, and have ramp point coding agents at Router directly. Asked on
                 // every retry: a run that found the sync lock busy reconciled nothing.
                 s.refresh_now("listener_down");
-                tokio::time::sleep(s.interval()).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(s.interval()) => {}
+                    _ = shutdown_rx.wait_for(|&v| v) => return,
+                }
             }
         }
     };
@@ -179,24 +209,7 @@ async fn serve(args: Vec<String>) {
     }
     let server = Server::new(local_port, log, settings, version, scheduler);
     println!("ready");
-    loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("ramp-router-agent: accept failed: {e}");
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
-            }
-        };
-        let _ = stream.set_nodelay(true);
-        let server = server.clone();
-        tokio::spawn(async move {
-            let conn = Conn::new(peer);
-            let io = hyper_util::rt::TokioIo::new(stream);
-            let svc = hyper::service::service_fn(move |req| proxy::handle(server.clone(), conn.clone(), req));
-            let _ = hyper::server::conn::http1::Builder::new().keep_alive(true).serve_connection(io, svc).await;
-        });
-    }
+    proxy::serve_listener(listener, server, shutdown_rx, DRAIN_TIMEOUT).await;
 }
 
 fn main() {

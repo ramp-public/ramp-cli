@@ -55,6 +55,31 @@ def npm_entrypoint() -> Path | None:
     return entry if entry.is_file() and os.access(entry, os.X_OK) else None
 
 
+def _resolve_node_executable(record: dict[str, Any]) -> str | None:
+    """Resolve node from PATH, falling back to the path recorded at install time."""
+    node = shutil.which("node")
+    if node is not None:
+        return node
+    recorded = record.get("nodePath")
+    if isinstance(recorded, str) and recorded:
+        candidate = Path(recorded)
+        if (
+            candidate.is_absolute()
+            and candidate.is_file()
+            and os.access(candidate, os.X_OK)
+        ):
+            return str(candidate)
+    return None
+
+
+def npm_auto_updatable(record: dict[str, Any]) -> bool:
+    """Return True when an npm-managed install can safely auto-update unattended."""
+    if record_channel(record) != "public":
+        return False
+    context = record.get("updateContext")
+    return isinstance(context, dict) and context.get("kind") in ("global", "npx")
+
+
 def npm_update_command() -> list[str] | None:
     """The cache-independent npm updater installed beside this executable.
 
@@ -64,8 +89,10 @@ def npm_update_command() -> list[str] | None:
     if sys.platform == "win32":
         return None
     located = _located_record()
-    node = shutil.which("node")
-    if located is None or node is None:
+    if located is None:
+        return None
+    node = _resolve_node_executable(located[1])
+    if node is None:
         return None
     helper = located[0] / "npm-update.js"
     return [node, str(helper)] if helper.is_file() else None

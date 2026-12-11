@@ -57,7 +57,6 @@ def test_main_router_menu_has_short_choices_and_workspace():
         "keys",
         "refresh",
         "strategies",
-        "subagents",
         "ui",
         "unconfigure",
     }
@@ -68,7 +67,6 @@ def test_main_router_menu_has_short_choices_and_workspace():
     assert result.exit_code == 0, result.output
     assert "Connect harnesses." in result.output
     assert "Disconnect harnesses." in result.output
-    assert "Choose subagent models." in result.output
     assert "Manage the Router agent." in result.output
 
 

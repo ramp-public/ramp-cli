@@ -12,7 +12,7 @@ from pathlib import Path
 
 import click
 
-from ramp_cli import __version__
+from ramp_cli import __version__, claude_cowork
 from ramp_cli.commands import cursor, router_repo, router_schedule
 from ramp_cli.commands.router import (
     CLIENT_NAMES,
@@ -249,8 +249,16 @@ def _cursor_list_kept() -> bool:
         return False
 
 
-def _is_homebrew_install() -> bool:
-    """Return True if the running binary lives in the ramp-cli Homebrew Cellar.
+def _cowork_configured() -> bool:
+    """Whether setup configured Claude Desktop; its refresh also restarts the agent."""
+    try:
+        return claude_cowork.state_path().exists()
+    except Exception:
+        return False
+
+
+def _homebrew_prefix() -> Path | None:
+    """Return the Homebrew prefix when the running binary is in Cellar/ramp-cli.
 
     Matches paths like `/opt/homebrew/Cellar/ramp-cli/<ver>/...` (Apple Silicon),
     `/usr/local/Cellar/ramp-cli/<ver>/...` (Intel), and Linuxbrew. Does NOT
@@ -260,16 +268,49 @@ def _is_homebrew_install() -> bool:
     try:
         exe_parts = Path(sys.executable).resolve().parts
     except OSError:
-        return False
+        return None
     for i, part in enumerate(exe_parts[:-1]):
         if part == "Cellar" and exe_parts[i + 1] == "ramp-cli":
-            return True
-    return False
+            return Path(*exe_parts[:i])
+    return None
+
+
+def _is_homebrew_install() -> bool:
+    """Return True if the running binary lives in the ramp-cli Homebrew Cellar."""
+    return _homebrew_prefix() is not None
+
+
+def _homebrew_brew_executable() -> Path | None:
+    """Locate the brew executable for a Homebrew install, or None."""
+    prefix = _homebrew_prefix()
+    if prefix is not None:
+        candidate = prefix / "bin" / "brew"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    resolved = shutil.which("brew")
+    return Path(resolved) if resolved else None
+
+
+def _homebrew_ramp_executable() -> Path | None:
+    """Locate the Homebrew-linked ramp executable, or None."""
+    prefix = _homebrew_prefix()
+    if prefix is not None:
+        candidate = prefix / "bin" / "ramp"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    resolved = shutil.which("ramp")
+    return Path(resolved) if resolved else None
 
 
 @click.command("update")
 @click.option("--_npm-validate", is_flag=True, hidden=True)
-def update_cmd(_npm_validate: bool = False) -> None:
+@click.option(
+    "--background",
+    is_flag=True,
+    hidden=True,
+    help="Unattended update (the Router agent's): refresh models only.",
+)
+def update_cmd(_npm_validate: bool = False, background: bool = False) -> None:
     """Update ramp CLI to the latest version."""
     suppress_next_update_notice()
     # npm entrypoints use the native parser as a side-effect-free preflight.
@@ -312,64 +353,106 @@ def update_cmd(_npm_validate: bool = False) -> None:
 
     router_clients = configured_router_clients()
     cursor_listed = _cursor_list_kept()
-    refresh_router = bool(router_clients) or cursor_listed or _cursor_agent_installed()
-    if _is_homebrew_install():
-        click.echo("This ramp was installed via Homebrew. Run:")
-        command = "brew update && brew upgrade ramp-cli"
-        if refresh_router:
-            command += " && ramp router refresh"
-        click.echo(f"  {command}")
-        return
-
-    windows = sys.platform == "win32"
-    if not windows and not shutil.which("curl"):
-        raise click.ClickException(
-            "curl is required for updates. Install curl and try again."
-        )
-
-    click.echo("Installing...")
-    installed_executable = _installed_executable()
-    if windows:
-        # Windows has no sh; the PowerShell installer takes options from the
-        # environment, since `irm | iex` can't pass arguments.
-        install_command = _WINDOWS_INSTALL_COMMAND
-        run = subprocess.run(
-            [
-                "powershell.exe",
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                f"irm {_WINDOWS_INSTALL_URL} | iex",
-            ],
-            env={**os.environ, "RAMP_NO_SKILLS": "1"},
-            capture_output=True,
-            text=True,
-            # Windows PowerShell writes to a pipe in the console code page,
-            # which need not match Python's locale encoding.
-            errors="replace",
-        )
-    else:
-        install_command = (
-            'tmp="$(mktemp)" && trap \'rm -f "$tmp"\' 0 && '
-            f'curl -fsSL {_INSTALL_URL} -o "$tmp" && sh "$tmp" --no-skills'
-        )
-        run = subprocess.run(
-            ["sh", "-c", install_command], capture_output=True, text=True
-        )
-    if run.returncode != 0:
-        detail = "\n".join(
-            part.strip()
-            for part in (run.stderr, run.stdout)
-            if isinstance(part, str) and part.strip()
-        )
-        if detail:
-            click.echo(detail, err=True)
-        raise click.ClickException(f"Update failed. Try manually:\n  {install_command}")
-    click.echo(
-        "Ramp CLI update succeeded; the installed binary passed checksum verification."
+    refresh_router = (
+        bool(router_clients)
+        or cursor_listed
+        or _cursor_agent_installed()
+        # Desktop alone still runs the agent, which only a refresh restarts on
+        # the new binary.
+        or _cowork_configured()
     )
-    _warn_if_shadowed(installed_executable)
+    windows = sys.platform == "win32"
+    if _is_homebrew_install():
+        if not background:
+            click.echo("This ramp was installed via Homebrew. Run:")
+            command = "brew update && brew upgrade ramp-cli"
+            if refresh_router:
+                command += " && ramp router refresh"
+            click.echo(f"  {command}")
+            return
+        brew = _homebrew_brew_executable()
+        if brew is None:
+            raise click.ClickException(
+                "brew is required for Homebrew updates. Install Homebrew and try again."
+            )
+        brew_env = {**os.environ, "HOMEBREW_NO_ENV_HINTS": "1"}
+        for brew_args in ([str(brew), "update"], [str(brew), "upgrade", "ramp-cli"]):
+            run = subprocess.run(
+                brew_args,
+                capture_output=True,
+                text=True,
+                env=brew_env,
+            )
+            if run.returncode != 0:
+                detail = "\n".join(
+                    part.strip()
+                    for part in (run.stderr, run.stdout)
+                    if isinstance(part, str) and part.strip()
+                )
+                if detail:
+                    click.echo(detail, err=True)
+                raise click.ClickException(
+                    "Homebrew update failed. Try manually:\n  brew update && brew upgrade ramp-cli"
+                )
+        installed_executable = _homebrew_ramp_executable() or _installed_executable()
+        click.echo("Ramp CLI update succeeded via Homebrew.")
+    else:
+        if not windows and not shutil.which("curl"):
+            raise click.ClickException(
+                "curl is required for updates. Install curl and try again."
+            )
+
+        click.echo("Installing...")
+        installed_executable = _installed_executable()
+        if windows:
+            # Windows has no sh; the PowerShell installer takes options from the
+            # environment, since `irm | iex` can't pass arguments.
+            install_command = _WINDOWS_INSTALL_COMMAND
+            windows_env = {**os.environ, "RAMP_NO_SKILLS": "1"}
+            if background:
+                windows_env["RAMP_NO_MODIFY_PATH"] = "1"
+            run = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    f"irm {_WINDOWS_INSTALL_URL} | iex",
+                ],
+                env=windows_env,
+                capture_output=True,
+                text=True,
+                # Windows PowerShell writes to a pipe in the console code page,
+                # which need not match Python's locale encoding.
+                errors="replace",
+            )
+        else:
+            install_flags = (
+                "--no-skills --no-modify-path" if background else "--no-skills"
+            )
+            install_command = (
+                'tmp="$(mktemp)" && trap \'rm -f "$tmp"\' 0 && '
+                f'curl -fsSL {_INSTALL_URL} -o "$tmp" && sh "$tmp" {install_flags}'
+            )
+            run = subprocess.run(
+                ["sh", "-c", install_command], capture_output=True, text=True
+            )
+        if run.returncode != 0:
+            detail = "\n".join(
+                part.strip()
+                for part in (run.stderr, run.stdout)
+                if isinstance(part, str) and part.strip()
+            )
+            if detail:
+                click.echo(detail, err=True)
+            raise click.ClickException(
+                f"Update failed. Try manually:\n  {install_command}"
+            )
+        click.echo(
+            "Ramp CLI update succeeded; the installed binary passed checksum verification."
+        )
+        _warn_if_shadowed(installed_executable)
 
     if refresh_router:
         if router_clients or cursor_listed:
@@ -385,8 +468,16 @@ def update_cmd(_npm_validate: bool = False) -> None:
         # credentials already stored for each configured agent. A Cursor-only
         # setup has nothing to refresh, but refresh re-renders its agent so
         # the updated binary replaces the one still running.
+        # Unattended, a full refresh would quietly undo settings the user
+        # changed since setup (Pi's default provider, say); a models-only one
+        # keeps them, as the background sync does, and still restarts the agent.
+        refresh_arguments = (
+            ("--no-input", "router", "refresh", "--models-only")
+            if background
+            else ("router", "refresh")
+        )
         refresh_command = _installed_invocation(
-            installed_executable, "router", "refresh"
+            installed_executable, *refresh_arguments
         )
         refresh = subprocess.run(refresh_command)
         if refresh.returncode == EXIT_AUTH_REQUIRED:

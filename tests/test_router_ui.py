@@ -298,12 +298,6 @@ class FakeService:
         self.calls.append(("command", arguments))
         return "Completed."
 
-    def subagents(self):
-        return {
-            "models": [("Served model", "served-id")],
-            "tiers": dict.fromkeys(router.SUBAGENT_TIERS),
-        }
-
     def legacy_settings_for(self, _secret):
         return {
             "allow_flex_tier_default": True,

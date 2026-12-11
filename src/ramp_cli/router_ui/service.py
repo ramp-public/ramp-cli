@@ -1217,9 +1217,6 @@ class RouterService:
         for entry in entries:
             if statuses.get(entry["id"]):
                 entry["status"] = statuses[entry["id"]]
-            # Claude Code's subagent tiers show as rows under it, read locally.
-            if entry["id"] == "claude-code" and entry["configured"]:
-                entry["subagents"] = self.subagent_tiers()
         return entries
 
     def harness_editor(self, client: str) -> dict:
@@ -1439,60 +1436,6 @@ class RouterService:
             if value:
                 arguments.extend([flag, value])
         return self.command(arguments, secret=secret)
-
-    @cached
-    def subagents_available(self) -> bool:
-        """Subagent tiers live in Claude Code's Router config, so need one."""
-        path = router._client_config_path("claude-code")
-        return claude_code.state_path(path).exists()
-
-    def subagents(self) -> dict:
-        path = router._client_config_path("claude-code")
-        claude_code.read_state(path)
-        key = router._stored_router_api_key("claude-code", path)
-        models = router._fetch_models(
-            key,
-            claude_code_view=True,
-            model_view="all",
-            base_url=router._configured_claude_code_router_url(path),
-        )
-        environment = claude_code.read_settings(path).get("env") or {}
-        # Newest releases first, as in the harness model picker.
-        models = sorted(models, key=lambda model: -model.created)
-        return {
-            "models": [(model.metadata.display_name, model.id) for model in models],
-            "prices": harness.prices(models),
-            "tiers": {
-                tier: environment.get(claude_code.SUBAGENT_TIER_ENV_KEYS[tier])
-                for tier in router.SUBAGENT_TIERS
-            },
-        }
-
-    def subagent_tiers(self) -> dict[str, str | None] | None:
-        """Each subagent tier's model override; None when unreadable."""
-        if not self.subagents_available():
-            return None
-        path = router._client_config_path("claude-code")
-        try:
-            environment = claude_code.read_settings(path).get("env")
-        except (click.ClickException, OSError, UnicodeError, ValueError):
-            return None
-        environment = environment if isinstance(environment, dict) else {}
-        return {
-            tier: environment.get(claude_code.SUBAGENT_TIER_ENV_KEYS[tier])
-            for tier in router.SUBAGENT_TIERS
-        }
-
-    @mutation
-    def save_subagent(self, tier: str, model: str | None) -> None:
-        """Point one subagent tier at a model; None restores Claude Code's."""
-        if model is not None:
-            self.command(["subagents", f"--{tier}", model])
-            return
-        # Clearing only removes local keys, so it works with Router unreachable.
-        path = router._client_config_path("claude-code")
-        claude_code.read_state(path)
-        router._write_subagent_tiers(path, {tier: None}, [])
 
     def legacy_settings_for(self, secret: str) -> dict:
         return router._strategy_settings_request(secret)

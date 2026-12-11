@@ -270,3 +270,80 @@ test('unrelated native probe failures never enable legacy fallback', async t => 
     assert.deepEqual(fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse), [['update', '--_npm-validate']]);
   }
 });
+
+test('background npm update passes models-only refresh env and appends node bin dir to PATH', async t => {
+  const p = sandbox(t);
+  await install({ ...p, download: (await fixture(p.home)).download });
+  const state = JSON.parse(fs.readFileSync(p.state));
+  assert.equal(state.nodePath, process.execPath);
+  fs.writeFileSync(p.state, JSON.stringify({ ...state, package: '@ramp/router', updateContext: globalContext(p) }));
+  let capturedEnv;
+  await realUpdate({
+    directory: p.dist,
+    args: ['--no-input', 'update', '--background'],
+    env: { ...p.env, PATH: '/usr/bin:/bin' },
+    validate: async () => {},
+    write() {},
+    execute: async (_cmd, env) => { capturedEnv = env; },
+  });
+  assert.equal(capturedEnv.RAMP_ROUTER_REFRESH_MODELS_ONLY, '1');
+  assert.equal(capturedEnv.RAMP_NPM_SUPPRESSED_UPDATE_CHECK, '1');
+  assert.ok(capturedEnv.PATH.split(path.delimiter).includes(path.dirname(process.execPath)));
+});
+
+test('installer refreshRouter forwards --models-only when RAMP_ROUTER_REFRESH_MODELS_ONLY=1', async t => {
+  const p = sandbox(t);
+  await install({ ...p, env: { ...p.env, RAMP_CLI_VERSION: 'v0.2.100' }, download: (await fixture(p.home, { version: 'v0.2.100' })).download });
+  const calls = [];
+  let refreshEnv;
+  await install({
+    ...p,
+    env: { ...p.env, RAMP_CLI_VERSION: 'v0.2.117', RAMP_ROUTER_REFRESH_MODELS_ONLY: '1' },
+    download: (await fixture(p.home, { version: 'v0.2.117' })).download,
+    refreshRun: async (_exe, args, opts) => { calls.push(args); refreshEnv = opts.env; return { stdout: '', stderr: '' }; },
+  });
+  assert.deepEqual(calls, [['--no-input', 'router', 'refresh', '--models-only']]);
+  assert.equal(refreshEnv.RAMP_NO_UPDATE_CHECK, '1');
+  assert.equal(refreshEnv.RAMP_NPM_SUPPRESSED_UPDATE_CHECK, '1');
+});
+
+test('installer refreshRouter preserves explicit RAMP_NO_UPDATE_CHECK without suppression marker', async t => {
+  const p = sandbox(t);
+  await install({ ...p, env: { ...p.env, RAMP_CLI_VERSION: 'v0.2.100' }, download: (await fixture(p.home, { version: 'v0.2.100' })).download });
+  let refreshEnv;
+  await install({
+    ...p,
+    env: { ...p.env, RAMP_CLI_VERSION: 'v0.2.117', RAMP_NO_UPDATE_CHECK: '1', RAMP_ROUTER_REFRESH_MODELS_ONLY: '1' },
+    download: (await fixture(p.home, { version: 'v0.2.117' })).download,
+    refreshRun: async (_exe, _args, opts) => { refreshEnv = opts.env; return { stdout: '', stderr: '' }; },
+  });
+  assert.equal(refreshEnv.RAMP_NO_UPDATE_CHECK, '1');
+  assert.equal(refreshEnv.RAMP_NPM_SUPPRESSED_UPDATE_CHECK, undefined);
+});
+
+test('failed models-only refresh keeps models-only mode on retry', async t => {
+  const p = sandbox(t);
+  await install({ ...p, env: { ...p.env, RAMP_CLI_VERSION: 'v0.2.100' }, download: (await fixture(p.home, { version: 'v0.2.100' })).download });
+  const dl117 = (await fixture(p.home, { version: 'v0.2.117' })).download;
+  await install({
+    ...p,
+    env: { ...p.env, RAMP_CLI_VERSION: 'v0.2.117', RAMP_ROUTER_REFRESH_MODELS_ONLY: '1' },
+    download: dl117,
+    refreshRun: async () => { throw new Error('Router offline'); },
+  });
+  const pendingState = JSON.parse(fs.readFileSync(p.state));
+  assert.equal(pendingState.refreshPending, true);
+  assert.equal(pendingState.refreshModelsOnly, true);
+
+  const retryCalls = [];
+  await install({
+    ...p,
+    env: { ...p.env, RAMP_CLI_VERSION: 'v0.2.117' },
+    download: dl117,
+    refreshRun: async (_exe, args) => { retryCalls.push(args); return { stdout: '', stderr: '' }; },
+  });
+  assert.deepEqual(retryCalls, [['--no-input', 'router', 'refresh', '--models-only']]);
+  const doneState = JSON.parse(fs.readFileSync(p.state));
+  assert.equal(doneState.refreshPending, false);
+  assert.equal(doneState.refreshModelsOnly, false);
+});

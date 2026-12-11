@@ -1053,6 +1053,62 @@ pub async fn handle(server: Arc<Server>, conn: Arc<Conn>, req: Request<Incoming>
     Ok(out.body(relay.boxed()).unwrap_or_else(|_| json_response(StatusCode::BAD_GATEWAY, error_json("Router could not be reached"), true)))
 }
 
+/// Accept HTTP/1.1 connections until `shutdown` becomes `true`, then stop
+/// accepting and wait up to `drain_timeout` for in-flight requests (including
+/// active streaming responses) to finish while closing idle keep-alive sockets.
+async fn wait_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&v| v).await;
+}
+
+pub async fn serve_listener(
+    listener: tokio::net::TcpListener,
+    server: Arc<Server>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    drain_timeout: Duration,
+) {
+    let (drain_tx, mut drain_rx) = tokio::sync::mpsc::channel::<()>(1);
+    loop {
+        let (stream, peer) = tokio::select! {
+            biased;
+            _ = wait_shutdown(&mut shutdown) => break,
+            res = listener.accept() => match res {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("ramp-router-agent: accept failed: {e}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            },
+        };
+        let _ = stream.set_nodelay(true);
+        let server = server.clone();
+        let mut conn_shutdown = shutdown.clone();
+        let conn_guard = drain_tx.clone();
+        tokio::spawn(async move {
+            let _guard = conn_guard;
+            let conn = Conn::new(peer);
+            let io = hyper_util::rt::TokioIo::new(stream);
+            let svc = hyper::service::service_fn(move |req| handle(server.clone(), conn.clone(), req));
+            let mut http = std::pin::pin!(
+                hyper::server::conn::http1::Builder::new()
+                    .keep_alive(true)
+                    .serve_connection(io, svc)
+            );
+            let draining = tokio::select! {
+                _ = http.as_mut() => false,
+                _ = async { let _ = conn_shutdown.wait_for(|&v| v).await; } => true,
+            };
+            if draining {
+                http.as_mut().graceful_shutdown();
+                let _ = http.await;
+            }
+        });
+    }
+    drop(listener);
+    drop(drain_tx);
+    let _ = tokio::time::timeout(drain_timeout, drain_rx.recv()).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

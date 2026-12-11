@@ -61,6 +61,7 @@ async function launch(executable, args, stdio = 'inherit', workspace = false, ne
     // npm owns updates (see update-guard.js). With the guarded entrypoint first
     // on PATH, a native CLI that looks itself up (e.g. for agent hooks) finds a
     // stable, guarded `ramp` rather than a temporary npx shim.
+    if (!env.RAMP_NO_UPDATE_CHECK) env.RAMP_NPM_SUPPRESSED_UPDATE_CHECK = '1';
     env.RAMP_NO_UPDATE_CHECK = '1';
     const { entry } = paths();
     if (entry && fs.existsSync(entry)) env.PATH = `${path.dirname(entry)}${path.delimiter}${env.PATH || ''}`;

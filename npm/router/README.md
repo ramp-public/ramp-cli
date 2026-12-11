@@ -1,6 +1,6 @@
 # @ramp/router
 
-Install the Ramp CLI and open the Router workspace to connect coding agents and desktop apps, manage API keys, edit routing strategies, and choose subagent models.
+Install the Ramp CLI and open the Router workspace to connect coding agents and desktop apps, manage API keys, and edit routing strategies.
 
 ## Install
 
@@ -33,7 +33,7 @@ router configure codex               # Configure a specific harness
 router status                        # View current Router connection and agent status
 ```
 
-Interactive `router configure`, `keys`, `strategies`, `account`, and `subagents` open their workspace screens.
+Interactive `router configure`, `keys`, `strategies`, and `account` open their workspace screens.
 
 For scripts and AI agents:
 

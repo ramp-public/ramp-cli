@@ -264,6 +264,103 @@ async fn oversized_chunked_upload_is_forwarded_without_loss() {
     upstream.abort();
 }
 
+#[tokio::test]
+async fn graceful_shutdown_drains_inflight_response_and_closes_idle_keepalive() {
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let started_tx = Arc::new(tokio::sync::Mutex::new(Some(started_tx)));
+    let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+    let upstream = tokio::spawn(async move {
+        while let Ok((stream, _)) = upstream_listener.accept().await {
+            let started_tx = started_tx.clone();
+            let release_rx = release_rx.clone();
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let started_tx = started_tx.clone();
+                    let release_rx = release_rx.clone();
+                    async move {
+                        let slow = req.uri().path().ends_with("/slow");
+                        let _ = req.into_body().collect().await;
+                        if slow {
+                            if let Some(tx) = started_tx.lock().await.take() {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = release_rx.lock().await.take() {
+                                let _ = rx.await;
+                            }
+                        }
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"complete-stream"))))
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new().keep_alive(true).serve_connection(TokioIo::new(stream), svc).await;
+            });
+        }
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let dir = std::env::temp_dir().join(format!("rrh-drain-{}-{}", std::process::id(), port));
+    let _cleanup = Cleanup(Some(dir.clone()));
+    let settings = dir.join("settings.json");
+    let credentials = dir.join("router-agent-credentials");
+    std::fs::create_dir_all(&credentials).unwrap();
+    #[cfg(windows)]
+    private_on_windows(&dir);
+    std::fs::write(&settings, br#"{"enabled":true}"#).unwrap();
+    let record = credentials.join(format!("{:x}.json", Sha256::digest(TOKEN.as_bytes())));
+    std::fs::write(&record, br#"{"upstream":"api.router.com","api_key":"real-upstream-key"}"#).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut server = Server::new(port, None, Some(settings), "0.0.0-test".into(), None);
+    Arc::get_mut(&mut server).unwrap().upstream_override = Some(format!("http://127.0.0.1:{upstream_port}"));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(rrh::proxy::serve_listener(
+        listener,
+        server,
+        shutdown_rx,
+        std::time::Duration::from_secs(5),
+    ));
+
+    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new()).build_http::<Full<Bytes>>();
+    // Open an idle keep-alive connection first via /health.
+    let health = client.request(Request::get(format!("http://127.0.0.1:{port}{}", rrh::proxy::HEALTH_PATH)).body(Full::new(Bytes::new())).unwrap()).await.unwrap();
+    assert_eq!(health.status(), 200);
+    let _ = health.into_body().collect().await.unwrap();
+
+    // Start an in-flight slow request on a second connection.
+    let slow_req = tokio::spawn({
+        let client = client.clone();
+        async move {
+            let req = Request::get(format!("http://127.0.0.1:{port}/u/api.router.com/v1/slow"))
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let resp = client.request(req).await.unwrap();
+            assert_eq!(resp.status(), 200);
+            resp.into_body().collect().await.unwrap().to_bytes()
+        }
+    });
+
+    // Wait until upstream has received the slow request, then trigger shutdown.
+    started_rx.await.unwrap();
+    shutdown_tx.send(true).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // Server must still be draining while the in-flight request is active.
+    assert!(!task.is_finished(), "server exited before in-flight request finished");
+
+    // Release upstream response; in-flight request must complete intact and server must exit promptly.
+    release_tx.send(()).unwrap();
+    let body = slow_req.await.unwrap();
+    assert_eq!(&body[..], b"complete-stream");
+    tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .expect("server did not exit promptly after in-flight request drained")
+        .unwrap();
+    upstream.abort();
+}
+
 /// How the compression-test upstream answers a compressed body.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Answer {

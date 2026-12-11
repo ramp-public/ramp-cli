@@ -1190,6 +1190,7 @@ _COMPACT_MODEL_FIELDS = (
     "display_name",
     "provider",
     "status",
+    "surfaces",
     "context_window",
     "max_output_tokens",
     "input_modalities",
@@ -1232,8 +1233,26 @@ def _is_callable_model(row: dict) -> bool:
     return True
 
 
+def _compact_requestable_models(items: object) -> object:
+    if not isinstance(items, list):
+        return items
+    trimmed: list[dict | str] = []
+    for item in items:
+        if isinstance(item, dict):
+            entry = {key: item[key] for key in ("name", "route") if item.get(key)}
+            if entry:
+                trimmed.append(entry)
+        elif isinstance(item, str):
+            trimmed.append(item)
+    return trimmed
+
+
 def _compact_model(row: dict) -> dict:
     compacted = {field: row[field] for field in _COMPACT_MODEL_FIELDS if field in row}
+    if "requestable_models" in compacted:
+        compacted["requestable_models"] = _compact_requestable_models(
+            compacted["requestable_models"]
+        )
     if row.get("managed_alias") is not None:
         compacted["managed_alias"] = row["managed_alias"]
     return compacted

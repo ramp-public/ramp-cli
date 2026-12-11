@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import time
 from contextlib import contextmanager
@@ -12,7 +13,7 @@ import httpx
 import pytest
 from click.testing import CliRunner
 
-from ramp_cli import version_check
+from ramp_cli import install_record, version_check
 from ramp_cli.commands import update as update_module
 from ramp_cli.commands.update import _is_homebrew_install
 from ramp_cli.main import cli, main
@@ -329,6 +330,49 @@ class TestUpdateAvailable:
             "/usr/local/bin/ramp",
             "router",
             "refresh",
+        ]
+
+    @patch("ramp_cli.commands.update._cowork_configured", return_value=True)
+    @patch("ramp_cli.commands.update._cursor_agent_installed", return_value=False)
+    @patch("ramp_cli.commands.update._cursor_list_kept", return_value=False)
+    @patch("ramp_cli.commands.update.configured_router_clients", return_value=())
+    @patch("ramp_cli.commands.update._is_homebrew_install", return_value=False)
+    @patch("ramp_cli.commands.update.suppress_next_update_notice")
+    @patch("ramp_cli.commands.update.subprocess.run")
+    @patch("ramp_cli.commands.update.shutil.which", return_value="/usr/bin/curl")
+    @patch("ramp_cli.commands.update.latest_version", return_value="0.2.0")
+    @patch("ramp_cli.commands.update.__version__", "0.1.3")
+    def test_background_update_refreshes_desktop_only_agent_models_only(
+        self,
+        mock_latest,
+        mock_which,
+        mock_run,
+        mock_notice,
+        mock_brew,
+        mock_clients,
+        mock_cursor_list,
+        mock_cursor_agent,
+        mock_cowork,
+        isolated_config,
+    ):
+        mock_which.side_effect = lambda command: {
+            "curl": "/usr/bin/curl",
+            "ramp": "/usr/local/bin/ramp",
+        }[command]
+        mock_run.side_effect = [MagicMock(returncode=0), MagicMock(returncode=0)]
+
+        result = _invoke(
+            ["update", "--background"],
+            env={"RAMP_INSTALL_DIR": "/usr/local/bin"},
+        )
+
+        assert result.exit_code == 0, result.output
+        assert mock_run.call_args_list[1].args[0] == [
+            str(Path("/usr/local/bin") / "ramp"),
+            "--no-input",
+            "router",
+            "refresh",
+            "--models-only",
         ]
         mock_notice.assert_called_once_with()
 
@@ -703,6 +747,108 @@ class TestUpdateHomebrew:
         assert result.exit_code == 0
         assert "brew upgrade ramp-cli && ramp router refresh" in result.output
 
+    @patch("ramp_cli.commands.update._cowork_configured", return_value=False)
+    @patch("ramp_cli.commands.update._cursor_agent_installed", return_value=False)
+    @patch("ramp_cli.commands.update._cursor_list_kept", return_value=False)
+    @patch(
+        "ramp_cli.commands.update.configured_router_clients",
+        return_value=("pi",),
+    )
+    @patch("ramp_cli.commands.update._homebrew_ramp_executable")
+    @patch("ramp_cli.commands.update._homebrew_brew_executable")
+    @patch("ramp_cli.commands.update._is_homebrew_install", return_value=True)
+    @patch("ramp_cli.commands.update.suppress_next_update_notice")
+    @patch("ramp_cli.commands.update.subprocess.run")
+    @patch("ramp_cli.commands.update.latest_version", return_value="0.2.0")
+    @patch("ramp_cli.commands.update.__version__", "0.1.3")
+    def test_homebrew_background_update_runs_brew_and_models_only_refresh(
+        self,
+        mock_latest,
+        mock_run,
+        mock_notice,
+        mock_is_brew,
+        mock_brew_bin,
+        mock_brew_ramp,
+        mock_clients,
+        mock_cursor_list,
+        mock_cursor_agent,
+        mock_cowork,
+        isolated_config,
+    ):
+        mock_brew_bin.return_value = Path("/opt/homebrew/bin/brew")
+        mock_brew_ramp.return_value = Path("/opt/homebrew/bin/ramp")
+        mock_run.side_effect = [
+            MagicMock(returncode=0, stdout="", stderr=""),
+            MagicMock(returncode=0, stdout="", stderr=""),
+            MagicMock(returncode=0),
+        ]
+
+        result = _invoke(["update", "--background"])
+
+        assert result.exit_code == 0, result.output
+        assert [c.args[0] for c in mock_run.call_args_list] == [
+            [str(Path("/opt/homebrew/bin/brew")), "update"],
+            [str(Path("/opt/homebrew/bin/brew")), "upgrade", "ramp-cli"],
+            [
+                str(Path("/opt/homebrew/bin/ramp")),
+                "--no-input",
+                "router",
+                "refresh",
+                "--models-only",
+            ],
+        ]
+
+    @patch("ramp_cli.commands.update._homebrew_brew_executable")
+    @patch("ramp_cli.commands.update._is_homebrew_install", return_value=True)
+    @patch("ramp_cli.commands.update.suppress_next_update_notice")
+    @patch("ramp_cli.commands.update.subprocess.run")
+    @patch("ramp_cli.commands.update.latest_version", return_value="0.2.0")
+    @patch("ramp_cli.commands.update.__version__", "0.1.3")
+    def test_homebrew_background_update_surfaces_brew_failure(
+        self,
+        mock_latest,
+        mock_run,
+        mock_notice,
+        mock_is_brew,
+        mock_brew_bin,
+        isolated_config,
+    ):
+        mock_brew_bin.return_value = Path("/opt/homebrew/bin/brew")
+        mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="brew error")
+
+        result = _invoke(["update", "--background"])
+
+        assert result.exit_code != 0
+        assert "Homebrew update failed" in result.output
+
+    def test_npm_update_command_falls_back_to_recorded_node_path(
+        self, tmp_path, monkeypatch
+    ):
+        dist = tmp_path / "dist"
+        dist.mkdir()
+        fake_node = tmp_path / "nvm" / "node"
+        fake_node.parent.mkdir()
+        fake_node.write_text("#!/bin/sh\n")
+        fake_node.chmod(0o755)
+        helper = dist / "npm-update.js"
+        helper.write_text("// helper\n")
+        (dist / "install.json").write_text(
+            json.dumps(
+                {
+                    "owner": "@ramp/cli",
+                    "package": "@ramp/router",
+                    "nodePath": str(fake_node),
+                }
+            )
+        )
+        fake_exe = dist / "ramp-darwin-arm64"
+        fake_exe.write_text("#!/bin/sh\n")
+        monkeypatch.setattr(install_record.sys, "platform", "darwin")
+        monkeypatch.setattr(install_record.sys, "executable", str(fake_exe))
+        monkeypatch.setattr(install_record.shutil, "which", lambda _: None)
+
+        assert install_record.npm_update_command() == [str(fake_node), str(helper)]
+
     @patch("ramp_cli.commands.update.sys")
     def test_detects_apple_silicon_homebrew_path(self, mock_sys):
         mock_sys.executable = (
@@ -1069,3 +1215,38 @@ def test_windows_shadow_hint_uses_powershell_syntax(capsys):
     assert f"  $env:Path = '{folder};' + $env:Path" in output
     assert "Run the updated CLI directly in PowerShell:" in output
     assert "Use the updated CLI in this PowerShell window with:" in output
+
+
+def test_background_update_skips_path_modification_on_windows_and_posix(monkeypatch):
+    for platform in ("win32", "darwin"):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(update_module.sys, "platform", platform)
+        monkeypatch.setattr(update_module, "npm_install_record", lambda: None)
+        monkeypatch.setattr(update_module, "latest_version", lambda **_: "99.0.0")
+        monkeypatch.setattr(update_module, "_is_homebrew_install", lambda: False)
+        monkeypatch.setattr(update_module, "configured_router_clients", lambda: [])
+        monkeypatch.setattr(update_module, "_cursor_list_kept", lambda: False)
+        monkeypatch.setattr(update_module, "_cursor_agent_installed", lambda: False)
+        monkeypatch.setattr(update_module, "_cowork_configured", lambda: False)
+        monkeypatch.setattr(update_module, "_warn_if_shadowed", lambda _: None)
+        monkeypatch.setattr(
+            update_module, "_offer_optional_skills_update", lambda _: None
+        )
+        monkeypatch.setattr(update_module.shutil, "which", lambda name: "/usr/bin/curl")
+        monkeypatch.setattr(update_module.subprocess, "run", fake_run)
+
+        result = CliRunner().invoke(update_module.update_cmd, ["--background"])
+        assert result.exit_code == 0, result.output
+        assert len(calls) == 1
+        cmd, kwargs = calls[0]
+        if platform == "win32":
+            assert kwargs["env"].get("RAMP_NO_MODIFY_PATH") == "1"
+            assert kwargs["env"].get("RAMP_NO_SKILLS") == "1"
+        else:
+            assert "--no-modify-path" in cmd[-1]
+            assert "--no-skills" in cmd[-1]

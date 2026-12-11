@@ -138,6 +138,10 @@ def _job_environment() -> dict[str, str]:
         source.pop("CODEX_HOME", None)
     environment = {"PATH": source.get("PATH") or _FALLBACK_PATH}
     for name in (*_LOCATION_ENVS, *_PREFERENCE_ENVS, *CA_ENV_VARS):
+        if name == "RAMP_NO_UPDATE_CHECK" and source.get(
+            "RAMP_NPM_SUPPRESSED_UPDATE_CHECK"
+        ):
+            continue
         value = source.get(name)
         if name == "HERMES_HOME" and value:
             # The only reader that trims its value (hermes_agent.py).
@@ -1396,7 +1400,7 @@ def _schedule_lock() -> Iterator[None]:
             router_sync.unlock(lock_file)
 
 
-def install(*, preserve_opt_out: bool = False) -> None:
+def install(*, preserve_opt_out: bool = False, preserve_env: bool = False) -> None:
     """Reconcile the saved preference without opting anyone in; never raises."""
     try:
         if os.environ.get(SYNC_OPT_OUT_ENV):
@@ -1416,7 +1420,12 @@ def install(*, preserve_opt_out: bool = False) -> None:
             # A background run's environment is the env file it loaded at
             # start, which an interactive configure may have replaced since; it
             # only writes a missing file (a job first installed by the hook).
-            if not os.environ.get(SCHEDULED_ENV) or not env_file_path().exists():
+            keep_saved_env = (
+                bool(os.environ.get(SCHEDULED_ENV))
+                or preserve_env
+                or bool(os.environ.get("RAMP_NPM_UPDATE"))
+            )
+            if not keep_saved_env or not env_file_path().exists():
                 _write_if_changed(
                     env_file_path(),
                     (json.dumps(_job_environment(), indent=2) + "\n").encode(),

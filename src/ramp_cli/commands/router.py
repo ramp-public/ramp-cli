@@ -66,6 +66,7 @@ from ramp_cli.commands import (
     conductor,
     cursor,
     cursor_models,
+    router_auto_update,
     router_credentials,
     router_picks,
     router_repo,
@@ -4036,9 +4037,15 @@ def router_agent_status(ctx: click.Context) -> None:
     "refresh",
     help="Reapply current Router setup to agents already configured with it",
 )
+@click.option(
+    "--models-only",
+    is_flag=True,
+    hidden=True,
+    help="Update model lists only and keep each setup's other settings.",
+)
 @click.pass_context
-def router_refresh(ctx: click.Context) -> list[dict]:
-    return _refresh_clients(ctx)
+def router_refresh(ctx: click.Context, models_only: bool = False) -> list[dict]:
+    return _refresh_clients(ctx, models_only=models_only)
 
 
 def _set_claude_code_statusline(path: Path, *, enabled: bool) -> bool:
@@ -4479,10 +4486,12 @@ def _refresh_clients(
     if results or cursor_bound:
         # Before the failure check, so one broken setup cannot keep the job
         # from the healthy ones.
+        install_kwargs: dict[str, bool] = {}
         if preserve_sync_opt_out:
-            router_schedule.install(preserve_opt_out=True)
-        else:
-            router_schedule.install()
+            install_kwargs["preserve_opt_out"] = True
+        if models_only and not os.environ.get(router_schedule.SCHEDULED_ENV):
+            install_kwargs["preserve_env"] = True
+        router_schedule.install(**install_kwargs)
 
     fmt = resolve_format(ctx.obj["format"], ctx.obj["config_format"])
     if failures and failures_out is None and fmt == "json":
@@ -6151,28 +6160,35 @@ def _run_scheduled_sync(ctx: click.Context) -> None:
         with sync_lock() as locked:
             if not locked:
                 return
-            # Before the version gate: a dead helper must not wait for Router.
-            _reconcile_helper_endpoints()
-            connections = _scheduled_sync_connections()
-            if not connections:
-                if router_repo.cursor_bound():
-                    # Nothing to refresh, but Cursor's uploads run in the agent:
-                    # re-render it so an updated binary replaces the running one,
-                    # as a refresh does for every other setup.
-                    router_schedule.install()
-                _write_agent_manifest(connections, renew_at)
-                return
-            state = router_schedule.load_state()
-            if state.get("cowork_pending"):
-                state = _retry_pending_cowork(state)
-            if state.get("cursor_pending"):
-                state = _retry_pending_cursor(state)
-            _scheduled_tick(ctx, connections, state)
-            _write_agent_manifest(connections, renew_at)
+            _scheduled_sync_locked(ctx, renew_at)
+        # After the lock: the update runs `ramp router refresh`, which takes it.
+        router_auto_update.maybe_update()
     except Exception as exc:  # fail-open is this mode's contract
         log_failure(f"scheduled sync failed: {exc!r}")
     finally:
         os.environ.pop(router_schedule.SCHEDULED_ENV, None)
+
+
+def _scheduled_sync_locked(ctx: click.Context, renew_at: float | None) -> None:
+    """The scheduled sync's work under the sync lock."""
+    # Before the version gate: a dead helper must not wait for Router.
+    _reconcile_helper_endpoints()
+    connections = _scheduled_sync_connections()
+    if not connections:
+        if router_repo.cursor_bound():
+            # Nothing to refresh, but Cursor's uploads run in the agent:
+            # re-render it so an updated binary replaces the running one,
+            # as a refresh does for every other setup.
+            router_schedule.install()
+        _write_agent_manifest(connections, renew_at)
+        return
+    state = router_schedule.load_state()
+    if state.get("cowork_pending"):
+        state = _retry_pending_cowork(state)
+    if state.get("cursor_pending"):
+        state = _retry_pending_cursor(state)
+    _scheduled_tick(ctx, connections, state)
+    _write_agent_manifest(connections, renew_at)
 
 
 def _scheduled_tick(
@@ -6483,185 +6499,7 @@ def _emit_hook_update_notice(client: str | None) -> None:
     click.echo(json.dumps({"systemMessage": notice}))
 
 
-SUBAGENT_TIERS = ("sonnet", "opus", "haiku", "fable")
 MINIMUM_TRUTHFUL_CLAUDE_CODE_VERSION = (2, 1, 118)
-
-
-@router_group.command(
-    "subagents", help="Show or set the models Claude Code sub-agents use"
-)
-@click.option(
-    "--sonnet",
-    metavar="MODEL",
-    help="Model for sonnet-tier sub-agents, the tier Claude Code spawns by default.",
-)
-@click.option("--opus", metavar="MODEL", help="Model for opus-tier sub-agents.")
-@click.option(
-    "--haiku",
-    metavar="MODEL",
-    help="Model for haiku-tier sub-agents and Claude Code's background helpers.",
-)
-@click.option("--fable", metavar="MODEL", help="Model for fable-tier sub-agents.")
-@click.option("--reset", is_flag=True, help="Remove all four tier overrides.")
-@click.pass_context
-def router_subagents(
-    ctx: click.Context,
-    sonnet: str | None,
-    opus: str | None,
-    haiku: str | None,
-    fable: str | None,
-    reset: bool,
-) -> None:
-    """Point Claude Code's sub-agent tiers at models Router serves.
-
-    Claude Code dispatches some sub-agents with a tier alias (sonnet, opus,
-    haiku, fable) that it resolves to a canonical Anthropic model id unless an
-    ANTHROPIC_DEFAULT_<TIER>_MODEL setting names a different model. Router
-    writes the matching _MODEL_NAME setting too, so Claude Code reports the
-    real model instead of the Anthropic tier whose behavior it is using.
-    Changes apply to running sessions.
-
-    MODEL may be an exact id from Claude Code's model list, or any unique
-    fragment of an id, request name, or display name.
-    """
-    # Subagent tiers are edited under Claude Code in the Harnesses tab.
-    if not any((sonnet, opus, haiku, fable, reset)) and router_ui.launch(
-        ctx, "harnesses"
-    ):
-        return
-    picks = {
-        tier: value
-        for tier, value in (
-            ("sonnet", sonnet),
-            ("opus", opus),
-            ("haiku", haiku),
-            ("fable", fable),
-        )
-        if value is not None
-    }
-    if reset and picks:
-        raise click.UsageError("--reset cannot be combined with a tier option.")
-    path = _client_config_path("claude-code")
-    # Read before anything else so an unconfigured setup fails with the state
-    # message rather than a credential or network error.
-    claude_code.read_state(path)
-    if picks:
-        _require_truthful_claude_code_model_names()
-    # Reset only removes local keys, so it must work exactly when the remote
-    # setup is unusable — an expired key or an unreachable Router must not
-    # stop someone from clearing overrides that are failing every spawn.
-    models: list[RouterModel] = []
-    if picks or not reset:
-        api_key = _stored_router_api_key("claude-code", path)
-        # Tier overrides may point at any callable model, and the labels
-        # rendered below must recognize every id a tier could hold, so this
-        # fetch ignores the configured picker view and asks for the exhaustive
-        # one. The compact view can omit callable models (the GPT tiers, which
-        # duplicate Claude Code's own tier rows); resolving against it would
-        # reject those ids as not found and mislabel existing overrides as no
-        # longer served.
-        models = _fetch_models(
-            api_key,
-            claude_code_view=True,
-            model_view="all",
-            base_url=_configured_claude_code_router_url(path),
-        )
-    models_by_id = {model.id: model for model in models}
-
-    if picks or reset:
-        tiers: dict[str, str | None] = (
-            dict.fromkeys(SUBAGENT_TIERS)
-            if reset
-            else {
-                tier: _resolve_subagent_model(value, models, f"--{tier}")
-                for tier, value in picks.items()
-            }
-        )
-        settings = _write_subagent_tiers(path, tiers, models)
-    else:
-        settings = claude_code.read_settings(path)
-
-    environment = settings.get("env")
-    environment = environment if isinstance(environment, dict) else {}
-    tiers_payload: dict[str, dict] = {}
-    for tier in SUBAGENT_TIERS:
-        value = environment.get(claude_code.SUBAGENT_TIER_ENV_KEYS[tier])
-        entry: dict = {"model": value}
-        if value in models_by_id:
-            entry["display_name"] = models_by_id[value].metadata.display_name
-        elif value is not None:
-            # A model this Router no longer lists still dispatches nothing, so
-            # saying so beats letting sub-agents fail with model_not_found.
-            entry["served"] = False
-        tiers_payload[tier] = entry
-
-    fmt = resolve_format(ctx.obj["format"], ctx.obj["config_format"])
-    if fmt == "json":
-        print_agent_json(
-            {"config_path": str(path), "tiers": tiers_payload}, pagination=None
-        )
-        return
-    for tier in SUBAGENT_TIERS:
-        entry = tiers_payload[tier]
-        if entry["model"] is None:
-            rendered = (
-                "not set — Claude Code uses its Anthropic default, "
-                "which this Router does not serve"
-            )
-        elif "display_name" in entry:
-            rendered = f"{entry['display_name']} ({entry['model']})"
-        else:
-            rendered = f"{entry['model']} — no longer served by this Router"
-        click.echo(f"{tier:<7} {rendered}")
-    if not picks and not reset:
-        click.echo(
-            "Set with: ramp router subagents --sonnet MODEL "
-            "[--opus MODEL] [--haiku MODEL] [--fable MODEL]"
-        )
-
-
-def _write_subagent_tiers(
-    path: Path,
-    tiers: dict[str, str | None],
-    models: list[RouterModel],
-) -> dict:
-    """Apply tier overrides to the settings and state documents, atomically.
-
-    Everything from reading the documents to writing them happens under the
-    settings lock: both files are rewritten whole, so a concurrent update
-    working from its own snapshot would otherwise be silently dropped by
-    whichever write lands last, and the state receipt could end up describing
-    the other update.
-    """
-    with claude_code.settings_lock(path):
-        state = claude_code.read_state(path)
-        settings = claude_code.read_settings(path)
-        display_names = _subagent_tier_metadata(tiers, models)
-        updated, new_state = claude_code.plan_subagent_update(
-            settings,
-            path,
-            state,
-            tiers,
-            display_names=display_names,
-            automatic_tiers=set(),
-        )
-        state_path = claude_code.state_path(path)
-        # State first, so a successful settings write is always paired with
-        # the managed values needed to undo it.
-        try:
-            _write_private_file(state_path, json.dumps(new_state, indent=2) + "\n")
-        except OSError as exc:
-            raise click.ClickException(
-                f"Could not save Claude Code setup state to {state_path}: {exc}"
-            ) from None
-        try:
-            _write_private_file(path, json.dumps(updated, indent=2) + "\n")
-        except OSError as exc:
-            _restore_private_file(state_path, json.dumps(state, indent=2) + "\n")
-            raise click.ClickException(
-                f"Could not update Claude Code settings {path}: {exc}"
-            ) from None
-    return updated
 
 
 def _write_claude_model_view(path: Path, view: str) -> None:
@@ -6721,61 +6559,6 @@ def _write_claude_model_view(path: Path, view: str) -> None:
                 f"Could not update Claude Code settings {path}: {exc}"
             ) from None
         _save_claude_original_settings(*overlay)
-
-
-def _subagent_tier_metadata(
-    tiers: dict[str, str | None],
-    models: list[RouterModel],
-) -> dict[str, str]:
-    """Return truthful display names for every selected Router model."""
-    models_by_id = {model.id: model for model in models}
-    return {
-        tier: models_by_id[model].metadata.display_name
-        for tier, model in tiers.items()
-        if model in models_by_id
-    }
-
-
-def _resolve_subagent_model(value: str, models: list[RouterModel], flag: str) -> str:
-    """Resolve what the user typed to one id from Claude Code's model view.
-
-    An exact id wins, then an exact request or display name, then a unique
-    case-insensitive fragment of any of the three. Ambiguity is an error
-    rather than a guess: sub-agents will quietly run whatever this resolves
-    to, so a wrong pick costs real money without being seen.
-    """
-    if value in {model.id for model in models}:
-        return value
-    named = sorted(
-        {
-            model.id
-            for model in models
-            if value in (model.metadata.request_name, model.metadata.display_name)
-        }
-    )
-    if len(named) == 1:
-        return named[0]
-    needle = value.lower()
-    matches = named or sorted(
-        {
-            model.id
-            for model in models
-            if needle in model.id.lower()
-            or needle in model.metadata.request_name.lower()
-            or needle in model.metadata.display_name.lower()
-        }
-    )
-    if len(matches) == 1:
-        return matches[0]
-    if matches:
-        raise click.BadParameter(
-            f"{value!r} matches several models: {', '.join(matches)}. "
-            "Use the exact id.",
-            param_hint=flag,
-        )
-    raise click.BadParameter(
-        f"{value!r} does not match a model this Router serves.", param_hint=flag
-    )
 
 
 # CLI strategy names, in the order the web strategies page presents them,
@@ -16615,7 +16398,7 @@ def router_desktop_credential(verify: bool) -> None:
 
 
 def _organize_router_menu() -> None:
-    """Group setup/account actions; keep refresh and subagents at the root."""
+    """Group setup/account actions; keep refresh at the root."""
     legacy: dict[str, click.Command] = {}
     router_group._legacy_commands = legacy
 
@@ -16703,7 +16486,6 @@ def _organize_router_menu() -> None:
         "keys": "Create/edit keys (Router login).",
         "refresh": "Update connected harnesses.",
         "strategies": "Manage routing strategies.",
-        "subagents": "Choose subagent models.",
     }.items():
         router_group.commands[name].short_help = description
 

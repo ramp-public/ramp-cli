@@ -63,11 +63,6 @@ if TYPE_CHECKING:
     from ramp_cli.router_ui.app import RouterApp
 
 
-SUBAGENT_PREFIX = "subagent:"
-# The Default Model column, the one cell a subagent row can change.
-MODEL_COLUMN = 2
-
-
 PRICE_NOTE = "Prices are USD per 1M tokens."
 
 
@@ -170,67 +165,6 @@ def current_first(choices: list[tuple[str, str]], current: str | None) -> list:
     return sorted(choices, key=lambda choice: choice[1] != current)
 
 
-class HarnessTable(CellTable):
-    """Claude Code's subagent rows sit under it and open only from its cells.
-
-    Row mode steps over them. Enter on Claude Code, then Up/Down, reaches them.
-    """
-
-    # Set while a reload puts the cursor back where it was, subagent rows too.
-    restoring = False
-
-    def row_id(self, row: int) -> str:
-        return str(self.ordered_rows[row].key.value)
-
-    def is_subagent(self, row: int) -> bool:
-        return 0 <= row < self.row_count and self.row_id(row).startswith(
-            SUBAGENT_PREFIX
-        )
-
-    def skipped(self, row: int, origin: int) -> bool:
-        """Whether the cursor passes over ``row`` on its way from ``origin``."""
-        if self.restoring or not self.is_subagent(row):
-            return False
-        if self.cursor_type != "cell" or not 0 <= origin < self.row_count:
-            return True
-        return not (self.is_subagent(origin) or self.row_id(origin) == "claude-code")
-
-    def row_reachable(self, back: bool) -> bool:
-        step = -1 if back else 1
-        row = self.cursor_row + step
-        while self.skipped(row, self.cursor_row):
-            row += step
-        return 0 <= row < self.row_count
-
-    def cell_locked(self, coordinate: Coordinate) -> bool:
-        return self.is_subagent(coordinate.row) and coordinate.column != MODEL_COLUMN
-
-    def validate_cursor_coordinate(self, value: Coordinate) -> Coordinate:
-        value = super().validate_cursor_coordinate(value)
-        current = self.cursor_row
-        if value.row != current and self.skipped(value.row, current):
-            step = 1 if value.row > current else -1
-            row = value.row
-            while self.skipped(row, current):
-                row += step
-            if not 0 <= row < self.row_count:
-                return self.cursor_coordinate
-            value = super().validate_cursor_coordinate(Coordinate(row, value.column))
-        # A subagent row has only its model to move to.
-        if self.cursor_type == "cell" and self.cell_locked(value):
-            return self.cursor_coordinate
-        return value
-
-    def action_leave_cells(self):
-        # Leaving from a subagent row lands on Claude Code, which owns it.
-        row = self.cursor_row
-        while self.is_subagent(row):
-            row -= 1
-        if row != self.cursor_row:
-            self.cursor_coordinate = Coordinate(row, self.cursor_column)
-        super().action_leave_cells()
-
-
 class HarnessesPage(CellEditing, RouterPage):
     page_title = "Coding harnesses"
     cell_table_id = "harnesses"
@@ -246,7 +180,7 @@ class HarnessesPage(CellEditing, RouterPage):
 
         yield CodingSettings()
         yield Static("Harnesses", classes="heading")
-        yield HarnessTable(id="harnesses", cursor_type="row")
+        yield CellTable(id="harnesses", cursor_type="row")
 
     @property
     def unsaved(self):
@@ -300,21 +234,8 @@ class HarnessesPage(CellEditing, RouterPage):
                 cells[1] = "Not Detected"
                 cells = [PaletteText(cell, palette, "muted") for cell in cells]
             table.add_row(*cells, key=item["id"])
-            # Connected Claude Code lists its subagent tiers' models under it.
-            for tier, model in (item.get("subagents") or {}).items():
-                table.add_row(
-                    PaletteText(f"  ↳ {tier.title()} subagent", palette, "muted"),
-                    "",
-                    safe_text(model) if model else "Not set",
-                    "",
-                    key=f"{SUBAGENT_PREFIX}{tier}",
-                )
         if selected in table.rows:
-            table.restoring = True
-            try:
-                table.move_cursor(row=table.get_row_index(selected), column=column)
-            finally:
-                table.restoring = False
+            table.move_cursor(row=table.get_row_index(selected), column=column)
         self.update_connection_button()
         self.call_after_refresh(self.layout_columns)
         self.message("")
@@ -369,12 +290,6 @@ class HarnessesPage(CellEditing, RouterPage):
     def edit_cell(self, event: DataTable.CellSelected):
         event.stop()
         client = str(event.cell_key.row_key.value)
-        if client.startswith(SUBAGENT_PREFIX):
-            if event.coordinate.column == MODEL_COLUMN and not self.router_app.busy:
-                self.edit_subagent(
-                    client.removeprefix(SUBAGENT_PREFIX), event.coordinate
-                )
-            return
         entry = self.entries.get(client)
         if entry is None or self.router_app.busy:
             return
@@ -497,38 +412,6 @@ class HarnessesPage(CellEditing, RouterPage):
             )
 
         self.run("Loading models", lambda: self.service.harness_editor(client), loaded)
-
-    def edit_subagent(self, tier: str, coordinate: Coordinate):
-        label = f"{tier.title()} subagents"
-
-        def loaded(data):
-            self.message("")
-            current = data["tiers"].get(tier) or ""
-            choices = [(safe_text(name), value) for name, value in data["models"]]
-            if current and current not in {value for _, value in choices}:
-                choices.append((safe_text(current) + " (no longer served)", current))
-            # Empty clears the override, so Claude Code picks the tier's model.
-            choices.append(("Claude Code default", ""))
-            choices, header = priced(choices, data.get("prices") or {})
-            self.message(PRICE_NOTE if header else "")
-
-            def chosen(model: str):
-                note = (
-                    f"{label} now use {safe_text(model)}."
-                    if model
-                    else f"{label} now use Claude Code's default."
-                )
-                self.run_and_reload(
-                    "Saving subagent model",
-                    lambda: self.service.save_subagent(tier, model or None),
-                    note,
-                )
-
-            self.pick(
-                coordinate, current_first(choices, current), current, chosen, header
-            )
-
-        self.run("Loading models", self.service.subagents, loaded)
 
     @on(Button.Pressed, "#connection")
     def change_connection(self):

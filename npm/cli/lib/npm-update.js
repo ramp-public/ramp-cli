@@ -141,7 +141,21 @@ async function update({ directory = __dirname, context, args: argv = ['update'],
     // lifecycle/launcher installs the native version pinned by the latest npm package.
     args = ['exec', '--yes', `--package=${record.package}@latest`, '--', record.package === '@ramp/router' ? 'router' : 'ramp', '--version'];
   }
-  const nextEnv = { ...env, RAMP_NPM_UPDATE: '1', RAMP_ROUTER_SKIP_ONBOARDING: '1', RAMP_CLI_INSTALL_DIR: path.dirname(directory), RAMP_NO_UPDATE_CHECK: '1' };
+  const nodeBin = path.dirname(process.execPath);
+  const currentPath = env.PATH || '';
+  const pathParts = currentPath ? currentPath.split(path.delimiter) : [];
+  const nextPath = nodeBin && !pathParts.includes(nodeBin) ? [...pathParts, nodeBin].join(path.delimiter) : currentPath;
+  const suppressed = !env.RAMP_NO_UPDATE_CHECK || env.RAMP_NPM_SUPPRESSED_UPDATE_CHECK === '1';
+  const nextEnv = {
+    ...env,
+    ...(nextPath ? { PATH: nextPath } : {}),
+    RAMP_NPM_UPDATE: '1',
+    RAMP_ROUTER_SKIP_ONBOARDING: '1',
+    RAMP_CLI_INSTALL_DIR: path.dirname(directory),
+    RAMP_NO_UPDATE_CHECK: '1',
+    ...(suppressed ? { RAMP_NPM_SUPPRESSED_UPDATE_CHECK: '1' } : {}),
+    ...(argv.includes('--background') ? { RAMP_ROUTER_REFRESH_MODELS_ONLY: '1' } : {}),
+  };
   delete nextEnv.RAMP_CLI_VERSION;
   delete nextEnv.RAMP_CLI_FORCE_UPDATE;
   // Do not inherit the outer exec's package request or global/prefix settings.

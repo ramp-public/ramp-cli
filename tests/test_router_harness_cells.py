@@ -1,7 +1,6 @@
 """Editing a harness row's cells in place: Enter, arrows, dropdowns, reviews."""
 
 import asyncio
-import copy
 import json
 import sqlite3
 
@@ -147,85 +146,6 @@ def test_cursor_without_a_router_override_is_not_connected(tmp_path, settings):
     write_cursor_state(tmp_path, settings)
     assert cursor.is_installed()
     assert not router._cursor_routes_to_router()
-
-
-def subagent_service():
-    service = FakeService()
-    tiers = {"sonnet": "served-id", "opus": None, "haiku": None, "fable": None}
-    claude = {
-        "id": "claude-code",
-        "name": "Claude Code",
-        "detected": True,
-        "configured": True,
-        "default_model": "claude-test",
-        "routing_strategy": "Flex",
-        "api_key": "Laptop",
-        "subagents": tiers,
-    }
-    rows = [claude, *FakeService.harnesses(service)]
-    service.harnesses = lambda: copy.deepcopy(rows)
-    service.subagents = lambda: {
-        "models": [("Served model", "served-id")],
-        "tiers": dict(tiers),
-    }
-    service.save_subagent = lambda tier, model: service.calls.append(
-        ("save_subagent", tier, model)
-    )
-    return service
-
-
-def test_subagent_rows_open_only_from_claude_code_cells():
-    async def run():
-        app = RouterApp(subagent_service(), page="harnesses")
-        async with app.run_test(size=(120, 32)) as pilot:
-            await settle(app, pilot)
-            table = app.screen.query_one("#harnesses", DataTable)
-            assert table.row_count == 6
-            table.focus()
-            # Rows: Up/Down step over the four subagent rows.
-            await pilot.press("down")
-            assert table.cursor_row == 5
-            await pilot.press("up")
-            assert table.cursor_row == 0
-            # Claude Code's cells reach them, on the model column only.
-            await pilot.press("enter")
-            await pilot.press("down")
-            assert (table.cursor_row, table.cursor_column) == (1, 2)
-            await pilot.press("left")
-            assert table.cursor_column == 2
-            await pilot.press("down", "down", "down", "down")
-            assert table.cursor_row == 5
-            # Another harness's cells step over them back to Claude Code.
-            await pilot.press("up")
-            assert table.cursor_row == 0
-            await pilot.press("down", "down")
-            await pilot.press("escape")
-            assert (table.cursor_type, table.cursor_row) == ("row", 0)
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize(
-    ("row", "label", "saved"),
-    [
-        (2, "Served model", ("save_subagent", "opus", "served-id")),
-        (1, "Claude Code default", ("save_subagent", "sonnet", None)),
-    ],
-)
-def test_subagent_model_cell_saves_one_tier(row, label, saved):
-    async def run():
-        service = subagent_service()
-        app = RouterApp(service, page="harnesses")
-        async with app.run_test(size=(120, 32)) as pilot:
-            table = await open_cells(app, pilot)
-            await pilot.press(*["down"] * row)
-            await pilot.press("enter")
-            await choose(app, pilot, label)
-            await settle(app, pilot)
-            assert service.calls == [saved]
-            assert table.cursor_row == row
-
-    asyncio.run(run())
 
 
 def test_model_choices_show_aligned_input_output_and_cached_prices():

@@ -11,8 +11,7 @@ curl -fsSL https://agents.ramp.com/install.sh | sh
 This detects your platform, downloads a pre-built binary, and sets up the `ramp` command.
 
 After installation, open the Router workspace to connect coding agents and
-desktop apps, manage API keys, edit routing profiles, and choose subagent
-models:
+desktop apps, manage API keys, and edit routing profiles:
 
 ```bash
 ramp router                          # or: ramp router ui
@@ -23,7 +22,7 @@ ramp router ui --theme light         # dark, light, terminal, or auto (default)
 Run `npx @ramp/router@latest configure --enable-agent` to sign in, choose harnesses, and enable the Router agent.
 `RAMP_ROUTER_THEME` sets a default theme and `RAMP_ROUTER_REDUCED_MOTION=1`
 turns off animation. Interactive `ramp router configure`, `keys`, `strategies`,
-`account`, and `subagents` open their workspace screens.
+and `account` open their workspace screens.
 
 Scripts never get the UI: agent mode, `--no-input`, JSON output, `--quiet`,
 redirected stdin/stdout, and `TERM=dumb` keep every command's existing

@@ -247,6 +247,7 @@ def _sample_models_payload() -> dict:
                 "display_name": "Claude Sonnet 4.6",
                 "provider": "anthropic",
                 "status": "active",
+                "surfaces": ["responses", "messages"],
                 "context_window": 200000,
                 "max_output_tokens": 64000,
                 "input_modalities": ["text", "image"],
@@ -262,6 +263,9 @@ def _sample_models_payload() -> dict:
                     {
                         "name": "anthropic:claude-sonnet-4-6",
                         "route": "anthropic:claude-sonnet-4-6",
+                        "provider_display_name": "Anthropic",
+                        "access_groups": ["default"],
+                        "display_name": "Claude Sonnet 4.6",
                     }
                 ],
                 "benchmark_scores": {"swe-bench": 72.5},
@@ -372,6 +376,7 @@ def test_models_compact_projects_selected_fields(monkeypatch):
         "display_name",
         "provider",
         "status",
+        "surfaces",
         "context_window",
         "max_output_tokens",
         "input_modalities",
@@ -385,6 +390,13 @@ def test_models_compact_projects_selected_fields(monkeypatch):
         "requestable_models",
         "benchmark_scores",
     }
+    assert active["surfaces"] == ["responses", "messages"]
+    assert active["requestable_models"] == [
+        {
+            "name": "anthropic:claude-sonnet-4-6",
+            "route": "anthropic:claude-sonnet-4-6",
+        }
+    ]
     assert "managed_alias" not in active
     assert "description" not in active
     assert "internal_metadata" not in active
@@ -397,6 +409,63 @@ def test_models_compact_projects_selected_fields(monkeypatch):
         "provider": "anthropic",
         "managed_alias": "claude-sonnet-latest",
     }
+
+
+def test_models_compact_trims_requestable_models_entries(monkeypatch):
+    def get(self, path, **_kwargs):
+        if path == "/admin/models":
+            return {
+                "data": [
+                    {
+                        "id": "m-mixed",
+                        "public_model_id": "anthropic:claude-mixed",
+                        "status": "active",
+                        "surfaces": ["responses"],
+                        "requestable_models": [
+                            {
+                                "name": "anthropic:claude-mixed",
+                                "route": "anthropic:claude-mixed",
+                                "provider_display_name": "Anthropic",
+                                "access_groups": ["default", "beta"],
+                            },
+                            {
+                                "name": "claude-mixed-alias",
+                                "route": None,
+                                "provider_display_name": "Anthropic",
+                            },
+                            {
+                                "route": "anthropic:claude-route-only",
+                                "access_groups": ["default"],
+                            },
+                            {
+                                "name": "",
+                                "route": None,
+                                "provider_display_name": "Dropped",
+                            },
+                            {},
+                            "legacy-string-entry",
+                        ],
+                    }
+                ]
+            }
+        if path == "/admin/benchmarks":
+            return {"data": []}
+        raise AssertionError(f"Unexpected path {path}")
+
+    monkeypatch.setattr(RouterUserClient, "get", get)
+    result = run("models", "--compact")
+    assert result.exit_code == 0, result.output
+    model = answer(result)["models"][0]
+    assert model["surfaces"] == ["responses"]
+    assert model["requestable_models"] == [
+        {
+            "name": "anthropic:claude-mixed",
+            "route": "anthropic:claude-mixed",
+        },
+        {"name": "claude-mixed-alias"},
+        {"route": "anthropic:claude-route-only"},
+        "legacy-string-entry",
+    ]
 
 
 def test_models_callable_only_and_compact_combined(monkeypatch):

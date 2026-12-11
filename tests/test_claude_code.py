@@ -1268,27 +1268,58 @@ def test_env_auto_compact_window_matches_parseint_and_clamping(value, expected):
     assert claude_code.env_auto_compact_window(value) == expected
 
 
-def test_subagent_update_writes_tiers_and_unconfigure_restores_them(tmp_path):
+def _with_legacy_subagent_tiers(
+    settings: dict,
+    state: dict,
+    tiers: dict[str, str],
+    *,
+    display_names: dict[str, str] | None = None,
+    automatic_tiers: set[str] | None = None,
+) -> tuple[dict, dict]:
+    """Simulate settings and state written by an earlier CLI with subagent tiers."""
+    environment = dict(settings.get("env") or {})
+    updated_state = {
+        **state,
+        "env": dict(state["env"]),
+        "written": {**state["written"], "env": dict(state["written"]["env"])},
+    }
+    display_names = display_names or {}
+    for tier, model in tiers.items():
+        model_key = claude_code.SUBAGENT_TIER_ENV_KEYS[tier]
+        if model_key not in updated_state["written"]["env"]:
+            updated_state["env"][model_key] = {
+                "present": model_key in environment,
+                "value": environment.get(model_key),
+            }
+        environment[model_key] = model
+        updated_state["written"]["env"][model_key] = model
+        if tier in display_names:
+            name_key = claude_code.SUBAGENT_TIER_NAME_ENV_KEYS[tier]
+            if name_key not in environment:
+                updated_state["env"][name_key] = {"present": False, "value": None}
+                environment[name_key] = display_names[tier]
+                updated_state["written"]["env"][name_key] = display_names[tier]
+    if automatic_tiers is not None:
+        updated_state[claude_code.SUBAGENT_DEFAULTS_STATE_KEY] = {
+            tier: model for tier, model in tiers.items() if tier in automatic_tiers
+        }
+    return {**settings, "env": environment}, updated_state
+
+
+def test_legacy_subagent_overrides_are_restored_on_unconfigure(tmp_path):
     path = tmp_path / "settings.json"
     original = {"env": {"ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4-5"}}
 
     configured, state = claude_code.plan_configuration(
         original, path, "https://router-api.ramp.com", "secret", "gpt-5.4"
     )
-    updated, state = claude_code.plan_subagent_update(
+    updated, state = _with_legacy_subagent_tiers(
         configured,
-        path,
         state,
         {"sonnet": "claude-router-a", "haiku": "claude-router-b"},
         display_names={"sonnet": "GPT-5.6 Terra", "haiku": "GPT-5 Mini"},
     )
-
-    assert updated["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "claude-router-a"
-    assert updated["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "claude-router-b"
-    assert updated["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL_NAME"] == "GPT-5.6 Terra"
-    assert updated["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME"] == "GPT-5 Mini"
-    assert "ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION" not in updated["env"]
-    assert "ANTHROPIC_DEFAULT_OPUS_MODEL" not in updated["env"]
+    assert claude_code._valid_state(state)
 
     # A tier override naming a Router-served model is meaningless once Router
     # is unconfigured, so restoration puts back exactly what was there before.
@@ -1308,9 +1339,8 @@ def test_automatic_cleanup_only_removes_unchanged_router_values(tmp_path):
     configured, state = claude_code.plan_configuration(
         original, path, "https://router-api.ramp.com", "secret", "gpt-5.4"
     )
-    configured, state = claude_code.plan_subagent_update(
+    configured, state = _with_legacy_subagent_tiers(
         configured,
-        path,
         state,
         {"opus": "claude-router-sol", "fable": "claude-router-sol"},
         display_names={
@@ -1319,7 +1349,7 @@ def test_automatic_cleanup_only_removes_unchanged_router_values(tmp_path):
         },
         automatic_tiers={"opus", "fable"},
     )
-    # Simulate descriptions written by the previous CLI release.
+    # Simulate descriptions written by a previous CLI release.
     for tier in ("opus", "fable"):
         key = claude_code.SUBAGENT_TIER_DESCRIPTION_ENV_KEYS[tier]
         state["env"][key] = {
@@ -1350,46 +1380,18 @@ def test_automatic_cleanup_only_removes_unchanged_router_values(tmp_path):
     assert restored["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "my-model-edit"
 
 
-def test_first_tier_write_snapshots_the_current_hand_set_value(tmp_path):
-    path = tmp_path / "settings.json"
-    # Configure runs on a profile with no tier value, so its snapshot marks
-    # the key absent. The user then hand-sets the tier before the first
-    # subagents write.
-    configured, state = claude_code.plan_configuration(
-        {}, path, "https://router-api.ramp.com", "secret", "gpt-5.4"
-    )
-    configured["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"] = "user-value"
-
-    updated, state = claude_code.plan_subagent_update(
-        configured, path, state, {"sonnet": "claude-router-a"}
-    )
-    # The first write must snapshot the value that is there at write time,
-    # not the stale absence captured at configure time; unconfigure then
-    # puts the user's hand-set value back.
-    restored = claude_code.plan_restoration(updated, path, state)
-    assert restored["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "user-value"
-
-
-def test_subagent_update_backfills_state_written_by_an_older_cli(tmp_path):
+def test_state_written_by_older_cli_without_subagent_keys_remains_valid(tmp_path):
     path = tmp_path / "settings.json"
     original = {"env": {"ANTHROPIC_DEFAULT_SONNET_MODEL": "hand-set"}}
     configured, state = claude_code.plan_configuration(
         original, path, "https://router-api.ramp.com", "secret", "gpt-5.4"
     )
-    # An older CLI captured no snapshot for the tier keys. That absence means
-    # "not captured", so the update has to take its snapshot from the settings
-    # as they are, or unconfigure would delete the user's hand-set value.
     for key in claude_code.SUBAGENT_ENV_KEYS:
         state["env"].pop(key, None)
         state["written"]["env"].pop(key, None)
     assert claude_code._valid_state(state)
 
-    updated, state = claude_code.plan_subagent_update(
-        configured, path, state, {"sonnet": "claude-router-a"}
-    )
-    assert claude_code._valid_state(state)
-    restored = claude_code.plan_restoration(updated, path, state)
-
+    restored = claude_code.plan_restoration(configured, path, state)
     assert restored == original
 
 
@@ -1418,11 +1420,11 @@ def test_subagent_ownership_survives_a_refresh(tmp_path):
     configured, state = claude_code.plan_configuration(
         {}, path, "https://router-api.ramp.com", "secret", "gpt-5.4"
     )
-    updated, state = claude_code.plan_subagent_update(
-        configured, path, state, {"sonnet": "claude-router-a"}
+    updated, state = _with_legacy_subagent_tiers(
+        configured, state, {"sonnet": "claude-router-a"}
     )
-    # A refresh reruns configure over the updated settings. The tier write
-    # must remain recorded as Router's, or unconfigure would leave the
+    # A refresh reruns configure over the updated settings. The legacy tier
+    # write must remain recorded as Router's, or unconfigure would leave the
     # Router-only model id behind for a gateway that cannot serve it.
     refreshed, fresh = claude_code.plan_configuration(
         updated, path, "https://router-api.ramp.com", "secret", "gpt-5.4"
@@ -1465,22 +1467,6 @@ def test_settings_lock_excludes_a_second_holder(tmp_path):
     # Released on exit: a fresh attempt succeeds.
     with claude_code.settings_lock(path):
         pass
-
-
-def test_subagent_reset_removes_the_override(tmp_path):
-    path = tmp_path / "settings.json"
-    configured, state = claude_code.plan_configuration(
-        {}, path, "https://router-api.ramp.com", "secret", "gpt-5.4"
-    )
-    updated, state = claude_code.plan_subagent_update(
-        configured, path, state, {"opus": "claude-router-a"}
-    )
-    cleared, state = claude_code.plan_subagent_update(
-        updated, path, state, dict.fromkeys(claude_code.SUBAGENT_TIER_ENV_KEYS)
-    )
-
-    assert "ANTHROPIC_DEFAULT_OPUS_MODEL" not in cleared["env"]
-    assert claude_code.plan_restoration(cleared, path, state) == {}
 
 
 def test_unconfigure_restores_existing_connector_preference(tmp_path):

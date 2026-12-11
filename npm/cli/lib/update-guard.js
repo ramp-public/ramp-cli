@@ -56,10 +56,12 @@ function isUpdateCommand(args) {
 
 const POSIX_MARKER = '#!/bin/sh\n# @ramp/cli npm entrypoint\n';
 
-function posixEntrypoint(executable, packageName) {
+function posixEntrypoint(executable, packageName, nodePath = '') {
   const target = shellQuote(executable);
   const helper = shellQuote(require('node:path').join(require('node:path').dirname(executable), 'npm-update.js'));
-  return `${POSIX_MARKER}RAMP_NO_UPDATE_CHECK=1
+  const fallbackNode = nodePath && require('node:path').isAbsolute(nodePath) ? shellQuote(nodePath) : '';
+  return `${POSIX_MARKER}if [ -z "${'${RAMP_NO_UPDATE_CHECK:-}'}" ]; then RAMP_NPM_SUPPRESSED_UPDATE_CHECK=1; export RAMP_NPM_SUPPRESSED_UPDATE_CHECK; fi
+RAMP_NO_UPDATE_CHECK=1
 export RAMP_NO_UPDATE_CHECK
 skip=
 after=
@@ -88,7 +90,10 @@ for arg do
 done
 if [ "$command" = update ]; then
   for arg do case $arg in --help|-h|--_npm-validate) exec ${target} "$@" ;; esac; done
-  if command -v node >/dev/null 2>&1 && [ -f ${helper} ]; then exec node ${helper} "$@"; fi
+  if [ -f ${helper} ]; then
+    if command -v node >/dev/null 2>&1; then exec node ${helper} "$@"; fi${fallbackNode ? `
+    if [ -x ${fallbackNode} ]; then exec ${fallbackNode} ${helper} "$@"; fi` : ''}
+  fi
   printf '%s\\n' ${updateLines(packageName).map(shellQuote).join(' ')}
   exit 0
 fi

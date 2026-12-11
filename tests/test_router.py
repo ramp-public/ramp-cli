@@ -5562,49 +5562,6 @@ def test_configure_claude_rejects_versions_that_mislabel_gateway_models(
     assert not (tmp_path / "claude" / "settings.json").exists()
 
 
-def test_subagent_writes_reject_old_claude_but_reset_still_works(tmp_path, monkeypatch):
-    settings_path = _configure_claude_for_subagents(
-        monkeypatch,
-        tmp_path,
-        [
-            {
-                "id": "claude-router-current",
-                "router": _router_metadata(
-                    "current-model", display_name="Current Model"
-                ),
-            }
-        ],
-    )
-    before = settings_path.read_text()
-    monkeypatch.setattr(
-        router_module.shutil,
-        "which",
-        lambda name: "/fake/old-claude-subagents" if name == "claude" else None,
-    )
-    monkeypatch.setattr(
-        router_module.subprocess,
-        "run",
-        lambda *_args, **_kwargs: subprocess.CompletedProcess(
-            args=["claude", "--version"],
-            returncode=0,
-            stdout="2.1.117 (Claude Code)\n",
-            stderr="",
-        ),
-    )
-
-    result = CliRunner().invoke(
-        cli,
-        ["--human", "router", "subagents", "--sonnet", "current-model"],
-    )
-
-    assert result.exit_code == 5
-    assert "2.1.118 or newer is required" in result.output
-    assert settings_path.read_text() == before
-
-    reset = CliRunner().invoke(cli, ["--human", "router", "subagents", "--reset"])
-    assert reset.exit_code == 0, reset.output
-
-
 def test_update_harness_runs_claude_update_until_new_enough(monkeypatch):
     version = ["2.1.117"]
     commands = []
@@ -5765,6 +5722,44 @@ def test_configure_claude_keeps_an_existing_router_tier_choice(tmp_path, monkeyp
     assert "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME" not in settings["env"]
 
 
+def _with_legacy_subagent_tiers(
+    settings: dict,
+    state: dict,
+    tiers: dict[str, str],
+    *,
+    display_names: dict[str, str] | None = None,
+    automatic_tiers: set[str] | None = None,
+) -> tuple[dict, dict]:
+    """Simulate settings and state written by an earlier CLI with subagent tiers."""
+    environment = dict(settings.get("env") or {})
+    updated_state = {
+        **state,
+        "env": dict(state["env"]),
+        "written": {**state["written"], "env": dict(state["written"]["env"])},
+    }
+    display_names = display_names or {}
+    for tier, model in tiers.items():
+        model_key = claude_code.SUBAGENT_TIER_ENV_KEYS[tier]
+        if model_key not in updated_state["written"]["env"]:
+            updated_state["env"][model_key] = {
+                "present": model_key in environment,
+                "value": environment.get(model_key),
+            }
+        environment[model_key] = model
+        updated_state["written"]["env"][model_key] = model
+        if tier in display_names:
+            name_key = claude_code.SUBAGENT_TIER_NAME_ENV_KEYS[tier]
+            if name_key not in environment:
+                updated_state["env"][name_key] = {"present": False, "value": None}
+                environment[name_key] = display_names[tier]
+                updated_state["written"]["env"][name_key] = display_names[tier]
+    if automatic_tiers is not None:
+        updated_state[claude_code.SUBAGENT_DEFAULTS_STATE_KEY] = {
+            tier: model for tier, model in tiers.items() if tier in automatic_tiers
+        }
+    return {**settings, "env": environment}, updated_state
+
+
 def test_reconfigure_preserves_legacy_manual_tier_overrides(tmp_path, monkeypatch):
     claude_home = tmp_path / "claude"
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_home))
@@ -5777,9 +5772,8 @@ def test_reconfigure_preserves_legacy_manual_tier_overrides(tmp_path, monkeypatc
         "router-secret",
         "claude-router-terra",
     )
-    configured, state = claude_code.plan_subagent_update(
+    configured, state = _with_legacy_subagent_tiers(
         configured,
-        settings_path,
         state,
         {
             "sonnet": "claude-router-terra",
@@ -5843,9 +5837,8 @@ def test_reconfigure_migrates_unchanged_router_owned_tier_defaults(
         "router-secret",
         "claude-router-terra",
     )
-    configured, state = claude_code.plan_subagent_update(
+    configured, state = _with_legacy_subagent_tiers(
         configured,
-        settings_path,
         state,
         {
             "sonnet": "claude-router-terra",
@@ -5859,10 +5852,10 @@ def test_reconfigure_migrates_unchanged_router_owned_tier_defaults(
             "haiku": "GPT-5 Mini",
             "fable": "GPT-5.6 Terra",
         },
-        automatic_tiers=set(router_module.SUBAGENT_TIERS),
+        automatic_tiers=set(claude_code.SUBAGENT_TIER_ENV_KEYS),
     )
     # Persist the presentation metadata written by the previous CLI release.
-    for tier in router_module.SUBAGENT_TIERS:
+    for tier in claude_code.SUBAGENT_TIER_ENV_KEYS:
         description_key = claude_code.SUBAGENT_TIER_DESCRIPTION_ENV_KEYS[tier]
         configured["env"][description_key] = "Old automatic default"
         state["written"]["env"][description_key] = "Old automatic default"
@@ -5913,7 +5906,7 @@ def test_reconfigure_migrates_unchanged_router_owned_tier_defaults(
     environment = json.loads(settings_path.read_text())["env"]
     automatic_keys = {
         key
-        for tier in router_module.SUBAGENT_TIERS
+        for tier in claude_code.SUBAGENT_TIER_ENV_KEYS
         for key in (
             claude_code.SUBAGENT_TIER_ENV_KEYS[tier],
             claude_code.SUBAGENT_TIER_NAME_ENV_KEYS[tier],
@@ -5948,11 +5941,16 @@ def test_reconfigure_preserves_a_manually_pinned_previous_default(
         },
     ]
     settings_path = _configure_claude_for_subagents(monkeypatch, tmp_path, models)
-    pinned = CliRunner().invoke(
-        cli,
-        ["--human", "router", "subagents", "--opus", "gpt-5.6-terra"],
+    state_path = claude_code.state_path(settings_path)
+    updated, state = _with_legacy_subagent_tiers(
+        json.loads(settings_path.read_text()),
+        json.loads(state_path.read_text()),
+        {"opus": "claude-router-terra"},
+        display_names={"opus": "GPT-5.6 Terra"},
+        automatic_tiers=set(),
     )
-    assert pinned.exit_code == 0, pinned.output
+    settings_path.write_text(json.dumps(updated))
+    state_path.write_text(json.dumps(state))
 
     reconfigured = CliRunner().invoke(
         cli,
@@ -5963,29 +5961,8 @@ def test_reconfigure_preserves_a_manually_pinned_previous_default(
     assert reconfigured.exit_code == 0, reconfigured.output
     environment = json.loads(settings_path.read_text())["env"]
     assert environment["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "claude-router-terra"
-    state = json.loads(claude_code.state_path(settings_path).read_text())
+    state = json.loads(state_path.read_text())
     assert "opus" not in state[claude_code.SUBAGENT_DEFAULTS_STATE_KEY]
-
-
-def test_subagents_uses_the_router_saved_by_nonproduction_configure(
-    tmp_path, monkeypatch
-):
-    local_router = "http://127.0.0.1:24490/v1"
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
-    monkeypatch.setenv("RAMP_ROUTER_BASE_URL", local_router)
-    _mock_models(monkeypatch, base_url=local_router)
-    configured = CliRunner().invoke(
-        cli,
-        ["--human", "router", "configure", "claude-code"],
-        input="router-secret\n",
-    )
-    assert configured.exit_code == 0, configured.output
-    monkeypatch.delenv("RAMP_ROUTER_BASE_URL")
-
-    result = CliRunner().invoke(cli, ["--human", "router", "subagents"])
-
-    assert result.exit_code == 0, result.output
-    assert "not set" in result.output
 
 
 def _configure_claude_for_subagents(monkeypatch, tmp_path, models):
@@ -6001,21 +5978,6 @@ def _configure_claude_for_subagents(monkeypatch, tmp_path, models):
     return claude_home / "settings.json"
 
 
-def test_subagents_requires_a_configured_claude_code(tmp_path, monkeypatch):
-    claude_home = tmp_path / "claude"
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_home))
-
-    result = CliRunner().invoke(
-        cli, ["--human", "router", "subagents", "--sonnet", "gpt-5.4"]
-    )
-
-    assert result.exit_code != 0
-    assert "not configured" in result.output
-    # Refusing must leave no trace: the settings lock creates the directory,
-    # so the not-configured check has to run before it.
-    assert not claude_home.exists()
-
-
 def test_unconfigure_without_a_setup_creates_nothing(tmp_path, monkeypatch):
     claude_home = tmp_path / "claude"
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_home))
@@ -6028,7 +5990,7 @@ def test_unconfigure_without_a_setup_creates_nothing(tmp_path, monkeypatch):
     assert not claude_home.exists()
 
 
-def test_subagents_set_resolves_fragments_and_unconfigure_restores(
+def test_legacy_subagents_survive_a_refresh_then_unconfigure_restores(
     tmp_path, monkeypatch
 ):
     settings_path = _configure_claude_for_subagents(
@@ -6038,164 +6000,19 @@ def test_subagents_set_resolves_fragments_and_unconfigure_restores(
             {
                 "id": "claude-router-gpt-5-4-aaaaaa",
                 "router": _router_metadata("gpt-5.4", display_name="GPT-5.4"),
-            },
-            {
-                "id": "claude-router-kimi-k3-bbbbbb",
-                "router": _router_metadata(
-                    "accounts/fireworks/models/kimi-k3", display_name="Kimi K3"
-                ),
-            },
-        ],
-    )
-
-    result = CliRunner().invoke(
-        cli,
-        [
-            "--human",
-            "router",
-            "subagents",
-            # An exact id and a display-name fragment must both resolve.
-            "--sonnet",
-            "claude-router-gpt-5-4-aaaaaa",
-            "--haiku",
-            "kimi",
-        ],
-    )
-
-    assert result.exit_code == 0, result.output
-    settings = json.loads(settings_path.read_text())
-    environment = settings["env"]
-    assert (
-        environment["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "claude-router-gpt-5-4-aaaaaa"
-    )
-    assert (
-        environment["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "claude-router-kimi-k3-bbbbbb"
-    )
-    assert "ANTHROPIC_DEFAULT_OPUS_MODEL" not in environment
-    assert "GPT-5.4" in result.output
-    assert "Kimi K3" in result.output
-
-    # The overrides name Router models, which mean nothing once Router is
-    # gone, so unconfigure must take them away with everything else.
-    removed = CliRunner().invoke(
-        cli, ["--human", "router", "unconfigure", "claude-code"]
-    )
-    assert removed.exit_code == 0, removed.output
-    restored = json.loads(settings_path.read_text())
-    assert "ANTHROPIC_DEFAULT_SONNET_MODEL" not in restored.get("env", {})
-    assert "ANTHROPIC_DEFAULT_HAIKU_MODEL" not in restored.get("env", {})
-
-
-def test_subagents_show_reports_tiers_in_agent_mode(tmp_path, monkeypatch):
-    _configure_claude_for_subagents(
-        monkeypatch,
-        tmp_path,
-        [
-            {
-                "id": "claude-router-gpt-5-4-aaaaaa",
-                "router": _router_metadata("gpt-5.4", display_name="GPT-5.4"),
             }
         ],
     )
-    assigned = CliRunner().invoke(
-        cli, ["--human", "router", "subagents", "--opus", "GPT-5.4"]
+    state_path = claude_code.state_path(settings_path)
+    updated, state = _with_legacy_subagent_tiers(
+        json.loads(settings_path.read_text()),
+        json.loads(state_path.read_text()),
+        {"haiku": "claude-router-gpt-5-4-aaaaaa"},
+        display_names={"haiku": "GPT-5.4"},
+        automatic_tiers=set(),
     )
-    assert assigned.exit_code == 0, assigned.output
-
-    result = CliRunner().invoke(cli, ["--agent", "router", "subagents"])
-
-    assert result.exit_code == 0, result.output
-    payload = json.loads(result.output)["data"][0]
-    assert payload["tiers"]["opus"] == {
-        "model": "claude-router-gpt-5-4-aaaaaa",
-        "display_name": "GPT-5.4",
-    }
-    assert payload["tiers"]["sonnet"] == {"model": None}
-
-
-def test_subagents_rejects_an_ambiguous_fragment(tmp_path, monkeypatch):
-    _configure_claude_for_subagents(
-        monkeypatch,
-        tmp_path,
-        [
-            {
-                "id": "claude-router-kimi-k3-aaaaaa",
-                "router": _router_metadata("kimi-k3", display_name="Kimi K3"),
-            },
-            {
-                "id": "claude-router-kimi-k3-fast-bbbbbb",
-                "router": _router_metadata("kimi-k3-fast", display_name="Kimi K3 Fast"),
-            },
-        ],
-    )
-
-    result = CliRunner().invoke(
-        cli, ["--human", "router", "subagents", "--sonnet", "kimi"]
-    )
-
-    assert result.exit_code != 0
-    assert "claude-router-kimi-k3-aaaaaa" in result.output
-    assert "claude-router-kimi-k3-fast-bbbbbb" in result.output
-
-    # An exact request name that is also a fragment of the other model's name
-    # must resolve to its own model rather than be reported ambiguous.
-    exact = CliRunner().invoke(
-        cli, ["--human", "router", "subagents", "--sonnet", "kimi-k3"]
-    )
-    assert exact.exit_code == 0, exact.output
-    assert "Kimi K3 (claude-router-kimi-k3-aaaaaa)" in exact.output
-
-
-def test_subagents_reset_needs_no_credential_or_network(tmp_path, monkeypatch):
-    settings_path = _configure_claude_for_subagents(
-        monkeypatch,
-        tmp_path,
-        [
-            {
-                "id": "claude-router-gpt-5-4-aaaaaa",
-                "router": _router_metadata("gpt-5.4", display_name="GPT-5.4"),
-            }
-        ],
-    )
-    assigned = CliRunner().invoke(
-        cli, ["--human", "router", "subagents", "--sonnet", "gpt-5.4"]
-    )
-    assert assigned.exit_code == 0, assigned.output
-
-    # The exact situation reset exists for: the stored key no longer works and
-    # Router is unreachable, while the overrides keep failing every sub-agent
-    # spawn. Clearing them must not require either.
-    settings = json.loads(settings_path.read_text())
-    del settings["env"]["ANTHROPIC_AUTH_TOKEN"]
-    settings_path.write_text(json.dumps(settings) + "\n")
-
-    def refuse(*_args, **_kwargs):
-        raise AssertionError("reset must not call Router")
-
-    monkeypatch.setattr("ramp_cli.commands.router.httpx.get", refuse)
-
-    cleared = CliRunner().invoke(cli, ["--human", "router", "subagents", "--reset"])
-
-    assert cleared.exit_code == 0, cleared.output
-    settings = json.loads(settings_path.read_text())
-    assert not set(claude_code.SUBAGENT_ENV_KEYS) & settings["env"].keys()
-
-
-def test_subagents_survive_a_refresh_then_unconfigure_restores(tmp_path, monkeypatch):
-    settings_path = _configure_claude_for_subagents(
-        monkeypatch,
-        tmp_path,
-        [
-            {
-                "id": "claude-router-gpt-5-4-aaaaaa",
-                "router": _router_metadata("gpt-5.4", display_name="GPT-5.4"),
-            }
-        ],
-    )
-    assigned = CliRunner().invoke(
-        cli, ["--human", "router", "subagents", "--haiku", "gpt-5.4"]
-    )
-    assert assigned.exit_code == 0, assigned.output
+    settings_path.write_text(json.dumps(updated))
+    state_path.write_text(json.dumps(state))
 
     refreshed = CliRunner().invoke(cli, ["--human", "router", "refresh"])
     assert refreshed.exit_code == 0, refreshed.output
@@ -6214,9 +6031,9 @@ def test_subagents_survive_a_refresh_then_unconfigure_restores(tmp_path, monkeyp
 
 
 def test_every_claude_code_writer_holds_the_settings_lock(tmp_path, monkeypatch):
-    """Configure, subagents, and unconfigure all rewrite the same two files.
+    """Configure and unconfigure both rewrite the same two files.
 
-    Any of them running outside the shared lock reintroduces the lost-update
+    Either running outside the shared lock reintroduces the lost-update
     race: a concurrent writer's settings land unpaired with its receipt, or a
     receipt is deleted for a setup that just re-wrote itself.
     """
@@ -6250,49 +6067,11 @@ def test_every_claude_code_writer_holds_the_settings_lock(tmp_path, monkeypatch)
     assert configured.exit_code == 0, configured.output
     assert len(entered) == 1
 
-    assigned = CliRunner().invoke(
-        cli, ["--human", "router", "subagents", "--sonnet", "gpt-5.4"]
-    )
-    assert assigned.exit_code == 0, assigned.output
-    assert len(entered) == 2
-
     removed = CliRunner().invoke(
         cli, ["--human", "router", "unconfigure", "claude-code"]
     )
     assert removed.exit_code == 0, removed.output
-    assert len(entered) == 3
-
-
-def test_subagents_reset_clears_overrides_and_conflicts_with_tiers(
-    tmp_path, monkeypatch
-):
-    settings_path = _configure_claude_for_subagents(
-        monkeypatch,
-        tmp_path,
-        [
-            {
-                "id": "claude-router-gpt-5-4-aaaaaa",
-                "router": _router_metadata("gpt-5.4", display_name="GPT-5.4"),
-            }
-        ],
-    )
-    conflict = CliRunner().invoke(
-        cli, ["--human", "router", "subagents", "--reset", "--sonnet", "gpt-5.4"]
-    )
-    assert conflict.exit_code != 0
-    assert "--reset" in conflict.output
-
-    assigned = CliRunner().invoke(
-        cli, ["--human", "router", "subagents", "--sonnet", "gpt-5.4"]
-    )
-    assert assigned.exit_code == 0, assigned.output
-
-    cleared = CliRunner().invoke(cli, ["--human", "router", "subagents", "--reset"])
-
-    assert cleared.exit_code == 0, cleared.output
-    settings = json.loads(settings_path.read_text())
-    assert "ANTHROPIC_DEFAULT_SONNET_MODEL" not in settings["env"]
-    assert "not set" in cleared.output
+    assert len(entered) == 2
 
 
 def test_refresh_agent_mode_does_not_emit_success_before_partial_failure(
@@ -10147,6 +9926,32 @@ def test_unconfigure_pi_keeps_newer_default_selection(tmp_path, monkeypatch):
         "defaultProvider": "new",
         "defaultModel": "new-model",
     }
+
+
+def test_background_refresh_keeps_pi_user_selected_provider(tmp_path, monkeypatch):
+    pi_home = tmp_path / "pi"
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(pi_home))
+    _mock_models(monkeypatch)
+    configured = CliRunner().invoke(
+        cli,
+        ["--human", "router", "configure", "pi"],
+        input="router-secret\n",
+    )
+    assert configured.exit_code == 0, configured.output
+
+    settings_path = pi_home / "settings.json"
+    settings = json.loads(settings_path.read_text())
+    settings.update({"defaultProvider": "user-provider", "defaultModel": "user/model"})
+    settings_path.write_text(json.dumps(settings))
+
+    refreshed = CliRunner().invoke(
+        cli, ["--human", "router", "refresh", "--models-only"]
+    )
+
+    assert refreshed.exit_code == 0, refreshed.output
+    settings = json.loads(settings_path.read_text())
+    assert settings["defaultProvider"] == "user-provider"
+    assert settings["defaultModel"] == "user/model"
 
 
 def test_unconfigure_pi_keeps_newer_auth_and_provider(tmp_path, monkeypatch):

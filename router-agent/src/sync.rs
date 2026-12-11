@@ -125,6 +125,7 @@ pub struct Scheduler {
     /// Process sets a waiting pass ran for, so one that fails runs again only
     /// if its sync never ran, not every poll.
     acted: Mutex<WaitPasses>,
+    shutdown: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
 fn now() -> f64 {
@@ -152,6 +153,7 @@ impl Scheduler {
             sessions: Mutex::new(HashSet::new()),
             wake: tokio::sync::Notify::new(),
             acted: Mutex::new(WaitPasses::default()),
+            shutdown: Mutex::new(None),
         })
     }
 
@@ -326,6 +328,11 @@ impl Scheduler {
         self.cfg.interval
     }
 
+    /// Register the server's graceful-shutdown trigger (used on Windows after a CLI update).
+    pub fn set_shutdown(&self, tx: tokio::sync::watch::Sender<bool>) {
+        *self.shutdown.lock().unwrap() = Some(tx);
+    }
+
     /// Run `ramp router sync --scheduled` now, unless the user opted out.
     pub fn refresh_now(self: &Arc<Self>, reason: &'static str) {
         if !self.cfg.opt_out.exists() {
@@ -342,6 +349,15 @@ impl Scheduler {
             let status = this.run_ramp();
             this.log(&format!("scheduled refresh ({reason}) exited: {status}"));
             this.running.store(false, Ordering::Release);
+            #[cfg(windows)]
+            if this.take_restart_marker() {
+                this.log("restarting after CLI update");
+                if let Some(tx) = this.shutdown.lock().unwrap().as_ref() {
+                    let _ = tx.send(true);
+                } else {
+                    std::process::exit(0);
+                }
+            }
         });
     }
 
@@ -362,6 +378,18 @@ impl Scheduler {
             Ok(s) => s.to_string(),
             Err(e) => format!("could not start {}: {e}", self.cfg.ramp.display()),
         }
+    }
+
+    /// Consume the restart marker written by a Windows background CLI update.
+    ///
+    /// Task Scheduler's 1-minute repetition restarts the agent on the new binary
+    /// after this process exits, avoiding `schtasks /End` killing the updater
+    /// when Windows denies job breakaway.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn take_restart_marker(&self) -> bool {
+        let Some(dir) = self.cfg.opt_out.parent() else { return false };
+        let marker = dir.join("router-agent-restart");
+        std::fs::remove_file(&marker).is_ok()
     }
 
     fn log(&self, line: &str) {
@@ -604,5 +632,27 @@ mod tests {
         py_dumps(&v, &mut s);
         // python3 -c 'import json; print(json.dumps({...}, sort_keys=True))'
         assert_eq!(s, r#"{"a": {"w": 3.0, "y": 1e+16, "z": 1e-05, "\u00e9": "x\"y\n"}, "b": [1, 2.5, true, null], "c": "\ud83d\ude00"}"#);
+    }
+
+    #[test]
+    fn take_restart_marker_consumes_once() {
+        let dir = std::env::temp_dir().join(format!("rrh-restart-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let scheduler = Scheduler::new(Config {
+            ramp: dir.join("ramp"),
+            env_file: dir.join("env.json"),
+            manifest: dir.join("manifest.json"),
+            opt_out: dir.join("router-sync-opted-out"),
+            interval: Duration::from_secs(60),
+            log: None,
+        });
+        assert!(!scheduler.take_restart_marker());
+        let marker = dir.join("router-agent-restart");
+        std::fs::write(&marker, "1\n").unwrap();
+        assert!(scheduler.take_restart_marker());
+        assert!(!marker.exists());
+        assert!(!scheduler.take_restart_marker());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
