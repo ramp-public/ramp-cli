@@ -58,7 +58,7 @@ enables request metadata, not cache warming or a Router warming policy.
 
 Without a terminal (for example, during an MDM install), omitting client names
 configures all automatic integrations, including Claude Desktop/Cowork when
-installed on macOS. Claude Desktop restarts to apply its Router profile.
+installed on macOS or Windows. Claude Desktop restarts to apply its Router profile.
 All integrations use the same key acquired during that run.
 Pass client names, such as `ramp router configure codex`, to limit setup.
 For unattended redeployments, add `--reuse-existing-key` to reuse a saved key
@@ -334,9 +334,10 @@ connector registration, run `ramp router connectors disable --harness claude-cod
 Unrelated harness settings and MCP servers are preserved; foreign or customized
 `ramp-connectors` entries are not overwritten.
 
-For Claude Desktop on macOS, run `ramp router configure desktop --connectors`.
+For Claude Desktop on macOS or Windows, run `ramp router configure desktop --connectors`.
 Setup enables MCP for Desktop's Router profile and restarts the app. The bridge is
-registered in `~/Library/Application Support/Claude-3p/claude_desktop_config.json`.
+registered in `~/Library/Application Support/Claude-3p/claude_desktop_config.json`
+(`%LOCALAPPDATA%\Claude-3p\claude_desktop_config.json` on Windows).
 If Desktop is already configured for Router, quit Claude Desktop first, then run
 `ramp router connectors enable --harness desktop` after connector login.
 To remove just the connector registration, quit Desktop first and run

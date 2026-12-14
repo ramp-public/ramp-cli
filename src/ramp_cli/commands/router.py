@@ -248,9 +248,9 @@ _CODEX_APP_BUNDLED_CLIS = (
     Path("Contents/Resources/codex"),
 )
 # Claude Desktop joins the configure and unconfigure pickers but stays out of
-# CLIENT_NAMES: it has no config file of its own, exists only on macOS, and is
-# set up through Claude Desktop's profile library rather than through the
-# config-path machinery the coding agents share.
+# CLIENT_NAMES: it has no config file of its own, exists only on macOS and
+# Windows, and is set up through Claude Desktop's profile library rather than
+# through the config-path machinery the coding agents share.
 COWORK_CLIENT = "cowork"
 # Cursor requires explicit, guided setup: its account-synced settings cannot
 # be written or restored by the automatic configuration flow.

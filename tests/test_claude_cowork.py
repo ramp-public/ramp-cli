@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import plistlib
+import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -75,6 +76,79 @@ def test_is_available_answers_quietly_instead_of_raising(monkeypatch):
     assert claude_cowork.is_available() is True
 
 
+def test_windows_finds_desktop_in_its_own_or_the_store_package_folders(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(claude_cowork.sys, "platform", "win32")
+    monkeypatch.delenv("RAMP_CLAUDE_DESKTOP_APP_SUPPORT", raising=False)
+    local, roaming = tmp_path / "Local", tmp_path / "Roaming"
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    monkeypatch.setenv("APPDATA", str(roaming))
+    build = {"number": 19045}
+    monkeypatch.setattr(claude_cowork, "_windows_build", lambda: build["number"])
+
+    assert claude_cowork.is_available() is False
+    assert claude_cowork._third_party_root() == local / "Claude-3p"
+    assert claude_cowork.state_path().parent == roaming / "Claude"
+
+    packaged = local / "Packages" / "Claude_pzs8sxrjxfjjc" / "LocalCache"
+    (packaged / "Local" / "Claude-3p").mkdir(parents=True)
+    assert claude_cowork.is_available() is True
+    assert claude_cowork._third_party_root() == packaged / "Local" / "Claude-3p"
+
+    # Windows 10 keeps a packaged Desktop on its package copy; Windows 11
+    # reads only the direct folder, even when a stale package copy remains.
+    (local / "Claude-3p").mkdir()
+    assert claude_cowork._third_party_root() == packaged / "Local" / "Claude-3p"
+    build["number"] = 22631
+    assert claude_cowork._third_party_root() == local / "Claude-3p"
+
+    # Newer Windows Store Desktop migrates 1p user data out of the package
+    # into %LOCALAPPDATA%\Claude-Data\<package_family_lower>.
+    (packaged / "Roaming" / "Claude").mkdir(parents=True)
+    assert claude_cowork.state_path().parent == packaged / "Roaming" / "Claude"
+    migrated = local / "Claude-Data" / "claude_pzs8sxrjxfjjc"
+    migrated.mkdir(parents=True)
+    assert claude_cowork.state_path().parent == migrated
+
+
+def test_windows_request_quit_prefers_wm_endsession_before_taskkill(monkeypatch):
+    monkeypatch.setattr(claude_cowork.sys, "platform", "win32")
+    monkeypatch.setattr(claude_cowork, "claude_pids", lambda: [101, 102])
+    taskkill_calls = []
+    monkeypatch.setattr(
+        claude_cowork,
+        "_run_quiet",
+        lambda cmd, **_k: taskkill_calls.append(cmd) or 0,
+    )
+
+    monkeypatch.setattr(claude_cowork, "_windows_request_quit", lambda pids: True)
+    assert claude_cowork._request_quit() is True
+    assert taskkill_calls == []
+
+    monkeypatch.setattr(claude_cowork, "_windows_request_quit", lambda pids: False)
+    assert claude_cowork._request_quit() is True
+    assert len(taskkill_calls) == 2
+
+
+def test_windows_does_not_mistake_claude_code_for_desktop(monkeypatch):
+    monkeypatch.setattr(claude_cowork.sys, "platform", "win32")
+    listing = b'"Claude.exe","41","Console","1","90 K"\r\n"claude.exe","42","Console","1","80 K"\r\n"Claude.exe","43","Console","1","70 K"\r\n'
+    monkeypatch.setattr(
+        claude_cowork.subprocess,
+        "run",
+        lambda *_a, **_k: subprocess.CompletedProcess([], 0, stdout=listing),
+    )
+    images = {
+        41: r"C:\Program Files\WindowsApps\Claude_1.2.3.0_x64__pzs8sxrjxfjjc\app\Claude.exe",
+        42: r"C:\Users\dev\.local\bin\claude.exe",
+        43: r"C:\Program Files\WindowsApps\AnthropicPBC.Claude_1.2.3.0_x64__fnn82j28hfe8t\app\Claude.exe",
+    }
+    monkeypatch.setattr(claude_cowork, "_windows_image_path", images.get)
+
+    assert claude_cowork.claude_pids() == [41, 43]
+
+
 def test_successful_configuration_requests_a_fresh_cowork_session(
     cowork_host, monkeypatch
 ):
@@ -97,6 +171,7 @@ def test_fresh_cowork_relaunch_uses_the_cowork_deep_link(monkeypatch):
         commands.append(command)
         return 0
 
+    monkeypatch.setattr(claude_cowork.sys, "platform", "darwin")
     monkeypatch.setattr(claude_cowork, "_run_quiet", record_run)
 
     claude_cowork._launch_claude(fresh_cowork=True)
@@ -110,6 +185,66 @@ def test_fresh_cowork_relaunch_uses_the_cowork_deep_link(monkeypatch):
         ]
     ]
 
+    opened = []
+    monkeypatch.setattr(claude_cowork.sys, "platform", "win32")
+    monkeypatch.setenv("SystemRoot", r"C:\Windows")
+    monkeypatch.setattr(
+        claude_cowork, "_windows_claude_protocol_registered", lambda: True
+    )
+    monkeypatch.setattr(claude_cowork, "_claude_is_running", lambda: True)
+    monkeypatch.setattr(
+        claude_cowork.subprocess,
+        "Popen",
+        lambda cmd, **kwargs: opened.append((cmd, kwargs)),
+    )
+
+    claude_cowork._launch_claude(fresh_cowork=True)
+    claude_cowork._launch_claude()
+
+    assert [cmd for cmd, _kwargs in opened] == [
+        [r"C:\Windows\explorer.exe", "claude://cowork/"],
+        [r"C:\Windows\explorer.exe", "claude://"],
+    ]
+    assert all(
+        kwargs["stdout"] is subprocess.DEVNULL
+        and kwargs["stderr"] is subprocess.DEVNULL
+        for _cmd, kwargs in opened
+    )
+    assert len(commands) == 1
+
+
+def test_windows_relaunch_reports_failure_when_deep_link_unregistered_or_not_started(
+    monkeypatch,
+):
+    opened = []
+    monkeypatch.setattr(claude_cowork.sys, "platform", "win32")
+    monkeypatch.setenv("SystemRoot", r"C:\Windows")
+    monkeypatch.setattr(
+        claude_cowork.subprocess,
+        "Popen",
+        lambda cmd, **kwargs: opened.append(cmd),
+    )
+
+    # Unregistered protocol (e.g. disableDeepLinkRegistration) fails without spawning Explorer.
+    monkeypatch.setattr(
+        claude_cowork, "_windows_claude_protocol_registered", lambda: False
+    )
+    with pytest.raises(click.ClickException, match="could not be reopened"):
+        claude_cowork._launch_claude(fresh_cowork=True)
+    assert opened == []
+
+    # Registered protocol where Explorer runs but Desktop never starts also reports failure.
+    monkeypatch.setattr(
+        claude_cowork, "_windows_claude_protocol_registered", lambda: True
+    )
+    monkeypatch.setattr(claude_cowork, "_claude_is_running", lambda: False)
+    now = iter([0.0, 0.0, 5.0])
+    monkeypatch.setattr(claude_cowork.time, "monotonic", lambda: next(now))
+    monkeypatch.setattr(claude_cowork.time, "sleep", lambda _s: None)
+    with pytest.raises(click.ClickException, match="could not be reopened"):
+        claude_cowork._launch_claude(fresh_cowork=True)
+    assert opened == [[r"C:\Windows\explorer.exe", "claude://cowork/"]]
+
 
 def test_normal_relaunch_does_not_force_a_new_cowork(monkeypatch):
     commands = []
@@ -118,6 +253,7 @@ def test_normal_relaunch_does_not_force_a_new_cowork(monkeypatch):
         commands.append(command)
         return 0
 
+    monkeypatch.setattr(claude_cowork.sys, "platform", "darwin")
     monkeypatch.setattr(claude_cowork, "_run_quiet", record_run)
 
     claude_cowork._launch_claude()

@@ -359,18 +359,19 @@ def connector_setup(monkeypatch, tmp_path):
     return calls
 
 
-def _desktop_host_is_windows(monkeypatch):
-    """Run Claude Desktop setup as Windows would: no fcntl, real host check."""
-    monkeypatch.setattr(claude_cowork, "sys", SimpleNamespace(platform="win32"))
+def _desktop_host_is_unsupported(monkeypatch):
+    """Run Claude Desktop setup where it has no file lock and no host check."""
+    monkeypatch.setattr(claude_cowork, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(claude_cowork, "fcntl", None)
+    monkeypatch.setattr(claude_cowork, "msvcrt", None)
     monkeypatch.setattr(claude_cowork, "preflight", _REAL_COWORK_PREFLIGHT)
 
 
 @pytest.mark.parametrize("connectors", [False, True])
-def test_naming_desktop_on_windows_fails_before_any_agent_is_configured(
+def test_naming_desktop_on_an_unsupported_host_fails_before_any_agent_is_configured(
     monkeypatch, connector_setup, connectors
 ):
-    _desktop_host_is_windows(monkeypatch)
+    _desktop_host_is_unsupported(monkeypatch)
 
     result = CliRunner().invoke(
         cli,
@@ -385,8 +386,9 @@ def test_naming_desktop_on_windows_fails_before_any_agent_is_configured(
     )
 
     assert result.exit_code == 1, result.output
-    assert "Automatic Claude Desktop setup currently supports macOS only." in (
-        result.output
+    assert (
+        "Automatic Claude Desktop setup currently supports macOS and Windows only."
+        in result.output
     )
     assert ".." not in result.output
     assert not router_module._client_config_path("codex").exists()
@@ -397,10 +399,11 @@ def test_naming_desktop_on_windows_fails_before_any_agent_is_configured(
 def test_a_desktop_failure_after_the_preflight_reads_as_one_sentence(
     monkeypatch, connector_setup
 ):
-    # The autouse fixture skips the preflight, so Windows' answer comes from
-    # the Desktop lock once Codex is already written.
-    monkeypatch.setattr(claude_cowork, "sys", SimpleNamespace(platform="win32"))
+    # The autouse fixture skips the preflight, so an unsupported host's answer
+    # comes from the Desktop lock once Codex is already written.
+    monkeypatch.setattr(claude_cowork, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(claude_cowork, "fcntl", None)
+    monkeypatch.setattr(claude_cowork, "msvcrt", None)
 
     result = CliRunner().invoke(
         cli, ["--human", "router", "configure", "codex", "desktop", "--connectors"]
@@ -409,7 +412,7 @@ def test_a_desktop_failure_after_the_preflight_reads_as_one_sentence(
     assert result.exit_code == 1, result.output
     assert (
         "Could not configure Claude Desktop: Automatic Claude Desktop setup "
-        "currently supports macOS only. Run 'ramp router unconfigure"
+        "currently supports macOS and Windows only. Run 'ramp router unconfigure"
     ) in " ".join(result.output.split())
 
 

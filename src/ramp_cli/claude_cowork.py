@@ -7,10 +7,13 @@ the same local configuration library as Claude's own third-party inference UI.
 
 from __future__ import annotations
 
+import csv
+import ctypes
 import glob
 import hashlib
 import hmac
 import json
+import ntpath
 import os
 import plistlib
 import secrets
@@ -29,17 +32,46 @@ from xml.parsers.expat import ExpatError
 import click
 
 from ramp_cli import __version__
-from ramp_cli.commands import router_local_auth, router_repo
+from ramp_cli.commands import router_local_auth, router_repo, router_winsec
 from ramp_cli.commands.claude_code import RAMP_CLI_VERSION_HEADER
 
 try:
     import fcntl
-except ImportError:  # pragma: no cover - Cowork setup is macOS-only
+except ImportError:  # pragma: no cover - Windows
     fcntl = None
 
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None
+
+try:
+    import winreg
+except ImportError:  # pragma: no cover - POSIX
+    winreg = None
+
 CLAUDE_BUNDLE_ID = "com.anthropic.claudefordesktop"
-_MACOS_ONLY = "Automatic Claude Desktop setup currently supports macOS only."
+_UNSUPPORTED_HOST = (
+    "Automatic Claude Desktop setup currently supports macOS and Windows only."
+)
 CLAUDE_COWORK_URL = "claude://cowork/"
+_CLAUDE_URL = "claude://"
+# Desktop's Store package has shipped under both of these identities.
+_WINDOWS_PACKAGE_FAMILIES = (
+    "Claude_pzs8sxrjxfjjc",
+    "AnthropicPBC.Claude_fnn82j28hfe8t",
+)
+# Windows 11's first build. Before it, a packaged Desktop keeps its data in
+# the package folder; from it on, Desktop reads only the direct folder.
+_WINDOWS_11_BUILD = 22000
+_WINDOWS_POLICY_KEY = r"SOFTWARE\Policies\Claude"
+# Claude Code's CLI is also claude.exe, so Desktop is told apart by where it
+# is installed: the Store package or the older per-user installer.
+_WINDOWS_DESKTOP_IMAGE_MARKERS = (
+    "\\windowsapps\\claude_",
+    "\\windowsapps\\anthropicpbc.claude_",
+    "\\anthropicclaude\\",
+)
 GATEWAY_CLIENT_HEADER = "X-Gateway-Client"
 GATEWAY_CLIENT = "claude-cowork"
 PROFILE_NAME = "Ramp Router"
@@ -64,11 +96,49 @@ _MODEL_HASH_MIN_CHARS = 6
 _ROUTER_MODEL_ID_MARKER = "-router-"
 
 
-def _app_support_root() -> Path:
+def _is_windows() -> bool:
+    return sys.platform == "win32"
+
+
+def _app_support_override() -> Path | None:
     override = os.environ.get(_APP_SUPPORT_OVERRIDE)
-    if override:
-        return Path(override).expanduser()
-    return Path.home() / "Library" / "Application Support"
+    return Path(override).expanduser() if override else None
+
+
+def _windows_data_root(variable: str, fallback: str) -> Path:
+    value = os.environ.get(variable, "").strip()
+    return Path(value) if value else Path.home() / "AppData" / fallback
+
+
+def _windows_package_dirs() -> tuple[Path, ...]:
+    packages = _windows_data_root("LOCALAPPDATA", "Local") / "Packages"
+    return tuple(packages / family for family in _WINDOWS_PACKAGE_FAMILIES)
+
+
+def _windows_claude_data_roots() -> tuple[Path, ...]:
+    data_dir = _windows_data_root("LOCALAPPDATA", "Local") / "Claude-Data"
+    return tuple(data_dir / family.lower() for family in _WINDOWS_PACKAGE_FAMILIES)
+
+
+def _windows_package_cache() -> Path:
+    caches = [package / "LocalCache" for package in _windows_package_dirs()]
+    return next((cache for cache in caches if cache.is_dir()), caches[0])
+
+
+def _windows_build() -> int:
+    version = getattr(sys, "getwindowsversion", None)
+    return version().build if version else 0
+
+
+def _windows_root(direct: Path, packaged: Path, *, prefer_packaged: bool) -> Path:
+    """Desktop's folder, or the Store package's private copy of it.
+
+    Windows can redirect a packaged app's AppData writes into its package
+    folder. An absent direct folder always falls back to the copy there.
+    """
+    if packaged.exists() and (prefer_packaged or not direct.exists()):
+        return packaged
+    return direct
 
 
 def _preference_paths() -> tuple[Path, ...]:
@@ -77,7 +147,7 @@ def _preference_paths() -> tuple[Path, ...]:
     override = os.environ.get(_PREFERENCES_OVERRIDE)
     if override:
         return (Path(override).expanduser() / name,)
-    if os.environ.get(_APP_SUPPORT_OVERRIDE):
+    if os.environ.get(_APP_SUPPORT_OVERRIDE) or _is_windows():
         return ()  # a relocated Desktop has no system-wide preferences
     managed = Path("/Library/Managed Preferences")
     user = os.environ.get("USER", "")
@@ -88,12 +158,35 @@ def _preference_paths() -> tuple[Path, ...]:
     )
 
 
+def _windows_policy_allows_ssh() -> bool:
+    """Whether Desktop's Windows policy keys set ``sshHostAllowlist``."""
+    if winreg is None:
+        return True
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        try:
+            with winreg.OpenKey(hive, _WINDOWS_POLICY_KEY) as key:
+                value, _kind = winreg.QueryValueEx(key, "sshHostAllowlist")
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        if value:
+            return True
+    return False
+
+
 def ssh_remote_sessions_enabled() -> bool:
     """Whether Desktop may run Code sessions on SSH hosts.
 
     Those sessions refuse a gateway on device localhost, so the Router agent's
     loopback URL would break them. Unreadable preferences count as enabled.
     """
+    if (
+        _is_windows()
+        and not os.environ.get(_PREFERENCES_OVERRIDE)
+        and _app_support_override() is None
+    ):
+        return _windows_policy_allows_ssh()
     for path in _preference_paths():
         try:
             preferences = plistlib.loads(path.read_bytes())
@@ -114,15 +207,39 @@ def _desktop_credentials(base_url: str, api_key: str) -> tuple[str, str]:
 
 
 def state_path() -> Path:
-    return _app_support_root() / "Claude" / _STATE_FILE
+    return _first_party_root() / _STATE_FILE
 
 
 def _first_party_root() -> Path:
-    return _app_support_root() / "Claude"
+    override = _app_support_override()
+    if override is not None:
+        return override / "Claude"
+    if _is_windows():
+        for migrated in _windows_claude_data_roots():
+            if migrated.is_dir():
+                return migrated
+        return _windows_root(
+            _windows_data_root("APPDATA", "Roaming") / "Claude",
+            _windows_package_cache() / "Roaming" / "Claude",
+            prefer_packaged=False,
+        )
+    return Path.home() / "Library" / "Application Support" / "Claude"
 
 
 def _third_party_root() -> Path:
-    return _app_support_root() / "Claude-3p"
+    override = _app_support_override()
+    if override is not None:
+        return override / "Claude-3p"
+    if _is_windows():
+        direct = _windows_data_root("LOCALAPPDATA", "Local") / "Claude-3p"
+        if _windows_build() >= _WINDOWS_11_BUILD:
+            return direct
+        return _windows_root(
+            direct,
+            _windows_package_cache() / "Local" / "Claude-3p",
+            prefer_packaged=True,
+        )
+    return Path.home() / "Library" / "Application Support" / "Claude-3p"
 
 
 def _desktop_config_path() -> Path:
@@ -144,17 +261,26 @@ def _profile_path(profile_id: str) -> Path:
 @contextmanager
 def transaction_lock():
     """Serialize all Cowork configuration read-modify-write transactions."""
-    if fcntl is None:
-        # Windows. Paths that skip the preflight, such as disabling the
-        # Desktop connector, still get the same answer it gives.
-        raise click.ClickException(_MACOS_ONLY)
+    if fcntl is None and msvcrt is None:
+        # Paths that skip the preflight, such as disabling the Desktop
+        # connector, still get the same answer it gives.
+        raise click.ClickException(_UNSUPPORTED_HOST)
     lock_path = state_path().parent / ".ramp-router-cowork.lock"
     lock_file = None
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         lock_file = lock_path.open("a+b")
-        os.chmod(lock_path, 0o600)
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        if fcntl is not None:
+            os.chmod(lock_path, 0o600)
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        else:
+            # msvcrt locks a byte range, which has to exist.
+            lock_file.seek(0, 2)
+            if lock_file.tell() == 0:
+                lock_file.write(b"\0")
+                lock_file.flush()
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
     except OSError as exc:
         if lock_file is not None:
             try:
@@ -168,7 +294,11 @@ def transaction_lock():
         yield
     finally:
         try:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            if fcntl is not None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            else:
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
         finally:
             lock_file.close()
 
@@ -177,7 +307,8 @@ def _read_object(path: Path, label: str) -> tuple[dict, bool]:
     if not path.exists():
         return {}, False
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        # Windows editors may save Desktop's JSON with a byte order mark.
+        value = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeError, ValueError) as exc:
         raise click.ClickException(f"Could not read {label} {path}: {exc}") from None
     if not isinstance(value, dict):
@@ -191,6 +322,10 @@ def _write_private_json(path: Path, value: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
+        if _is_windows():
+            # Modes mean nothing on Windows: this user and SYSTEM only, set
+            # before the key is written (a rename keeps it).
+            router_winsec.secure(Path(temporary))
         with os.fdopen(fd, "w", encoding="utf-8") as output:
             json.dump(value, output, indent=2)
             output.write("\n")
@@ -454,9 +589,13 @@ def _cli_settings(profile: dict) -> dict:
     )
 
 
-def _ensure_macos() -> None:
-    if sys.platform != "darwin":
-        raise click.ClickException(_MACOS_ONLY)
+def _host_supported() -> bool:
+    return sys.platform in ("darwin", "win32")
+
+
+def _ensure_supported_host() -> None:
+    if not _host_supported():
+        raise click.ClickException(_UNSUPPORTED_HOST)
 
 
 def _run_quiet(command: list[str], *, timeout: float = 15) -> int:
@@ -473,8 +612,66 @@ def _run_quiet(command: list[str], *, timeout: float = 15) -> int:
         return -1
 
 
+def _system32_tool(name: str) -> str:
+    root = os.environ.get("SystemRoot") or r"C:\Windows"
+    return ntpath.join(root, "System32", name)
+
+
+def _windows_image_path(pid: int) -> str | None:
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        path = ctypes.create_unicode_buffer(32768)
+        size = ctypes.c_ulong(len(path))
+        if kernel.QueryFullProcessImageNameW(
+            ctypes.c_void_p(handle), 0, path, ctypes.byref(size)
+        ):
+            return path.value
+        return None
+    finally:
+        kernel.CloseHandle(ctypes.c_void_p(handle))
+
+
+def _is_desktop_image(path: str | None) -> bool:
+    lowered = (path or "").lower()
+    return any(marker in lowered for marker in _WINDOWS_DESKTOP_IMAGE_MARKERS)
+
+
+def _windows_claude_pids() -> list[int]:
+    try:
+        # Bytes, not text: tasklist writes in the console's OEM code page.
+        # The image name and pid are ASCII, so Latin-1 reads them safely.
+        result = subprocess.run(
+            [
+                _system32_tool("tasklist.exe"),
+                "/FI",
+                "IMAGENAME eq Claude.exe",
+                "/FO",
+                "CSV",
+                "/NH",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=5,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    pids = []
+    for row in csv.reader((result.stdout or b"").decode("latin-1").splitlines()):
+        if len(row) >= 2 and row[0].lower() == "claude.exe" and row[1].isdigit():
+            pids.append(int(row[1]))
+    return [pid for pid in pids if _is_desktop_image(_windows_image_path(pid))]
+
+
 def claude_pids() -> list[int]:
     """Claude Desktop's process ids (empty when it is not running)."""
+    if _is_windows():
+        return _windows_claude_pids()
     try:
         result = subprocess.run(
             ["pgrep", "-x", "Claude"],
@@ -493,14 +690,36 @@ def _claude_is_running() -> bool:
     return bool(claude_pids())
 
 
+def _windows_claude_installed() -> bool:
+    local = _windows_data_root("LOCALAPPDATA", "Local")
+    return any(
+        path.is_dir()
+        for path in (
+            *_windows_package_dirs(),
+            local / "AnthropicClaude",
+            _first_party_root(),
+            _third_party_root(),
+        )
+    )
+
+
+def _claude_installed() -> bool:
+    if _is_windows():
+        return _windows_claude_installed()
+    return _run_quiet(["open", "-Ra", "Claude"], timeout=5) == 0
+
+
 def _ensure_claude_installed() -> None:
-    if _run_quiet(["open", "-Ra", "Claude"], timeout=5) != 0:
-        raise click.ClickException("Claude Desktop is not installed on this Mac.")
+    if not _claude_installed():
+        machine = "PC" if _is_windows() else "Mac"
+        raise click.ClickException(
+            f"Claude Desktop is not installed on this {machine}."
+        )
 
 
 def preflight() -> None:
     """Validate host requirements before any authenticated Router request."""
-    _ensure_macos()
+    _ensure_supported_host()
     _ensure_claude_installed()
 
 
@@ -511,37 +730,171 @@ def is_available() -> bool:
     where it can run. It answers quietly where preflight raises, because a
     missing Claude Desktop should not block setup of other clients.
     """
-    if sys.platform != "darwin":
+    return _host_supported() and _claude_installed()
+
+
+_WM_QUERYENDSESSION = 0x0011
+_WM_ENDSESSION = 0x0016
+_ENDSESSION_CLOSEAPP = 0x00000001
+_SMTO_ABORTIFHUNG = 0x0002
+
+
+def _windows_request_quit(pids: list[int]) -> bool:
+    """Ask Windows Claude Desktop to quit cleanly via WM_ENDSESSION.
+
+    Plain taskkill sends WM_CLOSE, which Electron hides to the system tray.
+    Desktop handles Electron's session-end event (WM_QUERYENDSESSION /
+    WM_ENDSESSION with ENDSESSION_CLOSEAPP) by running its normal quit flow.
+    """
+    if not pids:
+        return True
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
         return False
-    return _run_quiet(["open", "-Ra", "Claude"], timeout=5) == 0
+    from ctypes import wintypes  # noqa: PLC0415
+
+    user32 = windll.user32
+    user32.GetWindowThreadProcessId.argtypes = [
+        wintypes.HWND,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.SendMessageTimeoutW.argtypes = [
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+        wintypes.UINT,
+        wintypes.UINT,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+
+    target_pids = set(pids)
+    hwnds: list[int] = []
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _collect(hwnd: int, _lparam: int) -> bool:
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value in target_pids:
+            hwnds.append(hwnd)
+        return True
+
+    try:
+        user32.EnumWindows(enum_proc(_collect), 0)
+    except OSError:
+        return False
+
+    for hwnd in hwnds:
+        result = ctypes.c_size_t(0)
+        ok = user32.SendMessageTimeoutW(
+            hwnd,
+            _WM_QUERYENDSESSION,
+            0,
+            _ENDSESSION_CLOSEAPP,
+            _SMTO_ABORTIFHUNG,
+            2000,
+            ctypes.byref(result),
+        )
+        if ok and result.value:
+            user32.SendMessageTimeoutW(
+                hwnd,
+                _WM_ENDSESSION,
+                1,
+                _ENDSESSION_CLOSEAPP,
+                _SMTO_ABORTIFHUNG,
+                2000,
+                ctypes.byref(result),
+            )
+            return True
+    return False
+
+
+def _request_quit() -> bool:
+    if not _is_windows():
+        script = f'tell application id "{CLAUDE_BUNDLE_ID}" to quit'
+        return _run_quiet(["osascript", "-e", script]) == 0
+    pids = claude_pids()
+    if _windows_request_quit(pids):
+        return True
+    # Fallback: close request without /F so a session in progress is never
+    # force-killed. Closing may only hide Desktop in the tray, which the wait
+    # below reports.
+    requested = False
+    for pid in pids:
+        requested |= (
+            _run_quiet([_system32_tool("taskkill.exe"), "/PID", str(pid)], timeout=5)
+            == 0
+        )
+    return requested or not _claude_is_running()
 
 
 def _quit_claude() -> None:
     if not _claude_is_running():
         return
-    script = f'tell application id "{CLAUDE_BUNDLE_ID}" to quit'
-    if _run_quiet(["osascript", "-e", script]) != 0:
-        raise click.ClickException(
-            "Claude Desktop could not be closed. Quit it and run the command again."
-        )
+    quit_it = (
+        "Quit it from the system tray" if _is_windows() else "Quit it"
+    ) + " and run the command again."
+    if not _request_quit():
+        raise click.ClickException(f"Claude Desktop could not be closed. {quit_it}")
     deadline = time.monotonic() + 15
     while _claude_is_running() and time.monotonic() < deadline:
         time.sleep(0.25)
     if _claude_is_running():
-        raise click.ClickException(
-            "Claude Desktop did not finish closing. Quit it and run the command again."
+        raise click.ClickException(f"Claude Desktop did not finish closing. {quit_it}")
+
+
+def _windows_claude_protocol_registered() -> bool:
+    if winreg is None:
+        return True
+    try:
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, "claude") as key:
+            winreg.QueryValueEx(key, "URL Protocol")
+        return True
+    except OSError:
+        return False
+
+
+def _open_claude(fresh_cowork: bool) -> bool:
+    if not _is_windows():
+        command = ["open", "-b", CLAUDE_BUNDLE_ID]
+        if fresh_cowork:
+            command.append(CLAUDE_COWORK_URL)
+        return _run_quiet(command, timeout=10) == 0
+    if not _windows_claude_protocol_registered():
+        return False
+    # Desktop's installer registers the claude: link, which opens it wherever
+    # it is installed. Launch detached via explorer.exe so Electron does not
+    # inherit and write warnings into the caller's terminal.
+    url = CLAUDE_COWORK_URL if fresh_cowork else _CLAUDE_URL
+    explorer = ntpath.join(os.environ.get("SystemRoot", r"C:\Windows"), "explorer.exe")
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+        subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+    )
+    try:
+        subprocess.Popen(
+            [explorer, url],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=flags,
         )
+    except OSError:
+        return False
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if _claude_is_running():
+            return True
+        time.sleep(0.25)
+    return _claude_is_running()
 
 
 def _launch_claude(
     *, fresh_cowork: bool = False, failure_message: str | None = None
 ) -> None:
-    command = (
-        ["open", "-b", CLAUDE_BUNDLE_ID, CLAUDE_COWORK_URL]
-        if fresh_cowork
-        else ["open", "-b", CLAUDE_BUNDLE_ID]
-    )
-    if _run_quiet(command, timeout=10) != 0:
+    if not _open_claude(fresh_cowork):
         raise click.ClickException(
             failure_message
             or "Ramp Router was configured, but Claude Desktop could not be reopened. "
@@ -1081,7 +1434,7 @@ def _sync_code_sessions(state: dict | None) -> int:
 
 def sync_code_sessions() -> int:
     """Mirror Code sessions across Desktop modes; safe while Desktop runs."""
-    if sys.platform != "darwin":
+    if not _host_supported():
         return 0
     with transaction_lock():
         return _sync_code_sessions(_read_state())
@@ -1110,7 +1463,7 @@ def migrate_model_selections(model_ids: tuple[str, ...]) -> ModelSelectionMigrat
     configure covers the deterministic case because it already stops the app.
     A default model requested while Desktop was open is put in place first.
     """
-    if sys.platform != "darwin":
+    if not _host_supported():
         return ModelSelectionMigration(migrated=(), skipped_while_running=False)
     with transaction_lock():
         if _claude_is_running():

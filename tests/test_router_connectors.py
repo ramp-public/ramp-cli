@@ -363,18 +363,20 @@ def test_registration_preserves_settings_rebinds_only_owned_entry_and_disable_is
         assert path.read_text() == before
 
 
-def test_disabling_the_desktop_connector_on_windows_says_macos_only(monkeypatch):
+def test_disabling_the_desktop_connector_on_an_unsupported_host_says_so(monkeypatch):
     # Disable skips Cowork's preflight, so the Desktop lock answers instead.
-    monkeypatch.setattr(claude_cowork, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(claude_cowork, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(claude_cowork, "fcntl", None)
+    monkeypatch.setattr(claude_cowork, "msvcrt", None)
 
     result = CliRunner().invoke(
         cli, ["router", "connectors", "disable", "--harness", "desktop"]
     )
 
     assert result.exit_code == 1
-    assert "Automatic Claude Desktop setup currently supports macOS only." in (
-        result.output
+    assert (
+        "Automatic Claude Desktop setup currently supports macOS and Windows only."
+        in result.output
     )
     assert not harnesses.config_path("desktop").exists()
 
