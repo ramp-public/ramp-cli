@@ -509,6 +509,8 @@ def test_experimental_preset_saves_model_pair_and_auto_without_legacy_toggle(rou
 
             # Reopening resolves the saved singleton, without a key-assignment flow.
             await open_experimental(app, pilot)
+            assert not app.screen.query("#sensitivity")
+            assert not app.screen.query("#advanced")
             # Switching the V2 control off withdraws the stored pair, leaving Auto on.
             app.screen.query_one("#switchyard", Select).value = False
             await pilot.pause()
@@ -520,7 +522,6 @@ def test_experimental_preset_saves_model_pair_and_auto_without_legacy_toggle(rou
                     "efficient_model": None,
                     "capable_model": None,
                     "effort": None,
-                    "sensitivity_config_name": "balanced",
                 },
             }
             assert profile["auto_routing_enabled"] is None

@@ -123,19 +123,6 @@ class ProfilePage(FormPage):
                 yield Select([], id="efficient", prompt="Built-in default")
                 yield Label("Frontier model")
                 yield Select([], id="capable", prompt="Select a frontier model")
-                yield Label("Switchyard sensitivity")
-                yield Select(
-                    [
-                        (s.title(), s)
-                        for s in ("aggressive", "balanced", "conservative", "strict")
-                    ],
-                    value=(settings.get("switchyard_settings") or {}).get(
-                        "sensitivity_config_name"
-                    )
-                    or "balanced",
-                    allow_blank=False,
-                    id="sensitivity",
-                )
         if AUTO in self.controls:
             yield Label("Auto Jev Routing")
             value = settings.get(AUTO)
@@ -436,7 +423,7 @@ class ProfilePage(FormPage):
                 "Experimental Switchyard requires both an efficient and a frontier model, even with Auto off."
             )
         if SWITCHYARD in self.controls and self.changed(
-            "switchyard", "efficient", "capable", "sensitivity"
+            "switchyard", "efficient", "capable"
         ):
             on = self.query_one("#switchyard", Checkbox).value
             efficient, capable = self.selected("#efficient"), self.selected("#capable")
@@ -467,7 +454,6 @@ class ProfilePage(FormPage):
                 on=on,
                 efficient=efficient,
                 capable=capable,
-                sensitivity=self.selected("#sensitivity"),
             )
             draft.settings[SWITCHYARD] = on and not (efficient and capable)
         if draft.settings.get(SWITCHYARD) and draft.settings.get(AUTO):

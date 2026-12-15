@@ -127,7 +127,6 @@ def new_draft(preset: Preset, profiles: list[dict]) -> ProfileDraft:
             "efficient_model": None,
             "capable_model": None,
             "effort": None,
-            "sensitivity_config_name": None,
         },
         AUTO: AUTO in preset.controls,
         "auto_routing_settings": None,
@@ -259,13 +258,12 @@ def switchyard_settings(
     on: bool,
     efficient: str | None,
     capable: str | None,
-    sensitivity: str,
 ) -> dict:
     result = deepcopy(settings.get("switchyard_settings") or {})
+    result.pop("sensitivity_config_name", None)
     result.update(
         efficient_model=efficient if on else None,
         capable_model=capable if on else None,
-        sensitivity_config_name=sensitivity,
     )
     result.setdefault("effort", None)
     if not on or efficient != (settings.get("switchyard_settings") or {}).get(

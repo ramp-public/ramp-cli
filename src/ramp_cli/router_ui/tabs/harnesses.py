@@ -944,15 +944,6 @@ class LegacyPage(FormPage):
         yield Select([], id="model", prompt="Keep current")
         yield Label("Thinking effort · blank keeps current settings")
         yield Select([], id="effort", prompt="Keep current")
-        yield Label("Sensitivity · blank keeps current settings")
-        yield Select(
-            [
-                (label, name)
-                for name, label in router.SWITCHYARD_SENSITIVITY_TITLES.items()
-            ],
-            id="sensitivity",
-            prompt="Keep current",
-        )
         yield Checkbox(
             "Reset Switchyard configuration to Router defaults", id="default-config"
         )
@@ -1027,7 +1018,7 @@ class LegacyPage(FormPage):
     def stored_changed(self):
         self.query_one("#save", Button).disabled = True
         self.ready = False
-        for name in ("model", "effort", "sensitivity"):
+        for name in ("model", "effort"):
             self.query_one(f"#{name}", Select).value = Select.NULL
         self.query_one("#default-config", Checkbox).value = False
 
@@ -1085,7 +1076,6 @@ class LegacyPage(FormPage):
         for widget, field in (
             ("model", "efficient_model"),
             ("effort", "effort"),
-            ("sensitivity", "sensitivity_config_name"),
         ):
             value = self.query_one(f"#{widget}", Select).value
             if value is not Select.NULL:

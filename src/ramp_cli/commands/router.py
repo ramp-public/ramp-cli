@@ -6575,16 +6575,6 @@ STRATEGY_TITLES = {
     "switchyard-routing": "NVIDIA NeMo Switchyard",
 }
 SWITCHYARD_STRATEGY = "switchyard-routing"
-SWITCHYARD_SENSITIVITY_NAMES = ("aggressive", "balanced", "conservative", "strict")
-# Picker labels: only the two extremes explain themselves; the mechanics
-# (picker mode, confidence threshold) stay out of the UI and remain available
-# in the JSON output for scripts.
-SWITCHYARD_SENSITIVITY_TITLES = {
-    "aggressive": "aggressive (favors efficient model)",
-    "balanced": "balanced",
-    "conservative": "conservative",
-    "strict": "strict (favors frontier model)",
-}
 # Distinguishes "no config change requested" from an explicit null config,
 # which resets Switchyard to the Router defaults.
 _NO_SWITCHYARD_CONFIG_CHANGE = object()
@@ -6741,18 +6731,7 @@ def _switchyard_summary(switchyard: dict) -> str:
         thinking_text = "model's own"
     else:
         thinking_text = f"{defaults['effort']} (default)"
-    if config.get("sensitivity_config_name"):
-        sensitivity_text = str(config["sensitivity_config_name"])
-    elif (
-        config.get("picker") is not None
-        or config.get("confidence_threshold") is not None
-    ):
-        sensitivity_text = "custom"
-    else:
-        sensitivity_text = (
-            f"{defaults.get('sensitivity_config_name', 'balanced')} (default)"
-        )
-    return f"model: {model_text} · thinking: {thinking_text} · sensitivity: {sensitivity_text}"
+    return f"model: {model_text} · thinking: {thinking_text}"
 
 
 def _pick_switchyard_config(switchyard: dict) -> dict | None:
@@ -6763,16 +6742,13 @@ def _pick_switchyard_config(switchyard: dict) -> dict | None:
         switchyard, str(defaults.get("efficient_model") or "")
     )
     default_thinking = defaults.get("effort") or "model's own"
-    default_summary = (
-        f"{default_model} model, {default_thinking} thinking, "
-        f"{defaults.get('sensitivity_config_name', 'balanced')} sensitivity"
-    )
+    default_summary = f"{default_model} model, {default_thinking} thinking"
     choice = questionary.select(
         "How should NVIDIA NeMo Switchyard route?",
         choices=[
             questionary.Choice(title=f"Default — {default_summary}", value="default"),
             questionary.Choice(
-                title="Custom — choose the model, thinking, and sensitivity",
+                title="Custom — choose the model and thinking",
                 value="custom",
             ),
         ],
@@ -6790,7 +6766,6 @@ def _pick_switchyard_config(switchyard: dict) -> dict | None:
     return {
         "efficient_model": model_id,
         "effort": _pick_switchyard_thinking(switchyard, model_id, config),
-        "sensitivity_config_name": _pick_switchyard_sensitivity(switchyard, config),
     }
 
 
@@ -6867,49 +6842,6 @@ def _pick_switchyard_thinking(
     if selected is None:
         raise click.Abort()
     return selected or None
-
-
-def _pick_switchyard_sensitivity(switchyard: dict, config: dict) -> str:
-    presets = [
-        preset
-        for preset in switchyard.get("sensitivity_configs") or []
-        if isinstance(preset, dict) and preset.get("name")
-    ]
-    if not presets:
-        raise click.ClickException(
-            "Ramp Router did not offer any Switchyard sensitivity presets. Please try again."
-        )
-    choices = [
-        questionary.Choice(
-            title=SWITCHYARD_SENSITIVITY_TITLES.get(
-                preset["name"], str(preset["name"])
-            ),
-            value=preset["name"],
-        )
-        for preset in presets
-    ]
-    # A retained custom sensitivity stays preselected so re-enabling and
-    # accepting the prompts never silently rewrites it; balanced is the
-    # recommended starting point otherwise.
-    default = next(
-        (
-            name
-            for name in (config.get("sensitivity_config_name"), "balanced")
-            if any(preset["name"] == name for preset in presets)
-        ),
-        None,
-    )
-    selected = questionary.select(
-        "How sensitive should escalation between the tiers be?",
-        choices=choices,
-        default=default,
-        style=_picker_style(),
-        pointer=_PICKER_POINTER,
-        instruction="(enter to confirm)",
-    ).ask()
-    if selected is None:
-        raise click.Abort()
-    return selected
 
 
 def _resolve_strategy_api_key(ctx: click.Context, api_key: str | None, fmt: str) -> str:
@@ -7409,10 +7341,9 @@ def _print_strategy_settings(fmt: str, payload: dict) -> None:
             result["switchyard"] = {
                 "config": switchyard.get("config"),
                 "defaults": switchyard.get("defaults"),
-                # Scripts discover valid --model and --sensitivity values
-                # here; the interactive picker gets them the same way.
+                # Scripts discover valid --model values here; the interactive
+                # picker gets them the same way.
                 "efficient_models": switchyard.get("efficient_models"),
-                "sensitivity_configs": switchyard.get("sensitivity_configs"),
             }
         print_agent_json(result, pagination=None)
         return
@@ -7546,19 +7477,12 @@ def _withheld_strategy_message(withheld: list[str], enabled: bool) -> str:
     ),
 )
 @click.option(
-    "--sensitivity",
-    "switchyard_sensitivity",
-    type=click.Choice(SWITCHYARD_SENSITIVITY_NAMES, case_sensitive=False),
-    help="Switchyard sensitivity preset. Only with switchyard-routing.",
-)
-@click.option(
     "--default-config",
     "switchyard_default_config",
     is_flag=True,
     help=(
         "Reset Switchyard to the Router defaults, discarding any stored "
-        "model, thinking, or sensitivity overrides. Only with "
-        "switchyard-routing."
+        "model or thinking overrides. Only with switchyard-routing."
     ),
 )
 @click.pass_context
@@ -7568,23 +7492,19 @@ def router_strategy_enable(
     api_key: str | None,
     switchyard_model: str | None,
     switchyard_thinking: str | None,
-    switchyard_sensitivity: str | None,
     switchyard_default_config: bool,
 ) -> None:
-    config_flags = bool(
-        switchyard_model or switchyard_thinking or switchyard_sensitivity
-    )
+    config_flags = bool(switchyard_model or switchyard_thinking)
     if (config_flags or switchyard_default_config) and SWITCHYARD_STRATEGY not in {
         name.lower() for name in strategies
     }:
         raise click.UsageError(
-            "--model, --thinking, --sensitivity, and --default-config configure "
+            "--model, --thinking, and --default-config configure "
             f"NVIDIA NeMo Switchyard; include {SWITCHYARD_STRATEGY}."
         )
     if switchyard_default_config and config_flags:
         raise click.UsageError(
-            "--default-config cannot be combined with --model, --thinking, or "
-            "--sensitivity."
+            "--default-config cannot be combined with --model or --thinking."
         )
     switchyard_config: object = _NO_SWITCHYARD_CONFIG_CHANGE
     if switchyard_default_config:
@@ -7595,8 +7515,6 @@ def router_strategy_enable(
             config["efficient_model"] = switchyard_model
         if switchyard_thinking:
             config["effort"] = switchyard_thinking.lower()
-        if switchyard_sensitivity:
-            config["sensitivity_config_name"] = switchyard_sensitivity.lower()
         switchyard_config = config
     _run_strategy_update(
         ctx, strategies, api_key, enabled=True, switchyard_config=switchyard_config

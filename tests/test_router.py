@@ -14317,12 +14317,7 @@ def test_strategy_list_json_includes_the_selectable_switchyard_options(monkeypat
         "fireworks:kimi-k2",
         "fireworks:qwen-lite",
     ]
-    assert [preset["name"] for preset in switchyard["sensitivity_configs"]] == [
-        "aggressive",
-        "balanced",
-        "conservative",
-        "strict",
-    ]
+    assert "sensitivity_configs" not in switchyard
 
 
 def test_strategy_list_explains_missing_endpoint(monkeypatch):
@@ -14433,17 +14428,11 @@ def test_bare_strategies_reports_when_nothing_changed(monkeypatch):
 _SWITCHYARD_STATE = {
     "config": {
         "efficient_model": None,
-        "confidence_threshold": None,
-        "picker": None,
-        "sensitivity_config_name": None,
         "effort": None,
     },
     "defaults": {
         "efficient_model": "openai:gpt-5.6-luna",
         "effort": "high",
-        "sensitivity_config_name": "balanced",
-        "picker": "efficient_first",
-        "confidence_threshold": 0.35,
     },
     "efficient_models": [
         {
@@ -14457,20 +14446,6 @@ _SWITCHYARD_STATE = {
             "efforts": ["none", "low"],
         },
         {"id": "fireworks:qwen-lite", "display_name": "Qwen Lite", "efforts": []},
-    ],
-    "sensitivity_configs": [
-        {
-            "name": "aggressive",
-            "picker": "efficient_first",
-            "confidence_threshold": 0.5,
-        },
-        {"name": "balanced", "picker": "efficient_first", "confidence_threshold": 0.35},
-        {
-            "name": "conservative",
-            "picker": "efficient_first",
-            "confidence_threshold": 0.2,
-        },
-        {"name": "strict", "picker": "capable_first", "confidence_threshold": 0.2},
     ],
 }
 
@@ -14520,7 +14495,7 @@ def test_strategy_list_shows_the_switchyard_configuration(monkeypatch):
     assert result.exit_code == 0, result.output
     assert "model: GPT-5.6 Luna (default)" in result.output
     assert "thinking: high (default)" in result.output
-    assert "sensitivity: balanced (default)" in result.output
+    assert "sensitivity" not in result.output.lower()
 
 
 def test_bare_strategies_offers_the_default_switchyard_config(monkeypatch):
@@ -14553,7 +14528,9 @@ def test_bare_strategies_offers_the_default_switchyard_config(monkeypatch):
     assert result.exit_code == 0, result.output
     # The default option says exactly what the default is.
     default_title = selects[0]["choices"][0].title
-    assert "GPT-5.6 Luna model, high thinking, balanced sensitivity" in default_title
+    assert "GPT-5.6 Luna model, high thinking" in default_title
+    assert "sensitivity" not in default_title.lower()
+    assert selects[0]["choices"][1].title == "Custom — choose the model and thinking"
     assert captured["json"] == {
         "switchyard_routing_enabled": True,
         "switchyard_config": None,
@@ -14580,9 +14557,6 @@ def test_bare_strategies_configures_switchyard_custom(monkeypatch):
                 {
                     "efficient_model": "fireworks:kimi-k2",
                     "effort": "low",
-                    "sensitivity_config_name": "strict",
-                    "picker": "capable_first",
-                    "confidence_threshold": 0.2,
                 },
                 enabled=True,
             ),
@@ -14591,9 +14565,7 @@ def test_bare_strategies_configures_switchyard_custom(monkeypatch):
 
     monkeypatch.setattr("ramp_cli.commands.router.httpx.patch", patch)
     _capture_picker(monkeypatch, ["cost-efficient-routing", "switchyard-routing"])
-    selects = _sequence_selects(
-        monkeypatch, ["custom", "fireworks:kimi-k2", "low", "strict"]
-    )
+    selects = _sequence_selects(monkeypatch, ["custom", "fireworks:kimi-k2", "low"])
 
     result = CliRunner().invoke(
         cli,
@@ -14601,12 +14573,12 @@ def test_bare_strategies_configures_switchyard_custom(monkeypatch):
     )
 
     assert result.exit_code == 0, result.output
+    assert len(selects) == 3
     assert captured["json"] == {
         "switchyard_routing_enabled": True,
         "switchyard_config": {
             "efficient_model": "fireworks:kimi-k2",
             "effort": "low",
-            "sensitivity_config_name": "strict",
         },
     }
     # Model choices show display names only — no provider or catalog id.
@@ -14619,18 +14591,8 @@ def test_bare_strategies_configures_switchyard_custom(monkeypatch):
     # after the no-override entry.
     thinking_values = [choice.value for choice in selects[2]["choices"]]
     assert thinking_values == ["", "none", "low"]
-    # The sensitivity picker shows the four plain levels, balanced preselected.
-    assert [choice.title for choice in selects[3]["choices"]] == [
-        "aggressive (favors efficient model)",
-        "balanced",
-        "conservative",
-        "strict (favors frontier model)",
-    ]
-    assert selects[3]["default"] == "balanced"
-    assert (
-        "Switchyard: model: Kimi K2 · thinking: low · sensitivity: strict"
-        in result.output
-    )
+    assert "Switchyard: model: Kimi K2 · thinking: low" in result.output
+    assert "sensitivity" not in result.output.lower()
 
 
 def test_bare_strategies_skips_the_thinking_prompt_without_advertised_efforts(
@@ -14652,7 +14614,6 @@ def test_bare_strategies_skips_the_thinking_prompt_without_advertised_efforts(
             json=_switchyard_payload(
                 {
                     "efficient_model": "fireworks:qwen-lite",
-                    "sensitivity_config_name": "balanced",
                 },
                 enabled=True,
             ),
@@ -14662,9 +14623,7 @@ def test_bare_strategies_skips_the_thinking_prompt_without_advertised_efforts(
     monkeypatch.setattr("ramp_cli.commands.router.httpx.patch", patch)
     _capture_picker(monkeypatch, ["cost-efficient-routing", "switchyard-routing"])
     # No thinking answer: a model with no advertised efforts must not prompt.
-    selects = _sequence_selects(
-        monkeypatch, ["custom", "fireworks:qwen-lite", "balanced"]
-    )
+    selects = _sequence_selects(monkeypatch, ["custom", "fireworks:qwen-lite"])
 
     result = CliRunner().invoke(
         cli,
@@ -14672,59 +14631,11 @@ def test_bare_strategies_skips_the_thinking_prompt_without_advertised_efforts(
     )
 
     assert result.exit_code == 0, result.output
-    assert len(selects) == 3
+    assert len(selects) == 2
     assert captured["json"]["switchyard_config"] == {
         "efficient_model": "fireworks:qwen-lite",
         "effort": None,
-        "sensitivity_config_name": "balanced",
     }
-
-
-def test_bare_strategies_preselects_a_retained_custom_sensitivity(monkeypatch):
-    monkeypatch.setattr(router_module, "_can_draw_picker", lambda _ctx: True)
-    monkeypatch.setattr(
-        "ramp_cli.commands.router.httpx.get",
-        lambda url, *, headers, timeout: httpx.Response(
-            200,
-            json=_switchyard_payload(
-                {
-                    "sensitivity_config_name": "strict",
-                    "picker": "capable_first",
-                    "confidence_threshold": 0.2,
-                }
-            ),
-            request=httpx.Request("GET", url),
-        ),
-    )
-    monkeypatch.setattr(
-        "ramp_cli.commands.router.httpx.patch",
-        lambda url, *, headers, json, timeout: httpx.Response(
-            200,
-            json=_switchyard_payload(
-                {
-                    "sensitivity_config_name": "strict",
-                    "picker": "capable_first",
-                    "confidence_threshold": 0.2,
-                },
-                enabled=True,
-            ),
-            request=httpx.Request("PATCH", url),
-        ),
-    )
-    _capture_picker(monkeypatch, ["cost-efficient-routing", "switchyard-routing"])
-    selects = _sequence_selects(
-        monkeypatch, ["custom", "openai:gpt-5.6-luna", "", "strict"]
-    )
-
-    result = CliRunner().invoke(
-        cli,
-        ["--human", "router", "strategies", "--api-key", "router-secret"],
-    )
-
-    assert result.exit_code == 0, result.output
-    # Re-enabling must not silently rewrite a retained custom sensitivity:
-    # the stored value stays preselected instead of balanced.
-    assert selects[3]["default"] == "strict"
 
 
 def test_strategy_enable_sends_switchyard_config_flags(monkeypatch):
@@ -14738,9 +14649,6 @@ def test_strategy_enable_sends_switchyard_config_flags(monkeypatch):
                 {
                     "efficient_model": "fireworks:kimi-k2",
                     "effort": "low",
-                    "sensitivity_config_name": "strict",
-                    "picker": "capable_first",
-                    "confidence_threshold": 0.2,
                 },
                 enabled=True,
             ),
@@ -14761,8 +14669,6 @@ def test_strategy_enable_sends_switchyard_config_flags(monkeypatch):
             "fireworks:kimi-k2",
             "--thinking",
             "low",
-            "--sensitivity",
-            "strict",
             "--api-key",
             "router-secret",
         ],
@@ -14774,14 +14680,32 @@ def test_strategy_enable_sends_switchyard_config_flags(monkeypatch):
         "switchyard_config": {
             "efficient_model": "fireworks:kimi-k2",
             "effort": "low",
-            "sensitivity_config_name": "strict",
         },
     }
     assert "Enabled NVIDIA NeMo Switchyard." in result.output
-    assert (
-        "Switchyard: model: Kimi K2 · thinking: low · sensitivity: strict"
-        in result.output
+    assert "Switchyard: model: Kimi K2 · thinking: low" in result.output
+    assert "sensitivity" not in result.output.lower()
+
+
+def test_strategy_enable_rejects_removed_sensitivity_flag():
+    result = CliRunner().invoke(
+        cli,
+        [
+            "--human",
+            "router",
+            "strategies",
+            "enable",
+            "switchyard-routing",
+            "--sensitivity",
+            "balanced",
+            "--api-key",
+            "router-secret",
+        ],
     )
+
+    assert result.exit_code != 0
+    assert "No such option" in result.output
+    assert "--sensitivity" in result.output
 
 
 def test_strategy_enable_default_config_resets_overrides(monkeypatch):

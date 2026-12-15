@@ -412,9 +412,9 @@ The **Harnesses** tab holds **Global Coding Settings**: cost-efficient routing
 and cross-provider preference, shared across recognized coding-agent traffic for
 the signed-in Router account. **Experimental models → Configure** adds
 `switchyard` and `auto-jev-routing` to the model picker alongside your usual models.
-Switchyard requires both an efficient and a frontier model; sensitivity is under
-**Advanced**. Auto requires 2–6 distinct models, each with a task description;
-the first is the default. Untouched inherited settings are preserved when saving.
+Switchyard requires both an efficient and a frontier model. Auto requires 2–6
+distinct models, each with a task description; the first is the default. Untouched
+inherited settings are preserved when saving.
 Ordinary and Experimental coding settings are separate, one-per-account profiles.
 Neither accepts API-key assignments. Historical assignments remain visible in
 Routing Profiles. Model selection stays per

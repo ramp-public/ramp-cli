@@ -301,7 +301,6 @@ class ExperimentalModelsPage(InlineModal):
     ExperimentalModelsPage .compact-action { height: 1; min-height: 1; min-width: 0; border: none; padding: 0 1; margin: 1 0 0 0; width: auto; background: $router-surface; color: $router-surface-foreground; }
     ExperimentalModelsPage .candidate-action { height: 1; min-height: 1; min-width: 0; border: none; padding: 0 1; margin: 0 0 0 1; width: 5; background: $router-surface; color: $router-surface-foreground; }
     ExperimentalModelsPage .candidate-action.remove { width: 10; }
-    ExperimentalModelsPage #advanced-fields { display: none; height: auto; margin-top: 1; }
     ExperimentalModelsPage .usage-note { margin-top: 1; color: $router-muted; }
     ExperimentalModelsPage #auto-panel { display: none; }
     ExperimentalModelsPage #editor-footer { height: auto; margin-top: 1; }
@@ -365,30 +364,6 @@ class ExperimentalModelsPage(InlineModal):
                                 [], id="capable", prompt="Choose a frontier model"
                             )
                         yield Static("Both models are required.", classes="field-help")
-                        yield TextualButton(
-                            "› Advanced · Balanced sensitivity",
-                            id="advanced",
-                            classes="compact-action",
-                        )
-                        with Vertical(id="advanced-fields"):
-                            with Horizontal(classes="field"):
-                                yield Static(
-                                    "Switching sensitivity", classes="field-label"
-                                )
-                                yield CompactSelect(
-                                    [
-                                        (s.title(), s)
-                                        for s in (
-                                            "aggressive",
-                                            "balanced",
-                                            "conservative",
-                                            "strict",
-                                        )
-                                    ],
-                                    id="sensitivity",
-                                    value="balanced",
-                                    allow_blank=False,
-                                )
                     yield Static(
                         "Choose Switchyard in a harness’s model picker to use it.",
                         classes="usage-note",
@@ -520,9 +495,6 @@ class ExperimentalModelsPage(InlineModal):
                 capable = None
         self.set_options("#efficient", low, efficient)
         self.set_options("#capable", high, capable)
-        self.query_one("#sensitivity", Select).value = (
-            pair.get("sensitivity_config_name") or "balanced"
-        )
         self.query_one("#switchyard", Select).value = (
             bool(settings.get(SWITCHYARD))
             or has_switchyard_pair(settings)
@@ -601,7 +573,7 @@ class ExperimentalModelsPage(InlineModal):
         return {
             **{
                 key: self.selected(f"#{key}")
-                for key in ("switchyard", "efficient", "capable", "sensitivity", "auto")
+                for key in ("switchyard", "efficient", "capable", "auto")
             },
             "candidates": self.candidates(),
         }
@@ -615,7 +587,7 @@ class ExperimentalModelsPage(InlineModal):
         settings = deepcopy(self.draft.settings)
         changes = {}
         pair_changed = (
-            self.changed("switchyard", "efficient", "capable", "sensitivity")
+            self.changed("switchyard", "efficient", "capable")
             or self.draft.profile_id is None
             or bool(self.attempted & {SWITCHYARD, "switchyard_settings"})
         )
@@ -642,7 +614,6 @@ class ExperimentalModelsPage(InlineModal):
                 on=values["switchyard"],
                 efficient=values["efficient"],
                 capable=values["capable"],
-                sensitivity=values["sensitivity"],
             )
             # The pair exposes the virtual model; the legacy request toggle stays off.
             changes[SWITCHYARD] = False
@@ -698,11 +669,6 @@ class ExperimentalModelsPage(InlineModal):
         )
         self.query_one("#auto-fields").display = self.selected("#auto") is not False
         self.query_one("#add-model").disabled = self.count >= 6
-        sensitivity = self.selected("#sensitivity")
-        expanded = self.query_one("#advanced-fields").display
-        self.query_one(
-            "#advanced", TextualButton
-        ).label = f"{'⌄' if expanded else '›'} Advanced · {str(sensitivity).title()} sensitivity"
         try:
             self.collect()
         except ValueError as error:
@@ -740,12 +706,7 @@ class ExperimentalModelsPage(InlineModal):
     @on(TextualButton.Pressed)
     async def pressed(self, event):
         name = event.button.id or ""
-        if name == "advanced":
-            event.stop()
-            fields = self.query_one("#advanced-fields")
-            fields.display = not fields.display
-            self.update_state()
-        elif name == "add-model" or name.startswith(("remove-", "up-")):
+        if name == "add-model" or name.startswith(("remove-", "up-")):
             event.stop()
             candidates = self.candidates()
             if name == "add-model" and len(candidates) < 6:

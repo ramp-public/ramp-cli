@@ -92,7 +92,6 @@ def test_saved_pair_edit_preserves_auto_and_clears_both_tiers_when_disabled():
             "efficient_model": "efficient-model",
             "capable_model": "capable-model",
             "effort": "high",
-            "sensitivity_config_name": None,
         }
         service.profile_rows[1]["auto_routing_enabled"] = True
         app = RouterApp(service, page="strategies")
@@ -103,13 +102,17 @@ def test_saved_pair_edit_preserves_auto_and_clears_both_tiers_when_disabled():
             await settle(app, pilot)
             assert isinstance(app.screen, ProfilePage)
             assert app.screen.query_one("#switchyard", Checkbox).value
-            app.screen.query_one("#sensitivity", Select).value = "strict"
+            assert not app.screen.query("#sensitivity")
+            capable = app.screen.query_one("#capable", Select)
+            capable.set_options(
+                [("Capable", "capable-model"), ("Other capable", "other-capable")]
+            )
+            capable.value = "other-capable"
             assert app.screen.collect().patch_body() == {
                 "switchyard_settings": {
                     "efficient_model": "efficient-model",
-                    "capable_model": "capable-model",
+                    "capable_model": "other-capable",
                     "effort": "high",
-                    "sensitivity_config_name": "strict",
                 }
             }
             app.screen.query_one("#switchyard", Checkbox).value = False
@@ -118,7 +121,6 @@ def test_saved_pair_edit_preserves_auto_and_clears_both_tiers_when_disabled():
                     "efficient_model": None,
                     "capable_model": None,
                     "effort": None,
-                    "sensitivity_config_name": "strict",
                 }
             }
             assert not service.calls
