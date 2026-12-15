@@ -111,6 +111,12 @@ function count(value: unknown): number | undefined {
     : undefined
 }
 
+function nonNegativeCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : undefined
+}
+
 function flag(value: unknown): boolean | undefined {
   return typeof value === "boolean" ? value : undefined
 }
@@ -220,7 +226,7 @@ export function parseRouterMetadata(
     schemaVersion: SUPPORTED_SCHEMA_VERSION,
     displayName: text(router.display_name) ?? "",
     providerDisplayName: text(router.provider_display_name) ?? "",
-    listingOrder: count(record(router.listing).order) ?? Number.MAX_SAFE_INTEGER,
+    listingOrder: nonNegativeCount(record(router.listing).order) ?? Number.MAX_SAFE_INTEGER,
     inputModalities: strings(modalities.input),
     outputModalities: strings(modalities.output),
     reasoningEfforts: efforts(reasoning.efforts),

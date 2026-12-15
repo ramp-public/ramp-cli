@@ -824,3 +824,484 @@ def test_probe_passes_key_on_stdin_and_never_echoes_secret(tmp_path):
     assert SECRET not in argv_log.read_text()
     assert SECRET not in proc.stdout + proc.stderr
     assert f"Authorization: Bearer {SECRET}" in stdin_log.read_text()
+
+
+def _estimate_json(rows, *args, **metadata):
+    payload = {
+        "schema_version": "1.0",
+        "data": [{"models": rows, **metadata}],
+        "pagination": None,
+    }
+    result = _run_estimate(
+        ["--in", "10k", "--out", "2k", *args, "--json"], stdin=json.dumps(payload)
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def test_unknown_model_fails_even_with_a_valid_model():
+    proc = _run_estimate(
+        ["--in", "10", "--out", "2", "--models", "gpt-fast,bad,other:typo", "--json"],
+        stdin=json.dumps(_admin_models_rows()),
+    )
+    assert proc.returncode == 2
+    assert "unknown model id: bad" in proc.stderr
+    assert "unknown model id: other:typo" in proc.stderr
+    assert not proc.stdout
+
+
+def test_explicit_model_audit_prices_hidden_rows_with_warnings():
+    rows = _admin_models_rows()
+    rows.append({"id": "test:missing"})
+    ids = "gpt-old,openai:gpt-denied,gpt-unrequestable,test:missing"
+    out = _estimate_json(rows, "--models", ids)
+    models = {m["id"]: m for m in out["models"]}
+    assert models["openai:gpt-old"]["per_request"] == pytest.approx(0.0036)
+    assert models["openai:gpt-old"]["status"] == "deprecated"
+    assert "status: deprecated" in models["openai:gpt-old"]["notes"]
+    assert "policy denied (blocked_by_org)" in models["openai:gpt-denied"]["notes"]
+    assert "unrequestable" in models["openai:gpt-unrequestable"]["notes"]
+    assert [e["id"] for e in out["excluded"]] == ["test:missing"]
+    proc = _run_estimate(
+        ["--in", "10k", "--out", "2k", "--models", ids], stdin=json.dumps(rows)
+    )
+    assert "status: deprecated" in proc.stdout
+    assert "excluded openai:gpt-old" not in proc.stdout
+
+
+def _hosted_rows():
+    base = {
+        "public_model_id": "shared",
+        "pricing": {"input": 1, "output": 2},
+        "input_modalities": ["text", "image"],
+    }
+    return [
+        {
+            **base,
+            "id": "maker:shared",
+            "input_modalities": ["text"],
+            "pricing": {"input": 0.5, "output": 1},
+        },
+        {**base, "id": "host:shared-v2", "benchmark_scores": {"quality": 90}},
+        {
+            **base,
+            "id": "modal:ramp-router-qa--shared",
+            "pricing": {"input": 0.01, "output": 0.1},
+        },
+        {**base, "id": "other:shared", "requestable_models": []},
+    ]
+
+
+def test_bare_model_expansion_identifies_providers_and_qa():
+    proc = _run_estimate(
+        ["--in", "10k", "--out", "2k", "--models", "shared"],
+        stdin=json.dumps(_hosted_rows()),
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "shared expands to:" in proc.stderr
+    for row in _hosted_rows():
+        assert row["id"] in proc.stderr
+    assert "modal:ramp-router-qa--shared (QA)" in proc.stderr
+    assert "internal QA endpoint" in proc.stdout
+    assert "provider" in proc.stdout
+    assert re.search(r"host:shared-v2\s+\S+\s+\S+\s+host\s+text/image", proc.stdout)
+
+
+@pytest.mark.parametrize(
+    "flags,expected",
+    [
+        (["--images"], ["openai:gpt-fast", "anthropic:claude-sonnet-4-6"]),
+        (["--pdf"], ["google:gemini-byok", "anthropic:claude-sonnet-4-6"]),
+        (["--images", "--pdf"], ["anthropic:claude-sonnet-4-6"]),
+        (["--files"], ["anthropic:claude-sonnet-4-6"]),
+    ],
+)
+def test_input_modality_filters(flags, expected):
+    rows = _admin_models_rows()
+    rows[2]["input_modalities"] = ["text", "document"]
+    rows.append({"id": "unknown", "pricing": {"input": 1, "output": 1}})
+    result = _estimate_json(rows, *flags)
+    assert [m["id"] for m in result["models"]] == expected
+    assert "image" in result["models"][-1]["input_modalities"]
+    assert "unknown modalities" in result["excluded"][-1]["reason"]
+
+
+def test_estimate_table_includes_pdf_and_long_context_step_below_threshold():
+    proc = _run_estimate(
+        ["--in", "10k", "--out", "2k"], stdin=json.dumps(_admin_models_rows())
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "long context >" in proc.stdout
+    assert re.search(r"anthropic\s+text/image/pdf\s+200,000", proc.stdout)
+    assert "google  " in proc.stdout
+    assert proc.stdout.count("text/image/pdf") == 2
+
+
+def test_exclusion_summary_counts_each_model_once_across_all_reasons():
+    rows = [
+        {
+            "id": f"decision:{i}",
+            "surfaces": ["decisions", "systemone"] if i % 2 else ["decisions"],
+            "pricing": {"input": 1, "output": 0},
+        }
+        for i in range(12)
+    ]
+    rows.extend(_admin_models_rows())
+    rows.extend(
+        [
+            {"id": "no-price"},
+            {
+                "id": "too-small",
+                "context_window": 5000,
+                "pricing": {"input": 1, "output": 2},
+            },
+        ]
+    )
+    proc = _run_estimate(["--in", "10k", "--out", "2k"], stdin=json.dumps(rows))
+    assert proc.returncode == 0, proc.stderr
+    summary = proc.stdout.splitlines()[-1]
+    assert "excluded 18 models" in summary
+    assert "12 non-LLM surface" in summary
+    assert "zero output pricing" not in summary
+    assert "decisions" not in summary
+    assert sum(map(int, re.findall(r"(?:\(|, )(\d+) ", summary))) == 18
+
+
+def test_benchmark_discovery_includes_zero_scores_and_empty_benchmarks():
+    catalog = {
+        "data": [
+            {
+                "models": [
+                    {"benchmark_scores": {"speed": score}} for score in (0, None, 10)
+                ],
+                "benchmarks": [
+                    {
+                        "id": "speed",
+                        "name": "Speed",
+                        "higher_is_better": True,
+                        "featured": True,
+                    },
+                    {
+                        "id": "latency",
+                        "name": "Latency",
+                        "higher_is_better": False,
+                        "featured": False,
+                    },
+                ],
+            }
+        ]
+    }
+    proc = _run_estimate(["--list-benchmarks"], stdin=json.dumps(catalog))
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.splitlines()[0].split() == [
+        "id",
+        "name",
+        "higher_is_better",
+        "featured",
+        "coverage",
+    ]
+    assert proc.stdout.splitlines()[1].split() == [
+        "speed",
+        "Speed",
+        "True",
+        "True",
+        "2",
+    ]
+    proc = _run_estimate(["--list-benchmarks", "--json"], stdin=json.dumps(catalog))
+    assert json.loads(proc.stdout)["benchmarks"][1] == {
+        **catalog["data"][0]["benchmarks"][1],
+        "coverage": 0,
+    }
+
+
+def test_benchmark_sort_direction_missing_last_and_minimum_score():
+    rows = _admin_models_rows()
+    rows[2]["pricing"] = {"input": 0.01, "output": 0.01}
+    for higher, expected in [(True, [0, 1, 2]), (False, [1, 0, 2])]:
+        out = _estimate_json(
+            rows,
+            "--sort",
+            "swe-bench",
+            benchmarks=[{"id": "swe-bench", "higher_is_better": higher}],
+        )
+        assert [m["id"] for m in out["models"]] == [rows[i]["id"] for i in expected]
+    out = _estimate_json(rows, "--min-score", "swe-bench=72.5")
+    assert [m["id"] for m in out["models"]] == [rows[0]["id"]]
+    table = _run_estimate(
+        ["--in", "1k", "--out", "2k", "--sort", "gpqa", "--top", "1"],
+        stdin=json.dumps(rows),
+    )
+    assert "gpqa" in table.stdout and "84.1" in table.stdout
+
+
+def test_recommendations_resolve_callable_non_qa_rows_with_requested_modalities():
+    rows = _hosted_rows() + _admin_models_rows()
+    out = _estimate_json(
+        rows,
+        "--recommended",
+        "--images",
+        coding_agent_recommended_model_ids=[
+            "shared",
+            "openai:gpt-fast",
+            "gpt-old",
+            "unknown",
+        ],
+    )
+    assert [m["id"] for m in out["models"]] == ["openai:gpt-fast", "host:shared-v2"]
+    out = _estimate_json(
+        rows, "--recommended", coding_agent_recommended_model_ids=["host:shared-v2"]
+    )
+    assert [m["id"] for m in out["models"]] == ["host:shared-v2"]
+    out = _estimate_json(
+        rows, "--recommended", coding_agent_recommended_model_ids=["shared"]
+    )
+    assert [m["id"] for m in out["models"]] == ["maker:shared"]
+
+
+@pytest.mark.parametrize(
+    "metadata,expected",
+    [
+        ({}, ["maker:shared"]),
+        ({"coding_agent_recommended_inventory_ids": []}, []),
+        (
+            {"coding_agent_recommended_inventory_ids": ["host:shared-v2"]},
+            ["host:shared-v2"],
+        ),
+        (
+            {
+                "coding_agent_recommended_inventory_ids": [
+                    "maker:shared",
+                    "host:shared-v2",
+                ]
+            },
+            ["maker:shared", "host:shared-v2"],
+        ),
+    ],
+)
+def test_recommended_prefers_exact_inventory_ids_over_raw_aliases(metadata, expected):
+    rows = _hosted_rows()
+    rows[0]["requestable_models"] = [{"name": "shared", "route": "host:shared-v2"}]
+    out = _estimate_json(
+        rows,
+        "--recommended",
+        coding_agent_recommended_model_ids=["shared"],
+        **metadata,
+    )
+    assert [m["id"] for m in out["models"]] == expected
+
+
+def test_inventory_recommendations_still_filter_explicit_unavailable_models():
+    out = _estimate_json(
+        _hosted_rows(),
+        "--recommended",
+        "--models",
+        "other:shared",
+        coding_agent_recommended_inventory_ids=["other:shared"],
+    )
+    assert out["models"] == []
+    assert out["excluded"][0]["reason"] == "unrequestable"
+
+
+def test_dedupe_uses_public_model_id_after_ranking_before_top():
+    rows = _hosted_rows() + [_admin_models_rows()[0]]
+    out = _estimate_json(rows, "--dedupe-weights", "--top", "2")
+    assert [m["id"] for m in out["models"]] == [
+        "maker:shared",
+        "anthropic:claude-sonnet-4-6",
+    ]
+    assert out["total_eligible"] == 2
+    out = _estimate_json(rows, "--dedupe-weights", "--sort", "quality")
+    assert out["models"][0]["id"] == "host:shared-v2"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--min-score", "gpqa"],
+        ["--min-score", "gpqa=nan"],
+        ["--sort", "typo"],
+        ["--min-score", "typo=1"],
+        ["--models", ","],
+        ["--recommended"],
+        ["--turns", "0"],
+        ["--in-growth", "-1"],
+    ],
+)
+def test_estimate_invalid_options(args):
+    proc = _run_estimate(
+        ["--in", "10", "--out", "2", *args], stdin=json.dumps(_admin_models_rows())
+    )
+    assert proc.returncode == 2 and "Traceback" not in proc.stderr
+
+
+def test_malformed_catalog_errors_name_the_source(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "broken.json"
+    path.write_text("{")
+    for source in ("-", str(path)):
+        proc = _run_estimate(["--list-benchmarks", "--catalog", source], stdin="")
+        assert proc.returncode == 2
+        assert ("stdin" if source == "-" else source) in proc.stderr
+    est = _load_script(ESTIMATE, "choose_model_bad_fetch")
+    monkeypatch.setattr(est, "_ramp_bin", lambda: "mock-ramp")
+    monkeypatch.setattr(
+        est.subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess([], 0, stdout="{"),
+    )
+    assert est._fetch_via_ramp() is None
+    assert (
+        "invalid Router catalog JSON from ramp router workloads models"
+        in capsys.readouterr().err
+    )
+
+
+def test_estimate_cached_multi_turn_runs_and_context_limit():
+    opus = {
+        "id": "anthropic:claude-opus-5-5",
+        "pricing": {
+            "input_per_1m": "4",
+            "output_per_1m": "20",
+            "cache_read_per_1m": "0.2",
+            "cache_write_5m_per_1m": "5",
+        },
+    }
+    args = [
+        "--in",
+        "80k",
+        "--out",
+        "2.5k",
+        "--turns",
+        "10",
+        "--in-growth",
+        "5.5k",
+        "--runs",
+        "3",
+    ]
+    out = _estimate_json([opus, _admin_models_rows()[1]], *args, "--cache")
+    assert (out["turns"], out["in_growth"], out["cache"]) == (10, 5500, True)
+    assert out["excluded"][0]["reason"] == "context 128k"
+    model = out["models"][0]
+    # Write 129.5k, read 918k total, generate 25k. Each run starts cold.
+    assert model["per_run"] == pytest.approx(1.3311)
+    assert model["job_total"] == pytest.approx(3.9933)
+    assert model["per_request"] == pytest.approx(0.13311)
+    assert _estimate_json([opus], *args)["models"][0]["per_run"] == pytest.approx(4.69)
+    proc = _run_estimate([*args, "--cache"], stdin=json.dumps([opus]))
+    assert "per run" in proc.stdout and "$1.3311" in proc.stdout
+
+
+def test_turn_pricing_switches_tiers_and_uses_input_price_for_auto_cache_writes():
+    row = _admin_models_rows()[0]
+    row["pricing"].update(cache_read_per_1m="0.3", cache_write_5m_per_1m="0")
+    row["long_context_pricing"].update(
+        cache_read_per_1m="0.6", cache_write_5m_per_1m="7.5"
+    )
+    args = ["--in", "200k", "--out", "10k", "--turns", "2", "--in-growth", "10k"]
+    out = _estimate_json([row], *args, "--cache")["models"][0]
+    assert out["per_run"] == pytest.approx(0.75 + 0.2 * 0.6 + 0.01 * 7.5 + 0.01 * 22.5)
+    assert out["long_context_tier"] == ">200k tier"
+    assert out["long_context_token_threshold"] == 200000
+    assert _estimate_json([row], *args)["models"][0]["per_run"] == pytest.approx(
+        0.75 + 0.21 * 6 + 0.01 * 22.5
+    )
+
+
+def test_v1_cache_rates_and_uncached_fallback():
+    payload = _v1_models_payload()
+    payload["data"][0]["router"]["pricing"].update(
+        cache_read_input="1/2", cache_write_input_5m="4"
+    )
+    proc = _run_estimate(
+        ["--in", "10k", "--out", "1k", "--turns", "2", "--cache", "--json"],
+        stdin=json.dumps(payload),
+    )
+    mini, sonnet = json.loads(proc.stdout)["models"]
+    assert mini["cache_unavailable"] and mini["per_run"] == pytest.approx(0.0075)
+    assert sonnet["per_run"] == pytest.approx(0.075)
+
+
+@pytest.mark.parametrize(
+    "args,limit,effort",
+    [
+        ([], 2000, None),
+        (["--reasoning-effort", "none", "--max-output-tokens", "64"], 64, "none"),
+        (["--reasoning-effort", "high"], 2000, "high"),
+    ],
+)
+def test_probe_options_and_elapsed_time(monkeypatch, capsys, args, limit, effort):
+    probe = _load_script(PROBE, "choose_model_probe_options")
+    monkeypatch.setattr(probe, "api_key", lambda: SECRET)
+    monkeypatch.setattr(probe.shutil, "which", lambda _: "mock-curl")
+    bodies = []
+
+    def post(endpoint, key, body):
+        bodies.append(body)
+        return (
+            "200",
+            {},
+            json.dumps(
+                {"output": [{"content": [{"type": "output_text", "text": "OK"}]}]}
+            ),
+        )
+
+    monkeypatch.setattr(probe, "_post_response", post)
+    assert probe.main(["--models", "openai:gpt-fast", "--tests", "text", *args]) == 0
+    assert bodies[0]["max_output_tokens"] == limit
+    if effort is None:
+        assert "reasoning" not in bodies[0]
+    else:
+        assert bodies[0]["reasoning"] == {"effort": effort}
+    assert re.search(
+        r"PASS\s+elapsed=\d+\.\d+s \(single sample\)", capsys.readouterr().out
+    )
+
+
+@pytest.mark.parametrize(
+    "args", [["--max-output-tokens", "0"], ["--reasoning-effort", " "]]
+)
+def test_invalid_probe_options_stop_before_request(monkeypatch, args):
+    probe = _load_script(PROBE, "choose_model_probe_invalid")
+    monkeypatch.setattr(
+        probe, "api_key", lambda: pytest.fail("invalid options must fail before auth")
+    )
+    with pytest.raises(SystemExit) as exc:
+        probe.main(["--models", "example", *args])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "writes,expected",
+    [
+        ({"cache_write_input": "12.5"}, 1.30),
+        ({"cache_write_per_1m": "12.5", "cache_write_5m_per_1m": "0"}, 1.30),
+        ({"cache_write_input": "12.5", "cache_write_input_5m": "15"}, 1.55),
+    ],
+)
+def test_cache_write_rate_prefers_five_minutes_then_generic(writes, expected):
+    pricing = {"input": "10", "output": "25", "cache_read_input": "0.5", **writes}
+    result = _estimate_json(
+        [{"id": "test:model", "pricing": pricing}],
+        "--in",
+        "100k",
+        "--out",
+        "0",
+        "--turns",
+        "2",
+        "--cache",
+    )
+    assert result["models"][0]["per_run"] == pytest.approx(expected)
+
+
+def test_named_decision_model_still_enforces_output_limit():
+    rows = [
+        {
+            "id": "test:decision",
+            "max_output_tokens": 1,
+            "pricing": {"input": 1, "output": 2},
+        }
+    ]
+    result = _estimate_json(rows, "--models", "test:decision")
+    assert not result["models"]
+    assert result["excluded"][0]["primary_reason"] == "max out"
+    valid = _estimate_json(rows, "--models", "test:decision", "--out", "1")
+    assert "decision model (max out 1)" in valid["models"][0]["notes"]

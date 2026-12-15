@@ -384,7 +384,11 @@ def _model_metadata(raw: object, identifier: str) -> RouterModelMetadata:
         provider_model=raw.get("provider_model") or "",
         display_name=raw.get("display_name") or "",
         description=raw.get("description") or "",
-        listing_order=order if isinstance(order, int) else sys.maxsize,
+        listing_order=(
+            order
+            if isinstance(order, int) and not isinstance(order, bool)
+            else sys.maxsize
+        ),
         efforts=efforts,
         default_effort=reasoning.get("default_effort") or "",
         input_modalities=inputs,

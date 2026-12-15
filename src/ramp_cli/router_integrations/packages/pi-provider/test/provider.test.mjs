@@ -143,6 +143,42 @@ describe("discoverRouterModels", () => {
     })
   })
 
+  it("preserves 0-indexed listingOrder and org/* benchmark alias order ahead of Switchyard", async () => {
+    const ids = [
+      "org/writing",
+      "org/research",
+      "org/building",
+      "org/design",
+      "org/coding-openai",
+      "org/coding-anthropic",
+      "gpt-6.1-sol",
+    ]
+    const fetcher = mock.fn(async () =>
+      new Response(
+        JSON.stringify({
+          object: "list",
+          data: ids.map((id, index) => ({
+            id,
+            object: "model",
+            owned_by: id.startsWith("org/") ? "router" : "openai",
+            router: { ...routerMetadata(id), listing: { order: index } },
+          })),
+        }),
+        { status: 200 },
+      ),
+    )
+
+    const { models } = await discoverRouterModels({
+      baseURL: "http://localhost:8002",
+      apiKey: "test-secret",
+      fetch: fetcher,
+    })
+    assert.deepEqual(
+      models.map((m) => [m.id, m.metadata.listingOrder]),
+      ids.map((id, index) => [id, index]),
+    )
+  })
+
   it("does not include an invalid response body in its error", async () => {
     const fetcher = mock.fn(async () =>
       new Response("private response body", { status: 200 }),

@@ -23,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from collections.abc import Iterable
 from ctypes import wintypes
 from dataclasses import dataclass, field
@@ -759,7 +760,14 @@ def apply_model_list(
     scope_changed = (
         model_scope is not None and receipt.get("model_scope") != model_scope
     )
-    if not (change.added or change.removed or dropped_now or migrated or scope_changed):
+    if not (
+        change.added
+        or change.removed
+        or change.reordered
+        or dropped_now
+        or migrated
+        or scope_changed
+    ):
         # Nothing to write, but a name Cursor dropped since is remembered
         # even when Router doesn't list it now, so it stays out if it returns.
         updated = {**receipt, "applied": change.listed}
@@ -899,6 +907,8 @@ class ListChange:
     builtin: list[str] = field(default_factory=list)
     # The names Cursor lists once written: the wanted ones, less built-ins.
     listed: list[str] = field(default_factory=list)
+    # Whether setup-owned rows changed order even when the set of names matched.
+    reordered: bool = False
 
     def report(self) -> dict:
         return {
@@ -932,6 +942,8 @@ def _sync_lists(
         ai_settings = settings["aiSettings"] = {}
     added = _list(ai_settings, "userAddedModels")
     enabled = _list(ai_settings, "modelOverrideEnabled")
+    added_before = list(added)
+    enabled_before = list(enabled)
     models_added = receipt.setdefault("models_added", [])
     enabled_added = receipt.setdefault("enabled_added", list(models_added))
     builtin = builtin_names(settings)
@@ -951,7 +963,27 @@ def _sync_lists(
                 enabled_added.append(name)
     change.everything = copy.deepcopy(receipt)
     change.removed = _remove(receipt, added, enabled, set(wanted))
+    _reorder_owned(added, set(models_added), wanted)
+    _reorder_owned(enabled, set(enabled_added), wanted)
+    change.reordered = added != added_before or enabled != enabled_before
     return change
+
+
+def _reorder_owned(items: list[str], owned: set[str], wanted: list[str]) -> None:
+    """Keep setup-owned rows in Router's ``wanted`` order without moving user rows."""
+    owned_indices = [i for i, name in enumerate(items) if name in owned]
+    if not owned_indices:
+        return
+    counts = Counter(items[i] for i in owned_indices)
+    wanted_set = set(wanted)
+    ordered_owned: list[str] = []
+    for name in wanted:
+        count = counts.pop(name, 0)
+        if count:
+            ordered_owned.extend([name] * count)
+    extra_owned = [items[i] for i in owned_indices if items[i] not in wanted_set]
+    for idx, name in zip(owned_indices, [*ordered_owned, *extra_owned], strict=True):
+        items[idx] = name
 
 
 def _list(ai_settings: dict, key: str) -> list:

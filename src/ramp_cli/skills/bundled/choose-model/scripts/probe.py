@@ -2,7 +2,8 @@
 """Live-probe Router models for image / PDF / text input with tiny generated fixtures.
 
 Usage:
-  probe.py --models <model_a>,<model_b> [--tests image,pdf]   (tests: image, pdf, text)
+  probe.py --models <model_a>,<model_b> [--tests image,pdf]
+           [--reasoning-effort <level>] [--max-output-tokens 2000]
 
 Each probe asks the model to read back a known string (PELICAN 4417 in a PNG, OTTER 9032 in a
 one-page text-layer PDF, or OK for text) and passes only if the reply contains it. Costs a few
@@ -231,7 +232,20 @@ def main(argv: list[str] | None = None) -> int:
         default="image,pdf",
         help="comma-separated tests: image, pdf, text (default: image,pdf)",
     )
+    ap.add_argument(
+        "--reasoning-effort", help="Responses reasoning effort (default: model default)"
+    )
+    ap.add_argument(
+        "--max-output-tokens",
+        type=int,
+        default=2000,
+        help="output token limit per probe (default: 2000)",
+    )
     args = ap.parse_args(argv)
+    if args.max_output_tokens < 1:
+        ap.error("--max-output-tokens must be at least 1")
+    if args.reasoning_effort is not None and not args.reasoning_effort.strip():
+        ap.error("--reasoning-effort must be a nonempty level")
 
     models = [m.strip() for m in args.models.split(",") if m.strip()]
     if not models:
@@ -261,10 +275,13 @@ def main(argv: list[str] | None = None) -> int:
             body = {
                 "model": model,
                 "input": [{"role": "user", "content": parts}],
-                "max_output_tokens": 2000,
+                "max_output_tokens": args.max_output_tokens,
             }
-            t0 = time.time()
+            if args.reasoning_effort is not None:
+                body["reasoning"] = {"effort": args.reasoning_effort.strip()}
+            t0 = time.monotonic()
             code, hdrs, raw = _post_response(endpoint, key, body)
+            elapsed = time.monotonic() - t0
             try:
                 parsed = json.loads(raw)
             except ValueError:
@@ -294,8 +311,8 @@ def main(argv: list[str] | None = None) -> int:
                 else (err.get("message") if isinstance(err, dict) else err) or raw[:120]
             )
             print(
-                f"{'PASS' if ok else 'FAIL'}  {model:24} {test:6} http={code} "
-                f"{time.time() - t0:5.1f}s{route_info}  {detail}"
+                f"{'PASS' if ok else 'FAIL'}  elapsed={elapsed:.3f}s (single sample)  "
+                f"{model:24} {test:6} http={code}{route_info}  {detail}"
             )
     return 1 if failed else 0
 

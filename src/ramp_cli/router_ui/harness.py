@@ -88,6 +88,14 @@ def check_connection(current: Connection, expected: str | None):
         )
 
 
+def _is_org_workload(model: object) -> bool:
+    model_id = getattr(model, "id", "")
+    request_name = getattr(getattr(model, "metadata", None), "request_name", "")
+    return (isinstance(model_id, str) and model_id.startswith("org/")) or (
+        isinstance(request_name, str) and request_name.startswith("org/")
+    )
+
+
 def _models(current: Connection):
     models = router._fetch_models(
         current.key,
@@ -96,16 +104,33 @@ def _models(current: Connection):
         base_url=current.base_url,
     )
     choices = [(model.metadata.display_name, model.id) for model in models]
+    org_values = {model.id for model in models if _is_org_workload(model)}
     if current.client == "codex":
         catalog = router._fetch_codex_catalog(current.key, base_url=current.base_url)
         choices = [
             (model.get("display_name") or model["slug"], model["slug"])
             for model in catalog["models"]
         ]
-    # Newest releases first; sorted() is stable, so Router's order breaks ties
-    # and models without a release date keep their place at the end.
+        by_display: dict[str, list[object]] = {}
+        for model in models:
+            name = getattr(getattr(model, "metadata", None), "display_name", "")
+            if isinstance(name, str) and name:
+                by_display.setdefault(name, []).append(model)
+        for name, matches in by_display.items():
+            if len(matches) == 1 and _is_org_workload(matches[0]):
+                org_values.add(name)
+    # Keep Router's org/* workload order at the top ahead of concrete models.
+    # Concrete models sort newest-first; sorted() is stable, so Router's order
+    # breaks ties and models without a release date keep their place at the end.
     released = {model.id: getattr(model, "created", 0) for model in models}
-    choices = sorted(choices, key=lambda choice: -released.get(choice[1], 0))
+    choices = sorted(
+        choices,
+        key=lambda choice: (
+            (0, 0)
+            if choice[1] in org_values or choice[1].startswith("org/")
+            else (1, -released.get(choice[1], 0))
+        ),
+    )
     return models, choices
 
 

@@ -2,9 +2,11 @@
 """Estimate per-request and per-job cost for Router models from live catalog JSON.
 
 Usage:
-  estimate.py --in 200k --out 8k [--runs 500] [--models a,b,c] [--files] [--no-byok]
-              [--benchmarks featured|id1,id2] [--top 20] [--include-aliases]
-              [--include-free] [--catalog FILE|-] [--json]
+  estimate.py --list-benchmarks [--catalog FILE|-] [--json]
+  estimate.py --in 200k --out 8k [--runs 500] [--models a,b,c] [--images] [--pdf]
+              [--turns 10 --in-growth 12k --cache] [--recommended] [--dedupe-weights]
+              [--benchmarks featured|id1,id2] [--sort id] [--min-score id=80]
+              [--top 20] [--catalog FILE|-] [--json]
 
 Catalog input order:
   1. --catalog <file> (or --catalog - for stdin)
@@ -18,7 +20,9 @@ Displays provider-qualified catalog IDs (e.g. `anthropic:claude-haiku-5-5` vs
 confused. Filters out models that fail context, max output, file modalities
 (--files), BYOK (--no-byok), policy_denial, non-active status, non-LLM surfaces,
 internal QA endpoints, missing/zero pricing, or duplicate managed -latest alias
-rows, and reports exclusion reasons. Exit 0 ok, 2 bad args or unreadable catalog.
+rows, and reports exclusion reasons. Explicit --models includes otherwise hidden
+priced rows for audits, with warnings; requested filters and limits still apply.
+Exit 0 ok, 2 bad args or unreadable catalog.
 """
 
 from __future__ import annotations
@@ -104,6 +108,19 @@ def _extract_rate_pair(obj: Any) -> tuple[float, float] | None:
     return None
 
 
+def _cache_rates(pricing: dict[str, Any] | None) -> tuple[float | None, float | None]:
+    pricing = pricing or {}
+    return (
+        _parse_rate(pricing.get("cache_read_per_1m", pricing.get("cache_read_input"))),
+        _parse_rate(
+            pricing.get("cache_write_5m_per_1m", pricing.get("cache_write_input_5m"))
+        )
+        or _parse_rate(
+            pricing.get("cache_write_per_1m", pricing.get("cache_write_input"))
+        ),
+    )
+
+
 def _read_env_file(path: Path) -> dict[str, str]:
     out: dict[str, str] = {}
     if not path.is_file():
@@ -148,6 +165,15 @@ def _ramp_bin() -> str | None:
     return str(local) if local.is_file() else None
 
 
+def _parse_catalog(raw: str, source: str) -> tuple[Any, str]:
+    if not raw.strip():
+        raise ValueError(f"{source} was empty; expected Router catalog JSON")
+    try:
+        return json.loads(raw), source
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid Router catalog JSON from {source}: {exc}") from exc
+
+
 def _fetch_via_ramp() -> tuple[Any, str] | None:
     rb = _ramp_bin()
     if not rb:
@@ -161,11 +187,12 @@ def _fetch_via_ramp() -> tuple[Any, str] | None:
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    if proc.returncode != 0 or not proc.stdout.strip():
+    if proc.returncode != 0:
         return None
     try:
-        return json.loads(proc.stdout), "ramp router workloads models"
-    except ValueError:
+        return _parse_catalog(proc.stdout, "ramp router workloads models")
+    except ValueError as exc:
+        eprint(exc)
         return None
 
 
@@ -201,11 +228,8 @@ def _fetch_via_v1_models() -> tuple[Any, str] | None:
             return None
         if proc.returncode != 0 or proc.stdout.strip() != "200":
             return None
-        try:
-            raw = body_path.read_text(encoding="utf-8", errors="replace")
-            return json.loads(raw), f"{base}/models"
-        except ValueError:
-            return None
+        raw = body_path.read_text(encoding="utf-8", errors="replace")
+        return _parse_catalog(raw, f"{base}/models")
 
 
 def _unwrap_envelope(payload: Any) -> dict[str, Any] | list[Any]:
@@ -292,6 +316,9 @@ def _normalize_model(row: dict[str, Any]) -> dict[str, Any]:
     else:
         display_id = public_id or "<unknown>"
 
+    if not provider and ":" in display_id:
+        provider = display_id.split(":", 1)[0]
+
     managed_alias_raw = row.get("managed_alias")
     is_managed_alias = bool(managed_alias_raw)
     managed_alias_target: str | None = None
@@ -304,6 +331,7 @@ def _normalize_model(row: dict[str, Any]) -> dict[str, Any]:
     for val in (
         raw_id,
         display_id,
+        display_id.partition(":")[2],
         row.get("public_model_id"),
         row.get("provider_model"),
         router.get("request_name"),
@@ -407,7 +435,9 @@ def _normalize_model(row: dict[str, Any]) -> dict[str, Any]:
         "display_id": display_id,
         "public_model_id": public_id,
         "provider": provider or None,
-        "provider_model": str(row.get("provider_model") or ""),
+        "provider_model": str(
+            row.get("provider_model") or router.get("provider_model") or ""
+        ),
         "aliases": aliases,
         "managed_aliases": managed_aliases,
         "is_managed_alias": is_managed_alias,
@@ -421,8 +451,10 @@ def _normalize_model(row: dict[str, Any]) -> dict[str, Any]:
         "max_output_tokens": max_output_tokens,
         "modalities": modalities,
         "base_rates": base_rates,
+        "cache_rates": _cache_rates(pricing_obj),
         "long_threshold": long_threshold,
         "long_rates": long_rates,
+        "long_cache_rates": _cache_rates(long_pricing_obj),
         "benchmark_scores": benchmark_scores,
     }
 
@@ -461,14 +493,108 @@ def _format_score(value: Any) -> str:
     return str(value)
 
 
+def _score(row: dict[str, Any], benchmark: str) -> float | None:
+    value = (row.get("benchmark_scores") or {}).get(benchmark)
+    if (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    ):
+        return value
+    return None
+
+
+def _is_qa(model: dict[str, Any]) -> bool:
+    return any("ramp-router-qa--" in model[k] for k in ("display_id", "provider_model"))
+
+
+def _select_models(
+    models: list[dict[str, Any]], requested: set[str]
+) -> list[dict[str, Any]]:
+    matches = {name: [] for name in sorted(requested)}
+    selected = []
+    for model in models:
+        names = model["aliases"] & requested
+        if names:
+            selected.append(model)
+            for name in names:
+                matches[name].append(
+                    model["display_id"] + (" (QA)" if _is_qa(model) else "")
+                )
+    unknown = []
+    for name, ids in matches.items():
+        if not ids:
+            unknown.append(f"unknown model id: {name}")
+        elif len(ids) > 1 and ":" not in name:
+            eprint(f"{name} expands to: {', '.join(ids)}")
+    if unknown:
+        raise ValueError("\n".join(unknown))
+    return selected
+
+
+def _exclusion(model_id: str, reasons: list[str]) -> dict[str, str]:
+    # Count each row once, without grouping by provider, limit, or policy details.
+    primary = reasons[0].partition(" (")[0].partition(":")[0]
+    for limit in ("context", "max out"):
+        if primary.startswith(limit + " "):
+            primary = limit
+    return {"id": model_id, "reason": "; ".join(reasons), "primary_reason": primary}
+
+
+def _price_run(
+    model: dict[str, Any], tin: int, tout: int, turns: int, growth: int, cache: bool
+) -> dict[str, Any]:
+    threshold = model["long_threshold"]
+    cost = 0.0
+    previous = 0
+    uncached = False
+    for turn in range(turns):
+        current = tin + turn * growth
+        long = (
+            threshold is not None
+            and current > threshold
+            and model["long_rates"] is not None
+        )
+        pin, pout = model["long_rates"] if long else model["base_rates"]
+        read, write = model["long_cache_rates"] if long else model["cache_rates"]
+        if cache and read:
+            # The previous prompt is the cached prefix. Automatic caches bill new
+            # tokens at the input rate rather than a separate write rate.
+            cost += previous * read + (current - previous) * (write or pin)
+        else:
+            uncached |= cache
+            cost += current * pin
+        cost += tout * pout
+        previous = current
+    per_run = cost / 1_000_000
+    return {
+        "per_run": per_run,
+        "per_request": per_run / turns,
+        "input_per_1m": pin,
+        "output_per_1m": pout,
+        "long_context_tier": f">{_fmt_k(threshold)} tier" if long else None,
+        "cache_unavailable": uncached,
+    }
+
+
 def evaluate_models(
     raw_models: list[dict[str, Any]],
     *,
     tin: int,
     tout: int,
     runs: int,
-    require_files: bool = False,
+    turns: int = 1,
+    growth: int = 0,
+    cache: bool = False,
+    require_images: bool = False,
+    require_pdf: bool = False,
     no_byok: bool = False,
+    recommended: set[str] | None = None,
+    recommended_inventory_ids: set[str] | None = None,
+    dedupe_weights: bool = False,
+    sort_by: str | None = None,
+    higher_is_better: bool = True,
+    min_scores: dict[str, float] | None = None,
     only_models: set[str] | None = None,
     include_aliases: bool = False,
     include_free: bool = False,
@@ -476,11 +602,19 @@ def evaluate_models(
     eligible: list[dict[str, Any]] = []
     excluded: list[dict[str, str]] = []
 
-    for row in raw_models:
-        m = _normalize_model(row)
-        if only_models is not None and not (m["aliases"] & only_models):
-            continue
+    peak_tokens = tin + (turns - 1) * growth + tout
+    models = [_normalize_model(row) for row in raw_models]
+    if only_models is not None:
+        models = _select_models(models, only_models)
 
+    for m in models:
+        if (
+            recommended_inventory_ids is not None
+            and m["id"] not in recommended_inventory_ids
+        ):
+            continue
+        if recommended is not None and not (m["aliases"] & recommended):
+            continue
         reasons: list[str] = []
         if m["is_managed_alias"] and only_models is None and not include_aliases:
             target = m["managed_alias_target"]
@@ -493,10 +627,7 @@ def evaluate_models(
             reasons.append(f"status: {m['status']}")
         if m["unrequestable"]:
             reasons.append("unrequestable")
-        if (
-            "ramp-router-qa--" in m["display_id"]
-            or "ramp-router-qa--" in m["provider_model"]
-        ):
+        if _is_qa(m):
             reasons.append("internal QA endpoint")
         if m["surfaces"] is not None and "responses" not in m["surfaces"]:
             reasons.append(f"non-LLM surface ({','.join(m['surfaces'])})")
@@ -504,63 +635,64 @@ def evaluate_models(
             reasons.append(f"non-LLM provider ({m['provider']})")
         elif m["max_output_tokens"] is not None and m["max_output_tokens"] <= 1:
             reasons.append(f"decision model (max out {m['max_output_tokens']})")
-        if no_byok and m["byok_only"]:
-            reasons.append("BYOK-only")
-        if m["context_window"] is not None and tin + tout > m["context_window"]:
-            reasons.append(f"context {_fmt_k(m['context_window'])}")
-        if (
-            m["max_output_tokens"] is not None
-            and m["max_output_tokens"] > 1
-            and tout > m["max_output_tokens"]
-        ):
-            reasons.append(f"max out {_fmt_k(m['max_output_tokens'])}")
-        if require_files:
-            mods = m["modalities"]
-            if mods is None:
-                reasons.append("files: unknown modalities")
-            else:
-                has_image = "image" in mods
-                has_file = bool(mods & _FILE_MODALITIES)
-                if not (has_image and has_file):
-                    mod_desc = ",".join(sorted(mods)) if mods else "none"
-                    reasons.append(f"files: modalities [{mod_desc}]")
-        if m["base_rates"] is None:
-            reasons.append("no pricing")
-        elif not include_free:
+        if m["base_rates"] and not include_free:
             base_in, base_out = m["base_rates"]
             if base_in == 0 and base_out == 0:
                 reasons.append("zero pricing (0/0)")
             elif base_out == 0:
                 reasons.append("zero output pricing")
 
+        notes: list[str] = []
+        if (
+            only_models is not None
+            and recommended is None
+            and recommended_inventory_ids is None
+        ):
+            notes, reasons = reasons, []
+        if m["base_rates"] is None:
+            reasons.append("no pricing")
+        if no_byok and m["byok_only"]:
+            reasons.append("BYOK-only")
+        if m["context_window"] is not None and peak_tokens > m["context_window"]:
+            reasons.append(f"context {_fmt_k(m['context_window'])}")
+        if m["max_output_tokens"] is not None and tout > m["max_output_tokens"]:
+            reasons.append(f"max out {_fmt_k(m['max_output_tokens'])}")
+        mods = m["modalities"] or set()
+        if (require_images and "image" not in mods) or (
+            require_pdf and not mods & _FILE_MODALITIES
+        ):
+            detail = (
+                f"modalities [{','.join(sorted(mods))}]"
+                if mods
+                else "unknown modalities"
+            )
+            reasons.append(f"files: {detail}")
+        for benchmark, minimum in (min_scores or {}).items():
+            score = _score(m, benchmark)
+            if score is None or score < minimum:
+                reasons.append(f"minimum score ({benchmark} >= {minimum:g})")
+
         if reasons:
-            excluded.append({"id": m["display_id"], "reason": ", ".join(reasons)})
+            excluded.append(_exclusion(m["display_id"], reasons + notes))
             continue
 
-        assert m["base_rates"] is not None
-        pin, pout = m["base_rates"]
-        tier = ""
-        if (
-            m["long_threshold"] is not None
-            and m["long_rates"] is not None
-            and tin > m["long_threshold"]
-        ):
-            pin, pout = m["long_rates"]
-            tier = f">{_fmt_k(m['long_threshold'])} tier"
-
-        per_request = (tin * pin + tout * pout) / 1_000_000
-        job_total = per_request * runs
+        price = _price_run(m, tin, tout, turns, growth, cache)
+        if price["cache_unavailable"]:
+            notes.append("no cache read rate: used regular input pricing")
         eligible.append(
             {
                 "id": m["display_id"],
                 "raw_id": m["id"],
                 "public_model_id": m["public_model_id"],
                 "provider": m["provider"],
-                "per_request": per_request,
-                "job_total": job_total,
-                "input_per_1m": pin,
-                "output_per_1m": pout,
-                "long_context_tier": tier or None,
+                "input_modalities": sorted(mods)
+                if m["modalities"] is not None
+                else None,
+                "status": m["status"],
+                "notes": notes,
+                "long_context_token_threshold": m["long_threshold"],
+                **price,
+                "job_total": price["per_run"] * runs,
                 "byok_only": m["byok_only"],
                 "is_managed_alias": m["is_managed_alias"],
                 "managed_alias_target": m["managed_alias_target"],
@@ -569,7 +701,27 @@ def evaluate_models(
             }
         )
 
-    eligible.sort(key=lambda item: (item["per_request"], item["id"]))
+    def sort_key(item: dict[str, Any]) -> tuple:
+        score = _score(item, sort_by) if sort_by else None
+        rank = (
+            (-score if higher_is_better else score) if score is not None else math.inf
+        )
+        return rank, item["job_total"], item["id"]
+
+    eligible.sort(key=sort_key)
+    if recommended is not None or dedupe_weights:
+        distinct = []
+        seen = set()
+        for item in eligible:
+            weights = item["public_model_id"]
+            # Resolve bare recommendations once, but keep each qualified recommendation.
+            qualified = recommended is not None and item["id"] in recommended
+            if weights in seen and (dedupe_weights or not qualified):
+                excluded.append(_exclusion(item["id"], ["duplicate weights"]))
+                continue
+            seen.add(weights)
+            distinct.append(item)
+        eligible = distinct
     return eligible, excluded
 
 
@@ -594,19 +746,16 @@ def _resolve_benchmark_columns(
 
 def load_catalog(catalog_arg: str | None) -> tuple[Any, str]:
     if catalog_arg == "-":
-        raw = sys.stdin.read()
-        if not raw.strip():
-            raise ValueError("stdin was empty")
-        return json.loads(raw), "stdin"
+        return _parse_catalog(sys.stdin.read(), "stdin")
     if catalog_arg is not None:
         path = Path(catalog_arg)
         if not path.is_file():
             raise ValueError(f"catalog file not found: {catalog_arg}")
-        return json.loads(path.read_text(encoding="utf-8")), str(path)
+        return _parse_catalog(path.read_text(encoding="utf-8"), str(path))
     if not sys.stdin.isatty():
         raw = sys.stdin.read()
         if raw.strip():
-            return json.loads(raw), "stdin"
+            return _parse_catalog(raw, "stdin")
     fetched = _fetch_via_ramp()
     if fetched is not None:
         return fetched
@@ -619,6 +768,52 @@ def load_catalog(catalog_arg: str | None) -> tuple[Any, str]:
     )
 
 
+def _print_table(headers: list[str], rows: list[list[str]]) -> None:
+    table = [headers, *rows]
+    widths = [max(map(len, column)) for column in zip(*table)]
+    for row in table:
+        print(
+            "  ".join(value.ljust(width) for value, width in zip(row, widths)).rstrip()
+        )
+
+
+def _list_benchmarks(
+    benchmarks: list[dict[str, Any]], models: list[dict[str, Any]], as_json: bool
+) -> None:
+    has_unit = any(
+        isinstance(b.get("unit"), str) and b["unit"].strip() for b in benchmarks
+    )
+    rows = [
+        {
+            "id": b["id"],
+            "name": b.get("name", b["id"]),
+            **({"unit": b.get("unit") or ""} if has_unit else {}),
+            "higher_is_better": b.get("higher_is_better", True),
+            "featured": b.get("featured", False),
+            "coverage": sum(_score(model, b["id"]) is not None for model in models),
+        }
+        for b in benchmarks
+        if b.get("id")
+    ]
+    if as_json:
+        print(json.dumps({"benchmarks": rows}, indent=2))
+    elif rows:
+        _print_table(list(rows[0]), [list(map(str, row.values())) for row in rows])
+    else:
+        print("No benchmark metadata in this catalog.")
+
+
+def _min_score(value: str) -> tuple[str, float]:
+    name, _, raw = value.partition("=")
+    try:
+        score = float(raw)
+    except ValueError:
+        score = math.nan
+    if not name.strip() or not math.isfinite(score):
+        raise argparse.ArgumentTypeError("expected benchmark_id=number")
+    return name.strip(), score
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=__doc__,
@@ -627,20 +822,31 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--in",
         dest="tin",
-        required=True,
-        help="input tokens per request (e.g. 40k, 200k)",
+        help="input tokens on the first turn (e.g. 40k, 200k)",
     )
     parser.add_argument(
         "--out",
         dest="tout",
-        required=True,
-        help="output tokens per request, incl. reasoning (e.g. 4k)",
+        help="output tokens per turn, incl. reasoning (e.g. 4k)",
     )
     parser.add_argument(
         "--runs",
         type=int,
         default=1,
-        help="requests in the job (default: 1)",
+        help="independent runs in the job (default: 1)",
+    )
+    parser.add_argument(
+        "--turns", type=int, default=1, help="requests per run (default: 1)"
+    )
+    parser.add_argument(
+        "--in-growth",
+        default="0",
+        help="extra input tokens each turn, including prior output and tools (default: 0)",
+    )
+    parser.add_argument(
+        "--cache",
+        action="store_true",
+        help="write new input and read the previous prompt from cache within each run",
     )
     parser.add_argument(
         "--models",
@@ -651,6 +857,18 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="require PDF/file and image input modalities",
     )
+    parser.add_argument("--images", action="store_true", help="require image input")
+    parser.add_argument("--pdf", action="store_true", help="require PDF/file input")
+    parser.add_argument(
+        "--recommended",
+        action="store_true",
+        help="only callable coding agent recommendations",
+    )
+    parser.add_argument(
+        "--dedupe-weights",
+        action="store_true",
+        help="keep the best ranked provider per public model ID",
+    )
     parser.add_argument(
         "--no-byok",
         action="store_true",
@@ -659,6 +877,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--benchmarks",
         help="comma-separated benchmark IDs to show, or 'featured'",
+    )
+    parser.add_argument(
+        "--list-benchmarks",
+        action="store_true",
+        help="list benchmarks and coverage across catalog rows, then exit",
+    )
+    parser.add_argument(
+        "--sort",
+        metavar="ID",
+        help="rank by benchmark, best first, missing scores last",
+    )
+    parser.add_argument(
+        "--min-score",
+        type=_min_score,
+        action="append",
+        default=[],
+        metavar="ID=N",
+        help="require a score of at least N (repeatable)",
     )
     parser.add_argument(
         "--top",
@@ -691,14 +927,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.runs < 1:
         eprint("--runs must be at least 1")
         return 2
+    if args.turns < 1:
+        parser.error("--turns must be at least 1")
     if args.top is not None and args.top < 0:
         eprint("--top must be 0 or greater")
         return 2
-    try:
-        tin, tout = tokens(args.tin), tokens(args.tout)
-    except ValueError as exc:
-        eprint(f"bad token count: {exc}")
-        return 2
+    if not args.list_benchmarks:
+        if args.tin is None or args.tout is None:
+            parser.error("--in and --out are required for estimates")
+        try:
+            tin, tout = tokens(args.tin), tokens(args.tout)
+            growth = tokens(args.in_growth)
+        except ValueError as exc:
+            eprint(f"bad token count: {exc}")
+            return 2
 
     try:
         payload, source = load_catalog(args.catalog)
@@ -708,23 +950,75 @@ def main(argv: list[str] | None = None) -> int:
         eprint(str(exc))
         return 2
 
-    only_models = (
-        {m.strip() for m in args.models.split(",") if m.strip()}
-        if args.models
-        else None
-    )
-    eligible, excluded = evaluate_models(
-        raw_models,
-        tin=tin,
-        tout=tout,
-        runs=args.runs,
-        require_files=args.files,
-        no_byok=args.no_byok,
-        only_models=only_models,
-        include_aliases=args.include_aliases,
-        include_free=args.include_free,
-    )
+    if args.list_benchmarks:
+        _list_benchmarks(catalog_benchmarks, raw_models, args.as_json)
+        return 0
+
+    only_models = None
+    if args.models is not None:
+        only_models = {m.strip() for m in args.models.split(",") if m.strip()}
+        if not only_models:
+            parser.error("--models must list at least one model")
+    recommended = None
+    recommended_inventory_ids = None
+    if args.recommended:
+        catalog = _unwrap_envelope(payload)
+        if (
+            isinstance(catalog, dict)
+            and "coding_agent_recommended_inventory_ids" in catalog
+        ):
+            recommended_inventory_ids = set(
+                catalog["coding_agent_recommended_inventory_ids"] or []
+            )
+        elif (
+            isinstance(catalog, dict)
+            and "coding_agent_recommended_model_ids" in catalog
+        ):
+            recommended = set(catalog["coding_agent_recommended_model_ids"] or [])
+        else:
+            parser.error(
+                "no coding agent recommendations in this catalog; use ramp router workloads models"
+            )
+
+    definitions = {b["id"]: b for b in catalog_benchmarks if b.get("id")}
+    min_scores = dict(args.min_score)
     bench_cols = _resolve_benchmark_columns(args.benchmarks, catalog_benchmarks)
+    for name in [args.sort, *min_scores]:
+        if name is None:
+            continue
+        if name not in definitions and not any(
+            _score(row, name) is not None for row in raw_models
+        ):
+            parser.error(f"unknown benchmark id: {name} (see --list-benchmarks)")
+        if name not in bench_cols:
+            bench_cols.append(name)
+    try:
+        eligible, excluded = evaluate_models(
+            raw_models,
+            tin=tin,
+            tout=tout,
+            runs=args.runs,
+            turns=args.turns,
+            growth=growth,
+            cache=args.cache,
+            require_images=args.images or args.files,
+            require_pdf=args.pdf or args.files,
+            no_byok=args.no_byok,
+            only_models=only_models,
+            include_aliases=args.include_aliases,
+            include_free=args.include_free,
+            recommended=recommended,
+            recommended_inventory_ids=recommended_inventory_ids,
+            dedupe_weights=args.dedupe_weights,
+            sort_by=args.sort,
+            higher_is_better=definitions.get(args.sort, {}).get(
+                "higher_is_better", True
+            ),
+            min_scores=min_scores,
+        )
+    except ValueError as exc:
+        eprint(exc)
+        return 2
 
     if args.as_json:
         json_models = eligible[: args.top] if args.top and args.top > 0 else eligible
@@ -735,6 +1029,9 @@ def main(argv: list[str] | None = None) -> int:
                     "input_tokens": tin,
                     "output_tokens": tout,
                     "runs": args.runs,
+                    "turns": args.turns,
+                    "in_growth": growth,
+                    "cache": args.cache,
                     "total_eligible": len(eligible),
                     "models": json_models,
                     "excluded": excluded,
@@ -752,38 +1049,16 @@ def main(argv: list[str] | None = None) -> int:
     shown = eligible[:limit] if limit > 0 else eligible
     hidden_count = len(eligible) - len(shown)
 
+    inputs = f"{tin:,} in"
+    if args.turns > 1:
+        inputs += f" (+{growth:,} per turn)"
     print(
-        f"Source: {source} | {tin:,} in + {tout:,} out per request x {args.runs:,} runs"
+        f"Source: {source} | {inputs}, {tout:,} out per turn x {args.turns:,} turns x {args.runs:,} runs"
+        + (" | cached prefix" if args.cache else "")
     )
-    width = max([24, *(len(item["id"]) for item in shown)])
-    formatted_rows = [
-        (
-            item,
-            _format_usd(item["per_request"], 4),
-            _format_usd(item["job_total"], 2),
-            [
-                _format_score((item.get("benchmark_scores") or {}).get(b))
-                for b in bench_cols
-            ],
-        )
-        for item in shown
-    ]
-    req_w = max([12, *(len(req) for _, req, _, _ in formatted_rows)])
-    tot_w = max([12, *(len(tot) for _, _, tot, _ in formatted_rows)])
-    bench_widths = [
-        max([len(col), *(len(scores[i]) for _, _, _, scores in formatted_rows)])
-        for i, col in enumerate(bench_cols)
-    ]
-    bench_hdr = (
-        "  " + "  ".join(f"{col:>{w}}" for col, w in zip(bench_cols, bench_widths))
-        if bench_cols
-        else ""
-    )
-    print(
-        f"{'model':{width}} {'per request':>{req_w}} {'job total':>{tot_w}}{bench_hdr}  notes"
-    )
-    for item, req_str, tot_str, b_scores in formatted_rows:
-        note_parts = []
+    rows = []
+    for item in shown:
+        note_parts = list(item["notes"])
         if item["long_context_tier"]:
             note_parts.append(item["long_context_tier"])
         if item["byok_only"]:
@@ -793,27 +1068,48 @@ def main(argv: list[str] | None = None) -> int:
             note_parts.append(f"alias -> {target}" if target else "managed alias")
         if item["managed_aliases"]:
             note_parts.append("aliases: " + ",".join(item["managed_aliases"]))
-        notes = "; ".join(note_parts)
-        bench_str = (
-            "  " + "  ".join(f"{val:>{w}}" for val, w in zip(b_scores, bench_widths))
-            if bench_cols
-            else ""
+        modalities = set(item["input_modalities"] or [])
+        if modalities & _FILE_MODALITIES:
+            modalities = (modalities - _FILE_MODALITIES) | {"pdf"}
+        threshold = item["long_context_token_threshold"]
+        rows.append(
+            [
+                item["id"],
+                _format_usd(item["per_run"], 4),
+                _format_usd(item["job_total"], 2),
+                item["provider"] or "-",
+                "/".join(sorted(modalities, key=lambda m: (m != "text", m))) or "-",
+                f"{threshold:,}" if threshold else "-",
+                *[_format_score(_score(item, b)) for b in bench_cols],
+                "; ".join(note_parts),
+            ]
         )
-        print(
-            f"{item['id']:{width}} {req_str:>{req_w}} {tot_str:>{tot_w}}{bench_str}  {notes}".rstrip()
-        )
+    unit = "per run" if args.turns > 1 else "per request"
+    _print_table(
+        [
+            "model",
+            unit,
+            "job total",
+            "provider",
+            "input",
+            "long context >",
+            *bench_cols,
+            "notes",
+        ],
+        rows,
+    )
     if hidden_count > 0:
         print(f"... and {hidden_count} more eligible models (pass --top 0 to show all)")
     if only_models is not None or limit == 0 or len(excluded) <= 15:
         for item in excluded:
             print(f"excluded {item['id']}: {item['reason']}")
     else:
-        summary = Counter(item["reason"] for item in excluded)
-        top_reasons = ", ".join(
-            f"{count} {reason}" for reason, count in summary.most_common(5)
+        summary = Counter(item["primary_reason"] for item in excluded)
+        counts = ", ".join(
+            f"{count} {reason}" for reason, count in summary.most_common()
         )
         print(
-            f"excluded {len(excluded)} models ({top_reasons}; pass --top 0 or --models <id> for full list)"
+            f"excluded {len(excluded)} models by primary reason ({counts}; pass --top 0 for full list)"
         )
     return 0
 
