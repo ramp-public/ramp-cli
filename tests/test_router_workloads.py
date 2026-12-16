@@ -322,13 +322,13 @@ def _sample_models_payload() -> dict:
     }
 
 
-def _mock_models_and_benchmarks(monkeypatch) -> list[str]:
+def _mock_models_and_benchmarks(monkeypatch, **metadata) -> list[str]:
     seen: list[str] = []
 
     def get(self, path, **_kwargs):
         seen.append(path)
         if path == "/admin/models":
-            return _sample_models_payload()
+            return {**_sample_models_payload(), **metadata}
         if path == "/admin/benchmarks":
             return {
                 "max_selections": 3,
@@ -350,10 +350,29 @@ def test_models_combines_models_and_benchmarks(monkeypatch):
     assert payload["coding_agent_recommended_model_ids"] == [
         "anthropic:claude-sonnet-4-6"
     ]
+    assert "coding_agent_recommended_inventory_ids" not in payload
     assert len(payload["models"]) == len(_sample_models_payload()["data"])
     assert (
         payload["models"][0]["description"] == "Verbose prose omitted in compact mode"
     )
+
+
+@pytest.mark.parametrize("flags", [(), ("--compact", "--callable-only")])
+@pytest.mark.parametrize("inventory_ids", [["anthropic:claude-sonnet-4-6"], []])
+def test_models_preserves_raw_and_resolved_recommendations(
+    monkeypatch, flags, inventory_ids
+):
+    raw_ids = ["openai:gpt-denied", "claude-sonnet-4-6"]
+    _mock_models_and_benchmarks(
+        monkeypatch,
+        coding_agent_recommended_model_ids=raw_ids,
+        coding_agent_recommended_inventory_ids=inventory_ids,
+    )
+    result = run("models", *flags)
+    assert result.exit_code == 0, result.output
+    payload = answer(result)
+    assert payload["coding_agent_recommended_model_ids"] == raw_ids
+    assert payload["coding_agent_recommended_inventory_ids"] == inventory_ids
 
 
 def test_models_callable_only_filters_non_callable_rows(monkeypatch):

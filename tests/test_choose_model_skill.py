@@ -215,6 +215,62 @@ def _run_estimate(
     )
 
 
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        ({}, ["gpt-fast", "openai:gpt-denied"]),
+        (
+            {"coding_agent_recommended_inventory_ids": ["openai:gpt-fast"]},
+            ["openai:gpt-fast"],
+        ),
+        ({"coding_agent_recommended_inventory_ids": []}, []),
+    ],
+)
+def test_skill_python_snippets_load_agent_catalog(metadata, expected):
+    text = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    snippets = re.findall(r"^```python\n(.*?)^```", text, re.MULTILINE | re.DOTALL)
+    assert snippets
+    catalog = {
+        "models": _admin_models_rows(),
+        "benchmarks": [{"id": "swe-bench", "higher_is_better": True}],
+        "coding_agent_recommended_model_ids": ["gpt-fast", "openai:gpt-denied"],
+        **metadata,
+    }
+    envelope = {"schema_version": "1.0", "data": [catalog], "pagination": None}
+    for snippet in snippets:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                snippet + "\nprint(json.dumps([catalog, recommended]))",
+            ],
+            input=json.dumps(envelope),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert json.loads(result.stdout) == [catalog, expected]
+
+
+@pytest.mark.parametrize("mode", ["--agent", "--human"])
+def test_workload_help_explains_slug_access_and_strategy_replacement(mode):
+    runner = CliRunner()
+    args = [mode, "router", "workloads"]
+    create = runner.invoke(cli, [*args, "create", "--help"])
+    assert create.exit_code == 0, create.output
+    assert "/v1/responses" in create.output
+    assert "Service account keys cannot select personal workloads" in " ".join(
+        create.output.split()
+    )
+
+    edit = runner.invoke(cli, [*args, "edit", "--help"])
+    assert edit.exit_code == 0, edit.output
+    help_text = " ".join(edit.output.split())
+    assert "is_coding_workload is false" in help_text
+    assert "full candidate list" in help_text
+    assert "not merged" in help_text
+
+
 def test_bundled_discovery_install_and_router_sync(tmp_path):
     assert "choose-model" in bundled_skill_names()
 

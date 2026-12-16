@@ -1268,13 +1268,17 @@ def _workload_models(
         rows = [row for row in rows if _is_callable_model(row)]
     if compact:
         rows = [_compact_model(row) for row in rows]
-    return {
+    catalog = {
         "models": rows,
         "benchmarks": benchmarks_payload.get("data") or [],
         "coding_agent_recommended_model_ids": (
             models_payload.get("coding_agent_recommended_model_ids") or []
         ),
     }
+    inventory_key = "coding_agent_recommended_inventory_ids"
+    if inventory_key in models_payload:
+        catalog[inventory_key] = models_payload[inventory_key]
+    return catalog
 
 
 def _strategy_source(strategies: dict) -> str:
@@ -1904,8 +1908,8 @@ def register_router_user_commands(
         "workloads",
         hidden=True,
         help=(
-            "Read, create, and edit your coding workloads. Router validates "
-            "and saves them; these commands pass its answer through."
+            "List personal and company workloads. Create personal workloads "
+            "or change their routing strategy."
         ),
     )
     def workload_group():
@@ -1973,7 +1977,11 @@ def register_router_user_commands(
 
     @workload_group.command(
         "show",
-        help="Show one workload's settings. --company for a company workload.",
+        help="Show a personal or company coding workload.",
+        epilog=(
+            "Personal workloads require is_coding_workload: true. "
+            "Use list for other personal profiles."
+        ),
     )
     @click.argument("workload_id")
     @click.option("--company", is_flag=True, help="A company workload (read-only).")
@@ -2003,11 +2011,19 @@ def register_router_user_commands(
         path = f"{_WORKLOADS_PATH}/switchyard-models"
         _output(ctx, _client(ctx).get(path, params=params))
 
-    @workload_group.command("create", help="Create a coding workload of your own.")
+    @workload_group.command(
+        "create",
+        help="Create a personal workload callable by model name.",
+        epilog=(
+            "Coding agents and backend apps can use this workload with your personal "
+            "API key if the key and workspace allow personal profile selection. "
+            "Service account keys cannot select personal workloads."
+        ),
+    )
     @click.option(
         "--slug",
         required=True,
-        help="What coding agents pick as the model. It can't change later.",
+        help="Immutable model name to send as 'model' to /v1/responses or /v1/messages.",
     )
     @with_strategy
     @click.pass_context
@@ -2018,7 +2034,16 @@ def register_router_user_commands(
         }
         _output(ctx, _client(ctx).post(_WORKLOADS_PATH, json=body))
 
-    @workload_group.command("edit", help="Replace one of your workloads' strategy.")
+    @workload_group.command(
+        "edit",
+        help="Replace a personal workload's routing strategy.",
+        epilog=(
+            "Replace the entire strategy of a personal profile with a slug. "
+            "If is_coding_workload is false, this converts it to a coding workload. "
+            "Send the full candidate list; entries are not merged. Other profile "
+            "settings and key assignments stay unchanged."
+        ),
+    )
     @click.argument("workload_id")
     @with_strategy
     @click.pass_context
