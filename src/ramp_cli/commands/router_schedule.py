@@ -40,7 +40,7 @@ from pathlib import Path
 from xml.parsers.expat import ExpatError
 from xml.sax.saxutils import escape as _xml_escape
 
-from ramp_cli.commands import conductor, router_sync, router_winsec
+from ramp_cli.commands import conductor, router_repo, router_sync, router_winsec
 from ramp_cli.commands.router_sync import (
     SYNC_OPT_OUT_ENV,
     log_failure,
@@ -59,6 +59,7 @@ LAUNCHD_LABEL = "com.ramp.router-sync"
 SYSTEMD_NAME = "ramp-router-sync"
 INTERVAL_SECONDS = 15 * 60
 AGENT_LABEL = "com.ramp.router"
+AGENT_THROTTLE_SECONDS = 5
 AGENT_SYSTEMD_NAME = "ramp-router"
 AGENT_BINARY = (
     "ramp-router-agent.exe" if sys.platform == "win32" else "ramp-router-agent"
@@ -428,9 +429,6 @@ def ca_files() -> list[str]:
 
 
 def _listener_port() -> int | None:
-    # router_repo imports this module.
-    from ramp_cli.commands import router_repo  # noqa: PLC0415
-
     return router_repo.listener_port()
 
 
@@ -475,8 +473,6 @@ def _agent_arguments(agent: Path, ramp: Path, listen: int | None) -> list[str]:
         if files:
             arguments += ["--extra-ca-files", os.pathsep.join(files)]
     if listen is not None:
-        from ramp_cli.commands import router_repo  # noqa: PLC0415
-
         if router_repo.health_token(create=True) is None:
             raise OSError("could not create the agent's private health key")
         arguments += [
@@ -508,7 +504,7 @@ def render_agent_plist(agent: Path, ramp: Path, listen: int | None) -> bytes:
         # Agents cannot reach Router while the listener is down, and a sync
         # schedule that stopped would go unnoticed: launchd restarts it.
         "KeepAlive": True,
-        "ThrottleInterval": 5,
+        "ThrottleInterval": AGENT_THROTTLE_SECONDS,
         # A refresh the agent started finishes even if the agent restarts.
         "AbandonProcessGroup": True,
         "EnvironmentVariables": _agent_environment(),
@@ -710,21 +706,103 @@ def _install_agent(agent: Path, ramp: Path, listen: int | None) -> None:
         _install_agent_systemd(*render_agent_systemd(agent, ramp, listen))
 
 
+def _listener_build_changed(previous: bytes, content: bytes) -> bool:
+    desired = plistlib.loads(content)
+    if "Sockets" not in desired:
+        return False
+    try:
+        installed = plistlib.loads(previous)
+        args = installed["ProgramArguments"]
+        build = desired["ProgramArguments"].index("--build") + 1
+        args[build] = desired["ProgramArguments"][build]
+    except (ValueError, ExpatError, LookupError, TypeError):
+        return False
+    return installed == desired
+
+
+def _listener_idle(health: dict) -> bool:
+    if health["uptime_seconds"] < AGENT_THROTTLE_SECONDS:
+        return False
+    if "active_requests" in health:
+        return health["active_requests"] == 0
+    pid, port = health["pid"], router_repo.port()
+    sockets = subprocess.run(
+        ["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), f"-iTCP:{port}", "-Fn"],
+        capture_output=True,
+        text=True,
+        timeout=3,
+    )
+    names = [line for line in sockets.stdout.splitlines() if line.startswith("n")]
+    return sockets.returncode == 0 and names == [f"n127.0.0.1:{port}"]
+
+
+def _restart_listener(target: str, content: bytes) -> None:
+    if _run("launchctl", "kill", "SIGTERM", target):
+        _write_if_changed(_agent_plist_path(), content)
+    else:
+        log_failure("could not signal the Ramp Router agent for upgrade")
+
+
+def restart_when_idle(pid: int) -> None:
+    if sys.platform != "darwin":
+        return
+    target = f"gui/{os.getuid()}/{AGENT_LABEL}"
+    ramp = ramp_executable()
+    agent = agent_executable(ramp)
+    if not ramp or not agent:
+        return
+    deadline = time.monotonic() + 600
+    with (router_sync.job_lock_dir() / "router-restart.lock").open("a+b") as lock:
+        if not router_sync.try_lock(lock):
+            return
+        while time.monotonic() < deadline:
+            with _schedule_lock():
+                if not _agent_plist_path().exists():
+                    return
+                previous = _agent_plist_path().read_bytes()
+                content = render_agent_plist(agent, ramp, _listener_port())
+                if previous == content or not _listener_build_changed(
+                    previous, content
+                ):
+                    return
+                health = router_repo.health()
+                if not health or health["pid"] != pid:
+                    return
+                if _listener_idle(health):
+                    _restart_listener(target, content)
+                    return
+            time.sleep(1)
+    log_failure("Router listener still busy; deferring upgrade until the next refresh")
+
+
 def _install_agent_launchd(content: bytes) -> None:
     plist = _agent_plist_path()
     domain = f"gui/{os.getuid()}"
     target = f"{domain}/{AGENT_LABEL}"
     loaded = _run("launchctl", "print", target)
     try:
-        unchanged = plist.read_bytes() == content
+        previous = plist.read_bytes()
     except OSError:
-        unchanged = False
-    if loaded and unchanged:
+        previous = b""
+    if loaded and previous == content:
         if not _launchd_running(target):
             _run("launchctl", "kickstart", target)  # see below
         return
-    # A refresh the agent started runs in its own session and survives the
-    # reload, so the agent can be replaced at any time.
+    if loaded and _listener_build_changed(previous, content):
+        health = router_repo.health()
+        if not health:
+            _run("launchctl", "kickstart", target)
+        elif _listener_idle(health):
+            _restart_listener(target, content)
+        elif ramp := ramp_executable():
+            subprocess.Popen(
+                [str(ramp), "router", "agent", "restart-when-idle", str(health["pid"])],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        return
     _write_if_changed(plist, content)
     if loaded:
         _run("launchctl", "bootout", target)

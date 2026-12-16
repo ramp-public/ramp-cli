@@ -9,6 +9,7 @@ updates, and go away only with the last setup.
 from __future__ import annotations
 
 import json
+import os
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
@@ -326,14 +327,17 @@ def test_scheduled_sync_rerenders_the_agent_for_an_updated_binary(
     assert CliRunner().invoke(cli, ["router", "agent", "enable"]).exit_code == 0
     agent = tmp_path / "lib/ramp-cli" / schedule.AGENT_BINARY
     agent.write_text("#!/bin/sh\n# a newer build\n")
+    health = {"pid": 42, "uptime_seconds": 60, "active_requests": 0}
+    monkeypatch.setattr(router_repo, "health", lambda *_: health)
     launchd.calls.clear()
 
     result = CliRunner().invoke(cli, ["router", "sync", "--scheduled"])
     assert result.exit_code == 0, result.output
     arguments = _plist(tmp_path)["ProgramArguments"]
     assert arguments[arguments.index("--build") + 1] == schedule.agent_build(agent)
-    assert ("bootout", schedule.AGENT_LABEL) in launchd.verbs()
-    assert ("kickstart", schedule.AGENT_LABEL) in launchd.verbs()
+    target = f"gui/{os.getuid()}/{schedule.AGENT_LABEL}"
+    assert ("launchctl", "kill", "SIGTERM", target) in launchd.calls
+    assert ("bootout", schedule.AGENT_LABEL) not in launchd.verbs()
     assert "--port" in arguments
     # Nothing to check: the agent stays idle until its daily recheck.
     manifest = json.loads(schedule.manifest_path().read_text())

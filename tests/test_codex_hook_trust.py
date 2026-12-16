@@ -15,6 +15,7 @@ from click.testing import CliRunner
 
 from ramp_cli import codex_hook_trust
 from ramp_cli.commands import router as router_module
+from ramp_cli.commands import router_settings
 from ramp_cli.main import cli
 
 from .test_router import _mock_models, _simulate_windows
@@ -323,6 +324,7 @@ def _state(codex_home):
 def test_configure_trusts_router_hooks_and_unconfigure_removes_that_trust(
     tmp_path, monkeypatch
 ):
+    router_settings.set_harness_widget_enabled(True)
     codex_home = tmp_path / "codex"
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
     _mock_models(monkeypatch, [{"id": "a"}])
@@ -378,6 +380,7 @@ def test_configure_trusts_router_hooks_and_unconfigure_removes_that_trust(
 
 
 def test_windows_hooks_are_trusted_and_that_trust_removed(tmp_path, monkeypatch):
+    router_settings.set_harness_widget_enabled(True)
     _simulate_windows(monkeypatch)
     codex_home = tmp_path / "codex"
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
@@ -519,7 +522,7 @@ def test_a_model_change_keeps_trust_for_router_hooks(tmp_path, monkeypatch):
     assert CliRunner().invoke(cli, args).exit_code == 0
     config_path = codex_home / "config.toml"
     recorded = _state(codex_home)[router_module.CODEX_HOOK_TRUST_STATE_KEY]
-    assert len(recorded) == 3
+    assert len(recorded) == 2
 
     monkeypatch.setattr(
         router_module,
@@ -546,6 +549,7 @@ def test_a_model_change_keeps_trust_for_router_hooks(tmp_path, monkeypatch):
 
 @_HOOKS_ARE_POSIX_ONLY
 def test_a_skipped_cost_hook_download_keeps_its_trust(tmp_path, monkeypatch):
+    router_settings.set_harness_widget_enabled(True)
     codex_home = tmp_path / "codex"
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
     _mock_models(monkeypatch, [{"id": "a"}])

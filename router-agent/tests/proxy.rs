@@ -345,6 +345,9 @@ async fn graceful_shutdown_drains_inflight_response_and_closes_idle_keepalive() 
 
     // Wait until upstream has received the slow request, then trigger shutdown.
     started_rx.await.unwrap();
+    let health = client.request(Request::get(format!("http://127.0.0.1:{port}{HEALTH_PATH}")).body(Full::new(Bytes::new())).unwrap()).await.unwrap();
+    let body = health.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["active_requests"], 1);
     shutdown_tx.send(true).unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     // Server must still be draining while the in-flight request is active.

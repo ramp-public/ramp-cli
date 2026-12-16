@@ -2857,13 +2857,12 @@ def test_configure_and_refresh_say_when_codex_has_not_trusted_the_hooks(
     assert refreshed.exit_code == 0, refreshed.output
     assert "Codex has not trusted Ramp's hooks yet" in refreshed.output
 
-    # Trust is what Codex records under hooks.state for each handler; the
-    # Stop sync group sits after the cost hook's group in that event.
+    # Trust is what Codex records under hooks.state for each handler.
     config_path = codex_home / "config.toml"
     config_path.write_text(
         config_path.read_text() + f'\n[hooks.state."{config_path}:session_start:0:0"]\n'
         'trusted_hash = "sha256:aa"\n'
-        f'\n[hooks.state."{config_path}:stop:1:0"]\n'
+        f'\n[hooks.state."{config_path}:stop:0:0"]\n'
         'trusted_hash = "sha256:bb"\n'
     )
     assert router_module._codex_hooks_awaiting_trust(config_path) == []
@@ -4648,6 +4647,7 @@ def test_refresh_writes_back_a_model_saved_during_its_settings_request(
 def test_codex_keeps_its_dashboard_origin_without_the_cost_hook(tmp_path, monkeypatch):
     # The hook is optional (Windows, failed download), so the origin it
     # carries is also recorded in the receipt and read back from there.
+    router_settings.set_harness_widget_enabled(True)
     codex_home = tmp_path / "codex"
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
     models = SWITCHYARD_MODELS
@@ -6851,7 +6851,6 @@ def test_configure_codex_uses_utf8_with_ascii_defaults(tmp_path, monkeypatch, ex
         monkeypatch.setenv("RAMP_ROUTER_CONFIGURE_API_KEY", "router-secret")
         result = runner.invoke(cli, ["--no-input", "router", "configure", "codex"])
         assert result.exit_code == 0, result.output
-        assert "Skipping the Codex Router cost hook" in result.output
         config_text = config_path.read_text(encoding="utf-8")
         assert tomllib.loads(config_text)["model_provider"] == "ramp-router"
         if existing:
@@ -7022,6 +7021,7 @@ def _stop_sync_hook_groups(codex_home):
 
 @_HOOKS_ARE_POSIX_ONLY
 def test_configure_codex_installs_the_cost_hook(tmp_path, monkeypatch):
+    router_settings.set_harness_widget_enabled(True)
     codex_home = tmp_path / "codex"
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
     _mock_models(monkeypatch)
@@ -7051,6 +7051,7 @@ def test_configure_codex_installs_the_cost_hook(tmp_path, monkeypatch):
 def test_a_repeat_configure_keeps_one_cost_hook_beside_the_users_hooks(
     tmp_path, monkeypatch
 ):
+    router_settings.set_harness_widget_enabled(True)
     codex_home = tmp_path / "codex"
     codex_home.mkdir()
     theirs = '[[hooks.Stop]]\nhooks = [{ type = "command", command = "/home/me/notify.sh" }]\n'
@@ -7074,6 +7075,7 @@ def test_a_repeat_configure_keeps_one_cost_hook_beside_the_users_hooks(
 
 @_HOOKS_ARE_POSIX_ONLY
 def test_refresh_replaces_a_stale_installed_cost_hook(tmp_path, monkeypatch):
+    router_settings.set_harness_widget_enabled(True)
     codex_home = tmp_path / "codex"
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
     _mock_models(monkeypatch)
@@ -7095,6 +7097,7 @@ def test_refresh_replaces_a_stale_installed_cost_hook(tmp_path, monkeypatch):
 def test_a_failed_hook_download_on_refresh_keeps_the_installed_hook(
     tmp_path, monkeypatch
 ):
+    router_settings.set_harness_widget_enabled(True)
     codex_home = tmp_path / "codex"
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
     _mock_models(monkeypatch)
@@ -7121,6 +7124,7 @@ def test_a_failed_hook_download_on_refresh_keeps_the_installed_hook(
 def test_a_failed_hook_download_on_configure_defers_to_the_next_refresh(
     tmp_path, monkeypatch
 ):
+    router_settings.set_harness_widget_enabled(True)
     codex_home = tmp_path / "codex"
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
     _mock_models(monkeypatch, cost_hook=None)
@@ -7148,6 +7152,7 @@ def test_a_failed_hook_download_on_configure_defers_to_the_next_refresh(
 
 @_HOOKS_ARE_POSIX_ONLY
 def test_a_missing_python3_skips_the_cost_hook(tmp_path, monkeypatch):
+    router_settings.set_harness_widget_enabled(True)
     codex_home = tmp_path / "codex"
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
     _mock_models(monkeypatch)
@@ -7166,6 +7171,7 @@ def test_a_missing_python3_skips_the_cost_hook(tmp_path, monkeypatch):
 @_HOOKS_ARE_POSIX_ONLY
 def test_a_manual_cost_hook_registration_is_not_duplicated(tmp_path, monkeypatch):
     # The exploded spelling already answers Stop; a second group would too.
+    router_settings.set_harness_widget_enabled(True)
     codex_home = tmp_path / "codex"
     codex_home.mkdir()
     manual = (
@@ -7204,6 +7210,7 @@ _SHARED_STOP_GROUP = (
 @_HOOKS_ARE_POSIX_ONLY
 def test_a_shared_stop_group_is_preserved_verbatim(tmp_path, monkeypatch):
     # A group carrying the user's own hooks beside the cost hook is theirs.
+    router_settings.set_harness_widget_enabled(True)
     codex_home = tmp_path / "codex"
     codex_home.mkdir()
     (codex_home / "config.toml").write_text(_SHARED_STOP_GROUP)
@@ -7227,6 +7234,7 @@ def test_a_shared_stop_group_is_preserved_verbatim(tmp_path, monkeypatch):
 
 @_HOOKS_ARE_POSIX_ONLY
 def test_unconfigure_leaves_a_shared_stop_group_and_its_script(tmp_path, monkeypatch):
+    router_settings.set_harness_widget_enabled(True)
     codex_home = tmp_path / "codex"
     codex_home.mkdir()
     (codex_home / "config.toml").write_text(_SHARED_STOP_GROUP)
@@ -7249,6 +7257,7 @@ def test_unconfigure_leaves_a_shared_stop_group_and_its_script(tmp_path, monkeyp
 @_HOOKS_ARE_POSIX_ONLY
 def test_a_solo_handwritten_cost_hook_group_is_replaced_in_place(tmp_path, monkeypatch):
     # A solo cost-hook group is upgraded in place rather than duplicated.
+    router_settings.set_harness_widget_enabled(True)
     codex_home = tmp_path / "codex"
     codex_home.mkdir()
     solo = (
@@ -7284,6 +7293,7 @@ def test_a_solo_handwritten_cost_hook_group_is_replaced_in_place(tmp_path, monke
 @_HOOKS_ARE_POSIX_ONLY
 def test_a_wrapper_hook_that_resembles_the_script_is_not_claimed(tmp_path, monkeypatch):
     # The user's own script merely contains the managed name.
+    router_settings.set_harness_widget_enabled(True)
     codex_home = tmp_path / "codex"
     codex_home.mkdir()
     wrapper = (
@@ -7323,6 +7333,7 @@ def test_a_hook_passing_the_script_to_another_program_is_not_claimed(
     tmp_path, monkeypatch
 ):
     # backup-tool references the script without executing it.
+    router_settings.set_harness_widget_enabled(True)
     codex_home = tmp_path / "codex"
     codex_home.mkdir()
     reference = (
@@ -7379,6 +7390,7 @@ def test_command_runs_cost_hook_identifies_the_executable(tmp_path):
 def test_an_env_wrapped_solo_registration_is_owned(tmp_path, monkeypatch):
     # env plus assignments still executes the script, so the solo group is
     # replaced in place rather than duplicated.
+    router_settings.set_harness_widget_enabled(True)
     codex_home = tmp_path / "codex"
     codex_home.mkdir()
     solo = (
@@ -7411,6 +7423,7 @@ def test_an_env_wrapped_solo_registration_is_owned(tmp_path, monkeypatch):
 @_HOOKS_ARE_POSIX_ONLY
 def test_an_env_option_hook_is_preserved_as_the_users(tmp_path, monkeypatch):
     # env options are not parsed, so the group is conservatively unrecognized.
+    router_settings.set_harness_widget_enabled(True)
     codex_home = tmp_path / "codex"
     codex_home.mkdir()
     optioned = (
@@ -7439,6 +7452,7 @@ def test_an_env_option_hook_is_preserved_as_the_users(tmp_path, monkeypatch):
 
 def test_an_inline_hooks_table_skips_cost_hook_registration(tmp_path, monkeypatch):
     # An inline Stop array cannot take another [[hooks.Stop]] group.
+    router_settings.set_harness_widget_enabled(True)
     codex_home = tmp_path / "codex"
     codex_home.mkdir()
     inline = (
@@ -7460,6 +7474,7 @@ def test_an_inline_hooks_table_skips_cost_hook_registration(tmp_path, monkeypatc
 
 
 def test_unconfigure_removes_the_cost_hook(tmp_path, monkeypatch):
+    router_settings.set_harness_widget_enabled(True)
     codex_home = tmp_path / "codex"
     codex_home.mkdir()
     theirs = '[[hooks.Stop]]\nhooks = [{ type = "command", command = "/home/me/notify.sh" }]\n'
@@ -7564,6 +7579,7 @@ def test_unconfigure_keeps_the_version_nudge_state_while_cowork_remains(
 def test_unconfigure_keeps_a_cost_hook_a_manual_registration_still_runs(
     tmp_path, monkeypatch
 ):
+    router_settings.set_harness_widget_enabled(True)
     codex_home = tmp_path / "codex"
     codex_home.mkdir()
     manual = (
@@ -7594,6 +7610,7 @@ def test_unconfigure_keeps_a_cost_hook_a_manual_registration_still_runs(
 
 @_HOOKS_ARE_POSIX_ONLY
 def test_the_cost_hook_uses_the_overridden_router_origin(tmp_path, monkeypatch):
+    router_settings.set_harness_widget_enabled(True)
     codex_home = tmp_path / "codex"
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
     monkeypatch.setenv("RAMP_ROUTER_BASE_URL", "https://router.example/v1")
@@ -7611,6 +7628,7 @@ def test_the_cost_hook_uses_the_overridden_router_origin(tmp_path, monkeypatch):
 
 @_HOOKS_ARE_POSIX_ONLY
 def test_configure_targets_the_deployment_named_by_flags(tmp_path, monkeypatch):
+    router_settings.set_harness_widget_enabled(True)
     codex_home = tmp_path / "codex"
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
     _mock_models(monkeypatch, base_url="https://internal-api.router.com/v1")
@@ -7721,6 +7739,7 @@ def _refresh_agents():
 
 @_HOOKS_ARE_POSIX_ONLY
 def test_configure_codex_registers_the_session_sync_hook(tmp_path, monkeypatch):
+    router_settings.set_harness_widget_enabled(True)
     codex_home = tmp_path / "codex"
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
     _mock_models(monkeypatch)
@@ -12591,8 +12610,6 @@ def test_configure_and_unconfigure_accept_multiple_clients(tmp_path, monkeypatch
     expected = _without_windows_widget_skips(
         [
             "Connecting Ramp Router to your coding agents",
-            "Skipping the Claude Code Router status line: it could not be "
-            "downloaded from https://app.router.com/claude-code-statusline.",
             "Connected to: Claude Code and Codex",
             "Claude Code: 1 model added.",
             "Codex: 1 model added.",
@@ -12703,10 +12720,6 @@ def test_configure_and_unconfigure_without_client_targets_everything(
     expected = _without_windows_widget_skips(
         [
             "Connecting Ramp Router to your coding agents",
-            # _mock_models serves no status line asset, so configure says why
-            # the extra was skipped without failing anything.
-            "Skipping the Claude Code Router status line: it could not be "
-            "downloaded from https://app.router.com/claude-code-statusline.",
             "Connected to: Claude Code, Codex, OpenCode, and Pi",
             "Claude Code: 1 model added.",
             "Codex: 1 model added.",
@@ -15428,6 +15441,8 @@ def test_background_refresh_keeps_an_opencode_model_off_router(tmp_path, monkeyp
 
 
 def _configure_claude_with_status_line(tmp_path, monkeypatch):
+    router_settings.set_harness_widget_enabled(True)
+
     # _mock_models answers 404 for the status line; these tests need a real one.
     def install(_url, script_path, _skip):
         script_path.parent.mkdir(parents=True, exist_ok=True)
@@ -15522,6 +15537,7 @@ def test_unconfigure_after_disable_leaves_no_status_line(tmp_path, monkeypatch):
 
 
 def _configure_codex_for_widget(tmp_path, monkeypatch):
+    router_settings.set_harness_widget_enabled(True)
     codex_home = tmp_path / "codex"
     codex_home.mkdir()
     (codex_home / "config.toml").write_text(
@@ -15618,20 +15634,50 @@ def test_harness_widget_reports_agent_json(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     "content,expected",
     [
-        (None, True),
-        ("not json", True),
-        ("[]", True),
-        ('{"harness_widget_enabled": "false"}', True),
-        ('{"harness_widget_enabled": true}', True),
+        (None, False),
+        ("not json", False),
+        ("[]", False),
+        ('{"harness_widget_enabled": "true"}', False),
         ('{"harness_widget_enabled": false}', False),
+        ('{"harness_widget_enabled": true}', True),
     ],
 )
-def test_harness_widget_setting_only_disables_on_literal_false(content, expected):
+def test_harness_widget_setting_only_enables_on_literal_true(content, expected):
     path = router_settings.settings_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     if content is not None:
         path.write_text(content)
     assert router_settings.harness_widget_enabled() is expected
+
+
+@_HOOKS_ARE_POSIX_ONLY
+def test_harness_widget_defaults_off_and_enables_existing_setups(tmp_path, monkeypatch):
+    def install(_url, script_path, _skip):
+        script_path.parent.mkdir(parents=True, exist_ok=True)
+        script_path.write_text("#!/usr/bin/env python3\n")
+        return True
+
+    monkeypatch.setattr(router_module, "_install_cost_script", install)
+    claude_settings = _configure_claude_for_subagents(
+        monkeypatch, tmp_path, [{"id": "gpt-5.4"}]
+    )
+    codex_home = tmp_path / "codex"
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    _mock_models(monkeypatch)
+    configured = CliRunner().invoke(
+        cli, ["--human", "router", "configure", "codex", "--api-key", "router-secret"]
+    )
+    assert configured.exit_code == 0, configured.output
+
+    assert router_settings.harness_widget_enabled() is False
+    assert "statusLine" not in json.loads(claude_settings.read_text())
+    assert _cost_hook_commands(codex_home) == []
+
+    _harness_widget("enable")
+
+    assert router_settings.harness_widget_enabled() is True
+    assert json.loads(claude_settings.read_text())["statusLine"]["type"] == "command"
+    assert len(_cost_hook_commands(codex_home)) == 1
 
 
 def test_harness_widget_write_keeps_other_settings():
@@ -15744,6 +15790,7 @@ def test_windows_runs_the_codex_cost_hook_through_ramp(tmp_path, monkeypatch):
 def test_windows_skips_a_cost_script_it_cannot_write_a_command_for(
     tmp_path, monkeypatch
 ):
+    router_settings.set_harness_widget_enabled(True)
     _simulate_windows(monkeypatch)
     monkeypatch.setattr(cost_script, "windows_executable", lambda: None)
     codex_home = tmp_path / "codex"

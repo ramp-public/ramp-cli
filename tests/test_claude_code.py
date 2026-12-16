@@ -10,6 +10,7 @@ from click.testing import CliRunner
 
 import ramp_cli.commands.claude_code as claude_code
 import ramp_cli.commands.router as router_module
+import ramp_cli.commands.router_settings as router_settings
 from ramp_cli import __version__
 from ramp_cli.main import cli
 from tests.platform_support import assert_mode
@@ -2092,6 +2093,7 @@ def _mock_router_endpoints(monkeypatch, script=_STATUSLINE_SCRIPT):
 
 @_STATUS_LINE_IS_POSIX_ONLY
 def test_configure_installs_the_status_line(monkeypatch, tmp_path):
+    router_settings.set_harness_widget_enabled(True)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     urls = _mock_router_endpoints(monkeypatch)
 
@@ -2117,6 +2119,7 @@ def test_configure_installs_the_status_line(monkeypatch, tmp_path):
 
 
 def test_a_status_line_the_user_configured_is_left_alone(monkeypatch, tmp_path):
+    router_settings.set_harness_widget_enabled(True)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     _mock_router_endpoints(monkeypatch)
     theirs = {"type": "command", "command": "/home/me/my-statusline.sh"}
@@ -2134,6 +2137,7 @@ def test_a_status_line_the_user_configured_is_left_alone(monkeypatch, tmp_path):
 
 @_STATUS_LINE_IS_POSIX_ONLY
 def test_a_repeat_configure_refreshes_the_status_line(monkeypatch, tmp_path):
+    router_settings.set_harness_widget_enabled(True)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     runner = CliRunner()
     _mock_router_endpoints(monkeypatch)
@@ -2158,6 +2162,7 @@ def test_a_repeat_configure_refreshes_the_status_line(monkeypatch, tmp_path):
 
 
 def test_a_failed_status_line_download_does_not_fail_configure(monkeypatch, tmp_path):
+    router_settings.set_harness_widget_enabled(True)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     _mock_router_endpoints(monkeypatch, script=None)
 
@@ -2175,6 +2180,7 @@ def test_a_failed_status_line_download_does_not_fail_configure(monkeypatch, tmp_
 
 
 def test_a_block_page_is_not_installed_as_the_status_line(monkeypatch, tmp_path):
+    router_settings.set_harness_widget_enabled(True)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     _mock_router_endpoints(monkeypatch, script="<html>blocked</html>")
 
@@ -2189,6 +2195,7 @@ def test_a_block_page_is_not_installed_as_the_status_line(monkeypatch, tmp_path)
 
 @_STATUS_LINE_IS_POSIX_ONLY
 def test_a_missing_python3_skips_the_status_line(monkeypatch, tmp_path):
+    router_settings.set_harness_widget_enabled(True)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     _mock_router_endpoints(monkeypatch)
     monkeypatch.setattr(router_module.shutil, "which", lambda name: None)
@@ -2203,6 +2210,7 @@ def test_a_missing_python3_skips_the_status_line(monkeypatch, tmp_path):
 
 
 def test_unconfigure_removes_the_status_line(monkeypatch, tmp_path):
+    router_settings.set_harness_widget_enabled(True)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     _mock_router_endpoints(monkeypatch)
     runner = CliRunner()
@@ -2221,6 +2229,7 @@ def test_unconfigure_removes_the_status_line(monkeypatch, tmp_path):
 
 
 def test_windows_runs_the_status_line_through_ramp(monkeypatch, tmp_path):
+    router_settings.set_harness_widget_enabled(True)
     _simulate_windows(monkeypatch)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     _mock_router_endpoints(monkeypatch)
@@ -2309,6 +2318,7 @@ def test_a_reconfigure_over_legacy_state_keeps_values_set_since(monkeypatch, tmp
     # A pre-status-line state file has no snapshot for the newly owned keys.
     # A repeat configure must adopt fresh snapshots for them, or unconfigure
     # restores their presumed absence and deletes what the user set since.
+    router_settings.set_harness_widget_enabled(True)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     _mock_router_endpoints(monkeypatch)
     settings_path = tmp_path / "settings.json"
@@ -2399,6 +2409,7 @@ def test_a_user_status_line_never_becomes_router_state(monkeypatch, tmp_path):
     # A user with their own status line configures Router, then changes their
     # status line, then reconfigures. The slot was never Router's, so neither
     # configure may record it, and unconfigure must leave the newest choice.
+    router_settings.set_harness_widget_enabled(True)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     _mock_router_endpoints(monkeypatch)
     settings_path = tmp_path / "settings.json"
@@ -2437,6 +2448,7 @@ def test_a_slot_taken_since_the_first_configure_is_freed_again(monkeypatch, tmp_
     # First configure could not install the status line; the user still has
     # none when a repeat configure succeeds and takes the empty slot. The
     # merged state must adopt that fresh snapshot so unconfigure frees it.
+    router_settings.set_harness_widget_enabled(True)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     runner = CliRunner()
     _mock_router_endpoints(monkeypatch, script=None)

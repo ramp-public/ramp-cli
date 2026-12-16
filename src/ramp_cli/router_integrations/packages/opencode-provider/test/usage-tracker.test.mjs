@@ -1,8 +1,8 @@
 import assert from "node:assert/strict"
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { describe, it, mock } from "node:test"
+import { afterEach, describe, it, mock } from "node:test"
 
 import { harnessWidgetEnabled } from "../src/harness-widget.ts"
 import { createUsageTracker } from "../src/usage-tracker.ts"
@@ -17,7 +17,7 @@ const usage = (requestCount = 1) => ({
   switchyardEnabled: false,
 })
 
-function harness({ routerSession = () => true, syncSession, responses = [usage()], widgetEnabled } = {}) {
+function harness({ routerSession = () => true, syncSession, responses = [usage()], widgetEnabled = () => true } = {}) {
   const pending = new Map()
   const delays = []
   let clock = 10_000
@@ -63,22 +63,38 @@ function harness({ routerSession = () => true, syncSession, responses = [usage()
 }
 
 describe("OpenCode harness widget setting", () => {
+  const directory = join(process.env.HOME, ".config", "ramp")
   const write = (content) => {
-    const directory = join(process.env.HOME, ".config", "ramp")
     mkdirSync(directory, { recursive: true })
     writeFileSync(join(directory, "router-settings.json"), content)
   }
 
-  it("disables only on a literal false", () => {
-    assert.equal(harnessWidgetEnabled(), true)
-    for (const content of ["not json", "null", "[]", '{"harness_widget_enabled":"false"}']) {
-      write(content)
-      assert.equal(harnessWidgetEnabled(), true, content)
-    }
-    write('{"harness_widget_enabled":false}')
+  afterEach(() => {
+    rmSync(directory, { recursive: true, force: true })
+  })
+
+  it("enables only on a literal true", () => {
     assert.equal(harnessWidgetEnabled(), false)
+    for (const content of [
+      "not json",
+      "null",
+      "[]",
+      '{"harness_widget_enabled":"true"}',
+      '{"harness_widget_enabled":false}',
+    ]) {
+      write(content)
+      assert.equal(harnessWidgetEnabled(), false, content)
+    }
     write('{"harness_widget_enabled":true}')
     assert.equal(harnessWidgetEnabled(), true)
+  })
+
+  it("stays hidden and skips fetching by default", async () => {
+    const { tracker, fetchUsage } = harness({ widgetEnabled: null })
+    assert.equal(tracker.widgetShown(), false)
+    assert.equal(await tracker.refresh("session", true), "non-router")
+    assert.equal(fetchUsage.mock.callCount(), 0)
+    assert.equal(tracker.view("session"), undefined)
   })
 
   it("clears a shown session and stops fetching once disabled", async () => {

@@ -4029,6 +4029,12 @@ def router_agent_disable(ctx: click.Context) -> None:
         click.echo("Restart open coding-agent sessions to pick up the direct endpoint.")
 
 
+@router_agent.command("restart-when-idle", hidden=True)
+@click.argument("pid", type=int)
+def router_agent_restart_when_idle(pid: int) -> None:
+    router_schedule.restart_when_idle(pid)
+
+
 @router_agent.command(
     "status", help="Show refresh, repository tagging, and actual service state."
 )

@@ -52,11 +52,11 @@ calls; it is absent when Router or an older cache has none.
 Requests that summarize a compaction also carry
 `X-Gateway-Request-Class: compaction`; no other value is sent.
 
-Router sessions also show a native widget above Pi's editor after settled
+Router sessions can also show a native widget above Pi's editor after settled
 turns. It reports Switchyard routing, Router's last routed model and provider,
 and Ramp session cost against the Claude Opus reference cost. The built-in Pi
-footer and local cost display remain unchanged. `ramp router harness-widget
-disable` hides it.
+footer and local cost display remain unchanged. It is off by default; `ramp
+router harness-widget enable` shows it.
 
 The recommended installer is:
 

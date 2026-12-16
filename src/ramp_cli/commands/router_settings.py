@@ -30,8 +30,8 @@ def _read() -> dict:
 
 
 def harness_widget_enabled() -> bool:
-    """Only a literal false disables, so a damaged file fails open."""
-    return _read().get(HARNESS_WIDGET_KEY) is not False
+    """Only a literal true enables, so a missing or damaged file stays off."""
+    return _read().get(HARNESS_WIDGET_KEY) is True
 
 
 def set_harness_widget_enabled(enabled: bool) -> None:

@@ -39,15 +39,15 @@ export type SessionUsage = {
   switchyardEnabled: boolean
 }
 
-/** Reads ramp-cli's router_settings.py file: only a literal false disables. */
+/** Reads ramp-cli's router_settings.py file: only a literal true enables. */
 export function harnessWidgetEnabled(): boolean {
   try {
     const settings: unknown = JSON.parse(
       readFileSync(join(homedir(), ".config", "ramp", "router-settings.json"), "utf8"),
     )
-    return (settings as { harness_widget_enabled?: unknown } | null)?.harness_widget_enabled !== false
+    return (settings as { harness_widget_enabled?: unknown } | null)?.harness_widget_enabled === true
   } catch {
-    return true
+    return false
   }
 }
 

@@ -181,6 +181,9 @@ describe("registerUsageWidget", () => {
   }
 
   function fixture(fetcher, options = {}) {
+    if (options.enableWidget !== false) {
+      writeSettings('{"harness_widget_enabled":true}')
+    }
     const timer = controlledTimer()
     const handlers = new Map()
     const setWidget = mock.fn()
@@ -248,14 +251,37 @@ describe("registerUsageWidget", () => {
     assert.equal(fetcher.mock.callCount(), 2)
   })
 
-  it("disables only on a literal false", () => {
-    assert.equal(harnessWidgetEnabled(), true)
-    for (const content of ["not json", "null", "[]", '{"harness_widget_enabled":"false"}']) {
-      writeSettings(content)
-      assert.equal(harnessWidgetEnabled(), true, content)
-    }
-    writeSettings('{"harness_widget_enabled":false}')
+  it("enables only on a literal true", () => {
     assert.equal(harnessWidgetEnabled(), false)
+    for (const content of [
+      "not json",
+      "null",
+      "[]",
+      '{"harness_widget_enabled":"true"}',
+      '{"harness_widget_enabled":false}',
+    ]) {
+      writeSettings(content)
+      assert.equal(harnessWidgetEnabled(), false, content)
+    }
+    writeSettings('{"harness_widget_enabled":true}')
+    assert.equal(harnessWidgetEnabled(), true)
+  })
+
+  it("skips fetching and stays hidden by default", async () => {
+    const fetcher = mock.fn(async () => response())
+    const { context, handlers, setWidget, timer } = fixture(fetcher, {
+      enableWidget: false,
+    })
+    emit(handlers, "session_start", context, { reason: "resume" })
+    emit(handlers, "agent_settled", context)
+    await flush()
+
+    assert.equal(fetcher.mock.callCount(), 0)
+    assert.equal(timer.active.size, 0)
+    assert.deepEqual(setWidget.mock.calls.at(-1).arguments, [
+      "ramp-router-usage",
+      undefined,
+    ])
   })
 
   it("clears the widget without a placeholder or fetch once disabled", async () => {

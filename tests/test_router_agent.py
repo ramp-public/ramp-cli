@@ -603,6 +603,34 @@ def test_manifest_legacy_cooldown_respects_retry_backoff(
     assert manifest["unsupported_due_at"] == now + max(cooldown_offset, retry_delay)
 
 
+def test_listener_upgrade_waits_for_throttle_and_stream(monkeypatch, tmp_path, launchd):
+    _tagging(True)
+    _REAL_INSTALL()
+    agent = schedule.agent_executable()
+    agent.write_text("new build")
+    launchd.calls.clear()
+    health = {"pid": 42, "uptime_seconds": 1, "active_requests": 0}
+    monkeypatch.setattr(router_repo, "health", lambda: health)
+    spawned = []
+    monkeypatch.setattr(subprocess, "Popen", lambda args, **kw: spawned.append(args))
+    _REAL_INSTALL()
+    assert spawned[0][1:] == ["router", "agent", "restart-when-idle", "42"]
+    assert ("kill", schedule.AGENT_LABEL) not in launchd.verbs()
+    health.update(uptime_seconds=6, active_requests=1)
+
+    def finish_stream(_seconds):
+        assert health["active_requests"] == 1
+        assert ("kill", schedule.AGENT_LABEL) not in launchd.verbs()
+        health.update(active_requests=0)
+
+    monkeypatch.setattr(schedule.time, "sleep", finish_stream)
+    schedule.restart_when_idle(42)
+    assert health["active_requests"] == 0
+    assert launchd.verbs().count(("kill", schedule.AGENT_LABEL)) == 1
+    assert ("bootout", schedule.AGENT_LABEL) not in launchd.verbs()
+    assert schedule.agent_build(agent) in _plist(tmp_path)["ProgramArguments"]
+
+
 def test_an_updated_binary_reloads_the_agent(monkeypatch, tmp_path, launchd):
     monkeypatch.setattr(schedule, "_launchd_disabled", lambda _label: False)
     _REAL_INSTALL()

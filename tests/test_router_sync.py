@@ -81,6 +81,7 @@ def test_hook_mode_is_silent_on_every_quiet_path(monkeypatch, scenario):
         _cache_update()
         monkeypatch.setattr("ramp_cli.version_check.__version__", "99.0.0")
     elif scenario == "missing_client":
+        router_settings.set_harness_widget_enabled(True)
         _cache_update()
         args = ["--hook"]
         expected_spawns = 1
@@ -106,6 +107,7 @@ def test_hook_mode_is_silent_on_every_quiet_path(monkeypatch, scenario):
 def test_hook_mode_emits_nothing_for_claude_even_while_pending(monkeypatch):
     # Claude's only notice surface is the statusline, which reads the
     # pending-update file; the hook stays silent on every channel.
+    router_settings.set_harness_widget_enabled(True)
     _cache_update()
     spawned = _record_spawns(monkeypatch)
 
@@ -539,6 +541,7 @@ def test_hook_invocation_never_starts_the_passive_update_check(monkeypatch):
 def test_two_back_to_back_session_starts_both_emit_the_notice(monkeypatch):
     # The user-visible regression: the refresh cooldown must never suppress
     # the warning. Refresh cadence and notice cadence are independent.
+    router_settings.set_harness_widget_enabled(True)
     _cache_update()
     spawned = _record_spawns(monkeypatch)
 
@@ -555,6 +558,7 @@ def test_two_back_to_back_session_starts_both_emit_the_notice(monkeypatch):
 
 
 def test_opencode_hook_emits_its_tui_notice_contract(monkeypatch):
+    router_settings.set_harness_widget_enabled(True)
     _write_cooldown()
     _cache_update()
     _record_spawns(monkeypatch)
@@ -570,11 +574,15 @@ def test_opencode_hook_emits_its_tui_notice_contract(monkeypatch):
 
 
 @pytest.mark.parametrize("client", ["opencode", "codex"])
-def test_a_disabled_harness_widget_hides_the_update_notice(monkeypatch, client):
+@pytest.mark.parametrize("explicit_false", [False, True])
+def test_a_disabled_harness_widget_hides_the_update_notice(
+    monkeypatch, client, explicit_false
+):
     _write_cooldown()
     _cache_update()
     _record_spawns(monkeypatch)
-    router_settings.set_harness_widget_enabled(False)
+    if explicit_false:
+        router_settings.set_harness_widget_enabled(False)
 
     result = _sync("--hook", "--client", client)
 
@@ -583,6 +591,7 @@ def test_a_disabled_harness_widget_hides_the_update_notice(monkeypatch, client):
 
 
 def test_the_codex_notice_names_a_newer_server_recommended_version(monkeypatch):
+    router_settings.set_harness_widget_enabled(True)
     _write_cooldown()
     _cache_update("99.0.0")
     (config_dir() / "server-recommended-version").write_text("100.0.0\n")
@@ -610,6 +619,7 @@ def test_every_invocation_records_the_installed_version(monkeypatch):
 
 @pytest.mark.posix_only(reason="holds the sync lock with fcntl")
 def test_a_lock_losing_invocation_still_emits_the_notice(monkeypatch):
+    router_settings.set_harness_widget_enabled(True)
     _write_cooldown(age_seconds=sync_module.SYNC_COOLDOWN_SECONDS + 1)
     _cache_update()
     spawned = _record_spawns(monkeypatch)

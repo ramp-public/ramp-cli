@@ -360,6 +360,7 @@ pub struct Server {
     /// RRH_VERIFY_INCREMENTAL: also attribute every incremental request in full and report differences.
     pub verify_incremental: bool,
     pub started_at: SystemTime,
+    active_requests: Arc<()>,
     /// Test hook (RRH_TEST_UPSTREAM): allowed hosts are sent here instead.
     pub upstream_override: Option<String>,
     /// Background sync, told about agent activity so a new session gets fresh setups soon.
@@ -401,6 +402,7 @@ impl Server {
             conversations: attr::ConvCache::default(),
             verify_incremental: std::env::var("RRH_VERIFY_INCREMENTAL").is_ok_and(|v| v == "1"),
             started_at: SystemTime::now(),
+            active_requests: Arc::new(()),
             upstream_override: std::env::var("RRH_TEST_UPSTREAM").ok().filter(|s| !s.is_empty()),
             scheduler,
             compression_value_warned: AtomicBool::new(false),
@@ -594,6 +596,7 @@ pub fn attribute_body(body: &[u8], ctx: &mut dyn attr::Ctx, conversations: Optio
 
 struct LogCtx {
     server: Arc<Server>,
+    _active_request: Arc<()>,
     started: Instant,
     method: String,
     path: String,
@@ -767,6 +770,7 @@ fn health(server: &Server, headers: &HeaderMap) -> Response<Body2> {
     })();
     let body = json!({
         "ok": true, "service": SERVICE_NAME, "version": server.version, "pid": std::process::id(), "uptime_seconds": up,
+        "active_requests": Arc::strong_count(&server.active_requests) - 1,
         "requests_seen": server.logger.requests_seen.load(Ordering::Relaxed), "implementation": "rust", "tls_trust": crate::tls::trust_source(), "sync": server.scheduler.is_some(),
         "attribution_sources": server.logger.attribution_sources.lock().unwrap().clone(),
         "harnesses": server.logger.harnesses.lock().unwrap().clone(),
@@ -816,6 +820,7 @@ pub async fn handle(server: Arc<Server>, conn: Arc<Conn>, req: Request<Incoming>
     // request. An intercepted local token is not usable by another OS user.
     let token = req.headers().get("authorization").and_then(|h| h.to_str().ok())
         .and_then(|h| h.strip_prefix("Bearer ")).unwrap_or("").to_owned();
+    let active_request = server.active_requests.clone();
     let auth_server = server.clone();
     let peer_port = conn.peer.port();
     let authorization = tokio::task::spawn_blocking(move || {
@@ -841,6 +846,7 @@ pub async fn handle(server: Arc<Server>, conn: Arc<Conn>, req: Request<Incoming>
 
     let mut log_ctx = LogCtx {
         server: server.clone(),
+        _active_request: active_request,
         started,
         method: method.as_str().to_string(),
         path: up_path_only.clone(),
