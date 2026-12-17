@@ -7,6 +7,7 @@ the same local configuration library as Claude's own third-party inference UI.
 
 from __future__ import annotations
 
+import base64
 import csv
 import ctypes
 import glob
@@ -17,6 +18,7 @@ import ntpath
 import os
 import plistlib
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -87,6 +89,11 @@ _DESKTOP_CONFIG_FILE = "claude_desktop_config.json"
 _LOCAL_AGENT_SESSIONS_DIR = "local-agent-mode-sessions"
 _ACCOUNT_SETTINGS_FILE = "cowork_account_settings.json"
 _CODE_SESSIONS_DIR = "claude-code-sessions"
+_SKILLS_PLUGIN_DIR = "skills-plugin"
+_SKILLS_MANIFEST_FILE = "manifest.json"
+_SKILL_MD_FILE = "SKILL.md"
+_ANT_DID_FILE = "ant-did"
+_DEFAULT_THIRD_PARTY_ORG = "00000000-0000-4000-8000-000000000001"
 _MODEL_SELECTOR_KEY = "__model_selector_state"
 # The selector surfaces Desktop keeps a model for in Router (3P) mode.
 _MODEL_SURFACES = ("cowork", "code")
@@ -318,7 +325,7 @@ def _read_object(path: Path, label: str) -> tuple[dict, bool]:
     return value, True
 
 
-def _write_private_json(path: Path, value: dict) -> None:
+def _write_private_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
@@ -327,8 +334,7 @@ def _write_private_json(path: Path, value: dict) -> None:
             # before the key is written (a rename keeps it).
             router_winsec.secure(Path(temporary))
         with os.fdopen(fd, "w", encoding="utf-8") as output:
-            json.dump(value, output, indent=2)
-            output.write("\n")
+            output.write(text)
             output.flush()
             os.fsync(output.fileno())
         os.chmod(temporary, 0o600)
@@ -339,6 +345,10 @@ def _write_private_json(path: Path, value: dict) -> None:
         except OSError:
             pass
         raise
+
+
+def _write_private_json(path: Path, value: dict) -> None:
+    _write_private_text(path, json.dumps(value, indent=2) + "\n")
 
 
 def _snapshot_key(value: dict, key: str) -> dict:
@@ -558,6 +568,11 @@ def _profile(api_key: str, router_base_url: str) -> dict:
             RAMP_CLI_VERSION_HEADER: __version__,
         },
         "modelDiscoveryEnabled": True,
+        "claudeAiImport": {
+            "enabled": True,
+            "bannerBehavior": "show",
+            "automatic3pImport": True,
+        },
     }
 
 
@@ -574,17 +589,25 @@ def _merge_profile(existing: dict, written: dict) -> dict:
             **headers,
             **written["inferenceCustomHeaders"],
         }
+    claude_ai_import = existing.get("claudeAiImport")
+    written_import = written.get("claudeAiImport")
+    if isinstance(claude_ai_import, dict) and isinstance(written_import, dict):
+        merged["claudeAiImport"] = {
+            **claude_ai_import,
+            **written_import,
+        }
     return merged
 
 
 def _cli_settings(profile: dict) -> dict:
-    """The profile with the CLI's headers and model discovery restored."""
+    """The profile with the CLI's headers, model discovery, and import settings restored."""
     current = _profile("placeholder", "https://router.invalid/v1")
     return _merge_profile(
         profile,
         {
             "inferenceCustomHeaders": current["inferenceCustomHeaders"],
             "modelDiscoveryEnabled": current["modelDiscoveryEnabled"],
+            "claudeAiImport": current["claudeAiImport"],
         },
     )
 
@@ -1279,6 +1302,35 @@ def _code_session_account(data_root: Path) -> str | None:
     return None if account.startswith(".") else account
 
 
+def _read_ant_did(data_root: Path) -> str | None:
+    """Read Desktop's 3P storageAccountUuid from ``ant-did`` (base64 UUID)."""
+    try:
+        raw = (data_root / _ANT_DID_FILE).read_text(encoding="utf-8").strip()
+        if not raw:
+            return None
+        decoded = base64.b64decode(raw, validate=True).decode("utf-8").strip()
+        return str(uuid.UUID(decoded))
+    except (OSError, UnicodeError, ValueError):
+        return None
+
+
+def _ensure_ant_did(data_root: Path) -> str | None:
+    """Return the 3P ``ant-did`` UUID, creating ``ant-did`` if absent."""
+    existing = _read_ant_did(data_root)
+    if existing is not None:
+        return existing
+    path = data_root / _ANT_DID_FILE
+    if path.exists():
+        return None
+    account = str(uuid.uuid4())
+    encoded = base64.b64encode(account.encode("utf-8")).decode("ascii")
+    try:
+        _write_private_text(path, encoded)
+    except OSError:
+        return None
+    return account
+
+
 def _code_session_index(data_root: Path) -> dict[str, dict[str, tuple[Path, dict]]]:
     """Each account's Code session entries by transcript id, read once."""
     index: dict[str, dict[str, tuple[Path, dict]]] = {}
@@ -1308,6 +1360,7 @@ def _mirror_code_sessions(
     account: str,
     *,
     add_only: bool,
+    default_org: str | None = None,
 ) -> int:
     """Copy entries the target lacks or has stale into its most active org.
 
@@ -1321,9 +1374,11 @@ def _mirror_code_sessions(
     sessions = target_root / _CODE_SESSIONS_DIR / glob.escape(account)
     scopes = [p for p in sessions.glob("*") if p.is_dir()]
     if not scopes:
-        # Desktop hasn't signed in to that mode yet; a later pass retries.
-        return 0
-    if target:
+        if default_org is None:
+            # Desktop hasn't signed in to that mode yet; a later pass retries.
+            return 0
+        scope = sessions / default_org
+    elif target:
         newest = max(target.values(), key=lambda item: _code_session_activity(item[1]))
         scope = newest[0].parent
     else:
@@ -1380,13 +1435,13 @@ def _sync_code_sessions(state: dict | None) -> int:
     try:
         first, third = _first_party_root(), _third_party_root()
         first_account = _code_session_account(first)
-        third_account = _code_session_account(third)
+        third_account = _code_session_account(third) or _read_ant_did(third)
         if first_account is None:
             return 0
         setup = (state or {}).get("first_party_account")
         add_only = _claude_is_running()
         firsts, thirds = _code_session_index(first), _code_session_index(third)
-        routers = thirds.get(third_account, {})
+        routers = thirds.get(third_account, {}) if third_account else {}
         recorded = _session_owners()
         owners = recorded or {}
         new = {key: setup for key in routers if key not in owners} if setup else {}
@@ -1410,8 +1465,16 @@ def _sync_code_sessions(state: dict | None) -> int:
             except OSError:
                 return 0
         if third_account is None:
-            # Ownership is recorded; mirroring waits for Desktop to sign in.
-            return 0
+            if (
+                setup == first_account
+                and firsts.get(first_account)
+                and not thirds
+                and not add_only
+            ):
+                third_account = _ensure_ant_did(third)
+            if third_account is None:
+                # Ownership is recorded; mirroring waits for Desktop to sign in.
+                return 0
         copied = _mirror_code_sessions(
             {k: v for k, v in routers.items() if owners.get(k) == first_account},
             first,
@@ -1426,6 +1489,7 @@ def _sync_code_sessions(state: dict | None) -> int:
                 thirds,
                 third_account,
                 add_only=add_only,
+                default_org=_DEFAULT_THIRD_PARTY_ORG,
             )
         return copied
     except OSError:
@@ -1438,6 +1502,232 @@ def sync_code_sessions() -> int:
         return 0
     with transaction_lock():
         return _sync_code_sessions(_read_state())
+
+
+def _safe_skill_name(name: object) -> str | None:
+    if not isinstance(name, str) or not name or name in (".", ".."):
+        return None
+    if name.startswith(".") or any(ch in name for ch in ("/", "\\", "\x00")):
+        return None
+    return name if Path(name).name == name else None
+
+
+def _is_custom_skill(entry: object) -> bool:
+    if not isinstance(entry, dict) or _safe_skill_name(entry.get("name")) is None:
+        return False
+    if entry.get("syncManaged") is False:
+        return True
+    creator = entry.get("creatorType")
+    source = entry.get("source")
+    skill_id = entry.get("skillId")
+    if creator == "anthropic" or source in ("anthropic", "anthropic-example"):
+        return False
+    if isinstance(skill_id, str) and skill_id.startswith("bundled:"):
+        return False
+    return True
+
+
+def _skill_updated_key(entry: dict) -> str:
+    value = entry.get("updatedAt")
+    return value if isinstance(value, str) else ""
+
+
+def _first_party_custom_skills(
+    first_root: Path, account: str
+) -> dict[str, tuple[Path, dict]]:
+    """Return non-Anthropic local Desktop skills for ``account``, keyed case-insensitively."""
+    found: dict[str, tuple[Path, dict]] = {}
+    skills_root = first_root / _LOCAL_AGENT_SESSIONS_DIR / _SKILLS_PLUGIN_DIR
+    for manifest_path in skills_root.glob(
+        f"*/{glob.escape(account)}/{_SKILLS_MANIFEST_FILE}"
+    ):
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            continue
+        if not isinstance(manifest, dict) or not isinstance(
+            manifest.get("skills"), list
+        ):
+            continue
+        skills_dir = manifest_path.parent / "skills"
+        for entry in manifest["skills"]:
+            if not _is_custom_skill(entry):
+                continue
+            name = entry["name"]
+            skill_dir = skills_dir / name
+            skill_md = skill_dir / _SKILL_MD_FILE
+            if (
+                skill_dir.is_symlink()
+                or not skill_dir.is_dir()
+                or skill_md.is_symlink()
+                or not skill_md.is_file()
+            ):
+                continue
+            key = name.lower()
+            current = found.get(key)
+            if current is None or _skill_updated_key(entry) > _skill_updated_key(
+                current[1]
+            ):
+                found[key] = (skill_dir, entry)
+    return found
+
+
+def _copy_skill_tree(source_dir: Path, target_dir: Path) -> bool:
+    """Copy a skill directory atomically, skipping symlinks."""
+    target_dir.parent.mkdir(parents=True, exist_ok=True)
+    temporary = Path(
+        tempfile.mkdtemp(prefix=f".{target_dir.name}.", dir=target_dir.parent)
+    )
+    try:
+        for root_str, dirnames, filenames in os.walk(source_dir, followlinks=False):
+            root_path = Path(root_str)
+            rel = root_path.relative_to(source_dir)
+            dest_dir = temporary / rel
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dirnames[:] = [d for d in dirnames if not (root_path / d).is_symlink()]
+            for filename in filenames:
+                src_file = root_path / filename
+                if src_file.is_symlink() or not src_file.is_file():
+                    continue
+                dst_file = dest_dir / filename
+                shutil.copyfile(src_file, dst_file)
+                if _is_windows():
+                    router_winsec.secure(dst_file)
+                else:
+                    mode = 0o700 if (src_file.stat().st_mode & 0o100) else 0o600
+                    os.chmod(dst_file, mode)
+        if not _is_windows():
+            os.chmod(temporary, 0o700)
+        os.replace(temporary, target_dir)
+        return True
+    except OSError:
+        shutil.rmtree(temporary, ignore_errors=True)
+        return False
+
+
+def _mirrored_skill_entry(entry: dict, name: str) -> dict:
+    """Build a 3P local-skill manifest entry that Desktop preserves across syncs."""
+    description = entry.get("description")
+    updated_at = entry.get("updatedAt")
+    enabled = entry.get("enabled")
+    mirrored = {
+        "skillId": name,
+        "name": name,
+        "description": description if isinstance(description, str) else "",
+        "creatorType": "user",
+        "syncManaged": False,
+        "updatedAt": (
+            updated_at
+            if isinstance(updated_at, str) and updated_at
+            else time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+        ),
+        "enabled": enabled if isinstance(enabled, bool) else True,
+    }
+    display_name = entry.get("displayName")
+    if isinstance(display_name, str) and display_name and display_name != name:
+        mirrored["displayName"] = display_name
+    return mirrored
+
+
+def _sync_custom_skills(state: dict | None) -> int:
+    """Mirror custom 1P Desktop skills into 3P as local (syncManaged=False) skills.
+
+    Claude Desktop keeps built-in and user skills under each deployment mode's
+    ``local-agent-mode-sessions/skills-plugin/<org>/<account>`` directory and
+    reconciles remote/bundled skills on startup, preserving entries marked
+    ``syncManaged: false``. Mirroring the active 1P account's custom skills on
+    setup/refresh keeps them available in Router mode without overwriting any
+    existing 3P skill. Only runs while Desktop is stopped so its periodic
+    skills sync cannot race manifest writes. Best effort: never blocks setup.
+    """
+    try:
+        if _claude_is_running():
+            return 0
+        first, third = _first_party_root(), _third_party_root()
+        first_account = _code_session_account(first)
+        setup = (state or {}).get("first_party_account")
+        if first_account is None or setup != first_account:
+            return 0
+        custom = _first_party_custom_skills(first, first_account)
+        if not custom:
+            return 0
+        third_account = _code_session_account(third) or _read_ant_did(third)
+        skills_root = third / _LOCAL_AGENT_SESSIONS_DIR / _SKILLS_PLUGIN_DIR
+        if third_account is None:
+            has_third_skills = any(skills_root.glob(f"*/*/{_SKILLS_MANIFEST_FILE}"))
+            if not has_third_skills and not _code_session_index(third):
+                third_account = _ensure_ant_did(third)
+            if third_account is None:
+                return 0
+        candidates = [
+            p for p in skills_root.glob(f"*/{glob.escape(third_account)}") if p.is_dir()
+        ]
+        if candidates:
+            with_manifest = [
+                p for p in candidates if (p / _SKILLS_MANIFEST_FILE).is_file()
+            ]
+            pool = with_manifest or candidates
+            target_root = max(pool, key=lambda p: p.stat().st_mtime)
+        else:
+            target_root = skills_root / _DEFAULT_THIRD_PARTY_ORG / third_account
+        manifest_path = target_root / _SKILLS_MANIFEST_FILE
+        if manifest_path.exists():
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, ValueError):
+                return 0
+            if not isinstance(manifest, dict) or not isinstance(
+                manifest.get("skills"), list
+            ):
+                return 0
+        else:
+            manifest = {"lastUpdated": int(time.time() * 1000), "skills": []}
+
+        existing_keys = {
+            entry["name"].lower()
+            for entry in manifest["skills"]
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+        }
+        target_skills_dir = target_root / "skills"
+        if target_skills_dir.is_dir():
+            for existing_path in target_skills_dir.iterdir():
+                existing_keys.add(existing_path.name.lower())
+
+        copied_dirs: list[Path] = []
+        for key, (source_dir, entry) in custom.items():
+            if key in existing_keys:
+                continue
+            name = entry["name"]
+            destination = target_skills_dir / name
+            if not _copy_skill_tree(source_dir, destination):
+                continue
+            manifest["skills"].append(_mirrored_skill_entry(entry, name))
+            existing_keys.add(key)
+            copied_dirs.append(destination)
+
+        if copied_dirs:
+            if _claude_is_running():
+                for created_dir in copied_dirs:
+                    shutil.rmtree(created_dir, ignore_errors=True)
+                return 0
+            manifest["lastUpdated"] = int(time.time() * 1000)
+            try:
+                _write_private_json(manifest_path, manifest)
+            except OSError:
+                for created_dir in copied_dirs:
+                    shutil.rmtree(created_dir, ignore_errors=True)
+                return 0
+        return len(copied_dirs)
+    except OSError:
+        return 0
+
+
+def sync_custom_skills() -> int:
+    """Mirror custom 1P Desktop skills into 3P while Desktop is stopped."""
+    if not _host_supported():
+        return 0
+    with transaction_lock():
+        return _sync_custom_skills(_read_state())
 
 
 def claude_is_running() -> bool:
@@ -1689,7 +1979,9 @@ def configure(
         migrated, _aborted = _migrate_model_selections_stopped(
             model_ids, still_safe=lambda: not _claude_is_running()
         )
-        _sync_code_sessions(_read_state())
+        current_state = _read_state()
+        _sync_code_sessions(current_state)
+        _sync_custom_skills(current_state)
         _launch_claude(fresh_cowork=True)
         return profile_path, migrated
 

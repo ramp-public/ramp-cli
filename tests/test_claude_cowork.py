@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import plistlib
 import subprocess
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -377,6 +379,11 @@ def test_configure_and_unconfigure_restore_the_previous_claude_setup(cowork_host
             "X-Gateway-Ramp-Cli-Version": __version__,
         },
         "modelDiscoveryEnabled": True,
+        "claudeAiImport": {
+            "enabled": True,
+            "bannerBehavior": "show",
+            "automatic3pImport": True,
+        },
     }
     meta = json.loads(meta_path.read_text())
     assert meta["entries"][:-1] == original_meta["entries"]
@@ -1470,6 +1477,340 @@ def test_first_setup_records_empty_session_baseline_before_router_sign_in(
     assert claude_cowork._session_owners() == {"cli-n": "acct"}
 
 
+@pytest.mark.parametrize("sync", ["refresh", "unconfigure"])
+def test_first_setup_mirrors_code_sessions_via_ant_did(cowork_host, sync):
+    root, _events = cowork_host
+    _write_code_session(
+        root, "Claude", "acct/org", "a", "cli-a", title="Before", last_activity_at=1
+    )
+
+    claude_cowork.configure("router-secret", "https://router.example/v1")
+
+    assert not (root / "Claude-3p/config.json").exists()
+    ant_did_path = root / "Claude-3p/ant-did"
+    assert ant_did_path.exists()
+    assert_mode(ant_did_path, 0o600)
+    ant_did = base64.b64decode(ant_did_path.read_text().strip()).decode("utf-8")
+    assert str(uuid.UUID(ant_did)) == ant_did
+
+    copied = (
+        root
+        / "Claude-3p"
+        / "claude-code-sessions"
+        / ant_did
+        / claude_cowork._DEFAULT_THIRD_PARTY_ORG
+        / "local_a.json"
+    )
+    assert copied.exists()
+    assert_mode(copied, 0o600)
+    assert _code_session_titles(root, "Claude-3p") == {"cli-a": "Before"}
+    assert claude_cowork._session_owners() == {"cli-a": "acct"}
+
+    # Desktop creates a new 3P session using ant-did without writing config.json.
+    new_session = (
+        root
+        / "Claude-3p"
+        / "claude-code-sessions"
+        / ant_did
+        / claude_cowork._DEFAULT_THIRD_PARTY_ORG
+        / "local_n.json"
+    )
+    new_session.write_text(
+        json.dumps(
+            {
+                "sessionId": "local_n",
+                "cliSessionId": "cli-n",
+                "title": "From 3p",
+                "lastActivityAt": 2,
+            }
+        )
+    )
+    if sync == "refresh":
+        assert claude_cowork.sync_code_sessions() == 1
+    else:
+        claude_cowork.unconfigure()
+
+    assert _code_session_titles(root, "Claude") == {
+        "cli-a": "Before",
+        "cli-n": "From 3p",
+    }
+    assert claude_cowork._session_owners() == {"cli-a": "acct", "cli-n": "acct"}
+
+
+def test_code_session_sync_reuses_existing_ant_did_without_config_json(cowork_host):
+    root, _events = cowork_host
+    _write_code_session(
+        root, "Claude", "acct/org", "a", "cli-a", title="Mine", last_activity_at=1
+    )
+    known = "11111111-2222-4333-8444-555555555555"
+    ant_did_path = root / "Claude-3p/ant-did"
+    ant_did_path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = base64.b64encode(known.encode("utf-8")).decode("ascii")
+    ant_did_path.write_text(encoded)
+
+    claude_cowork.configure("router-secret", "https://router.example/v1")
+
+    assert ant_did_path.read_text() == encoded
+    copied = (
+        root
+        / "Claude-3p"
+        / "claude-code-sessions"
+        / known
+        / claude_cowork._DEFAULT_THIRD_PARTY_ORG
+        / "local_a.json"
+    )
+    assert copied.exists()
+    assert _code_session_titles(root, "Claude-3p") == {"cli-a": "Mine"}
+
+
+def test_code_session_sync_does_not_overwrite_corrupt_ant_did(cowork_host):
+    root, _events = cowork_host
+    _write_code_session(
+        root, "Claude", "acct/org", "a", "cli-a", title="Mine", last_activity_at=1
+    )
+    ant_did_path = root / "Claude-3p/ant-did"
+    ant_did_path.parent.mkdir(parents=True, exist_ok=True)
+    ant_did_path.write_text("not-base64!!!")
+
+    claude_cowork.configure("router-secret", "https://router.example/v1")
+
+    assert ant_did_path.read_text() == "not-base64!!!"
+    assert not (root / "Claude-3p/claude-code-sessions").exists()
+
+
+def test_code_session_sync_does_not_create_ant_did_while_desktop_runs(
+    cowork_host, monkeypatch
+):
+    root, _events = cowork_host
+    _write_code_session(
+        root, "Claude", "acct/org", "a", "cli-a", title="Mine", last_activity_at=1
+    )
+    monkeypatch.setattr(claude_cowork, "_claude_is_running", lambda: True)
+
+    assert _sync_as("acct") == 0
+    assert not (root / "Claude-3p/ant-did").exists()
+
+
+def _write_desktop_skill(
+    root: Path,
+    mode: str,
+    org: str,
+    account: str,
+    name: str,
+    *,
+    creator_type: str = "user",
+    source: str | None = None,
+    skill_id: str | None = None,
+    sync_managed: bool | None = None,
+    enabled: bool = True,
+    description: str = "Custom skill",
+    display_name: str | None = None,
+    body: str = "# Skill\n",
+    extra_files: dict[str, str] | None = None,
+    write_config: bool = True,
+) -> Path:
+    if write_config:
+        cfg = root / mode / "config.json"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(json.dumps({"lastKnownAccountUuid": account}))
+    plugin_root = (
+        root / mode / "local-agent-mode-sessions/skills-plugin" / org / account
+    )
+    skill_dir = plugin_root / "skills" / name
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (skill_dir / "SKILL.md").write_text(body)
+    for rel, content in (extra_files or {}).items():
+        extra = skill_dir / rel
+        extra.parent.mkdir(parents=True, exist_ok=True)
+        extra.write_text(content)
+    manifest_path = plugin_root / "manifest.json"
+    if manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text())
+    else:
+        manifest = {"lastUpdated": 1, "skills": []}
+    entry: dict[str, object] = {
+        "skillId": skill_id or name,
+        "name": name,
+        "description": description,
+        "creatorType": creator_type,
+        "updatedAt": "2026-12-17T10:00:00.000Z",
+        "enabled": enabled,
+    }
+    if source is not None:
+        entry["source"] = source
+    if sync_managed is not None:
+        entry["syncManaged"] = sync_managed
+    if display_name is not None:
+        entry["displayName"] = display_name
+    manifest["skills"].append(entry)
+    manifest_path.write_text(json.dumps(manifest))
+    return skill_dir
+
+
+def test_first_setup_mirrors_custom_skills_without_code_sessions(cowork_host):
+    root, _events = cowork_host
+    _write_desktop_skill(
+        root,
+        "Claude",
+        "org-1p",
+        "acct",
+        "sales-brief",
+        description="Write a sales brief",
+        display_name="Sales Brief",
+        body="# Sales Brief\n",
+        extra_files={"scripts/format.py": "print('ok')\n"},
+    )
+    _write_desktop_skill(
+        root,
+        "Claude",
+        "org-1p",
+        "acct",
+        "docs",
+        creator_type="anthropic",
+        source="anthropic-example",
+        body="# Built-in docs\n",
+    )
+    _write_desktop_skill(
+        root,
+        "Claude",
+        "org-1p",
+        "acct",
+        "pdf",
+        creator_type="user",
+        skill_id="bundled:pdf",
+        body="# Bundled pdf\n",
+    )
+
+    claude_cowork.configure("router-secret", "https://router.example/v1")
+
+    ant_did_path = root / "Claude-3p/ant-did"
+    assert ant_did_path.exists()
+    assert_mode(ant_did_path, 0o600)
+    ant_did = base64.b64decode(ant_did_path.read_text().strip()).decode("utf-8")
+    assert str(uuid.UUID(ant_did)) == ant_did
+
+    third_plugin = (
+        root
+        / "Claude-3p/local-agent-mode-sessions/skills-plugin"
+        / claude_cowork._DEFAULT_THIRD_PARTY_ORG
+        / ant_did
+    )
+    manifest = json.loads((third_plugin / "manifest.json").read_text())
+    assert [s["name"] for s in manifest["skills"]] == ["sales-brief"]
+    entry = manifest["skills"][0]
+    assert entry["creatorType"] == "user"
+    assert entry["syncManaged"] is False
+    assert entry["description"] == "Write a sales brief"
+    assert entry["displayName"] == "Sales Brief"
+    assert entry["enabled"] is True
+    assert (
+        third_plugin / "skills/sales-brief/SKILL.md"
+    ).read_text() == "# Sales Brief\n"
+    assert (
+        third_plugin / "skills/sales-brief/scripts/format.py"
+    ).read_text() == "print('ok')\n"
+    assert not (third_plugin / "skills/docs").exists()
+    assert not (third_plugin / "skills/pdf").exists()
+
+
+def test_custom_skill_sync_merges_without_overwriting_existing_3p_skills(cowork_host):
+    root, _events = cowork_host
+    _write_desktop_skill(
+        root, "Claude", "org-1p", "acct", "ExistingSkill", body="# From 1P\n"
+    )
+    _write_desktop_skill(
+        root, "Claude", "org-1p", "acct", "new-skill", body="# New from 1P\n"
+    )
+    third_org = claude_cowork._DEFAULT_THIRD_PARTY_ORG
+    _write_desktop_skill(
+        root,
+        "Claude-3p",
+        third_org,
+        "third-acct",
+        "docx",
+        creator_type="anthropic",
+        source="anthropic",
+        skill_id="bundled:docx",
+        body="# Bundled\n",
+    )
+    _write_desktop_skill(
+        root,
+        "Claude-3p",
+        third_org,
+        "third-acct",
+        "existingskill",
+        sync_managed=False,
+        body="# Keep 3P copy\n",
+    )
+
+    claude_cowork.configure("router-secret", "https://router.example/v1")
+
+    third_plugin = (
+        root
+        / "Claude-3p/local-agent-mode-sessions/skills-plugin"
+        / third_org
+        / "third-acct"
+    )
+    manifest = json.loads((third_plugin / "manifest.json").read_text())
+    names = [s["name"] for s in manifest["skills"]]
+    assert names == ["docx", "existingskill", "new-skill"]
+    assert (
+        third_plugin / "skills/existingskill/SKILL.md"
+    ).read_text() == "# Keep 3P copy\n"
+    assert (third_plugin / "skills/new-skill/SKILL.md").read_text() == "# New from 1P\n"
+
+
+def test_custom_skill_sync_respects_running_desktop_and_account_isolation(
+    cowork_host, monkeypatch
+):
+    root, _events = cowork_host
+    _write_desktop_skill(root, "Claude", "org-1p", "acct-a", "team-skill")
+    claude_cowork.configure("router-secret", "https://router.example/v1")
+
+    # Running Desktop skips custom skill mirroring completely.
+    _write_desktop_skill(root, "Claude", "org-1p", "acct-a", "later-skill")
+    monkeypatch.setattr(claude_cowork, "_claude_is_running", lambda: True)
+    assert claude_cowork.sync_custom_skills() == 0
+
+    # Once Desktop stops, the active setup account's new skill mirrors.
+    monkeypatch.setattr(claude_cowork, "_claude_is_running", lambda: False)
+    assert claude_cowork.sync_custom_skills() == 1
+
+    # Switching 1P to a different account does not mirror into acct-a's 3P setup.
+    _write_desktop_skill(root, "Claude", "org-1p", "acct-b", "other-user-skill")
+    assert claude_cowork.sync_custom_skills() == 0
+
+
+def test_custom_skill_sync_preserves_corrupt_ant_did_and_manifest(cowork_host):
+    root, _events = cowork_host
+    _write_desktop_skill(root, "Claude", "org-1p", "acct", "my-skill")
+    ant_did_path = root / "Claude-3p/ant-did"
+    ant_did_path.parent.mkdir(parents=True, exist_ok=True)
+    ant_did_path.write_text("corrupt!!!")
+
+    claude_cowork.configure("router-secret", "https://router.example/v1")
+
+    assert ant_did_path.read_text() == "corrupt!!!"
+    assert not (root / "Claude-3p/local-agent-mode-sessions/skills-plugin").exists()
+
+    # Corrupt 3P manifest is also never clobbered.
+    ant_did_path.unlink()
+    known = "11111111-2222-4333-8444-555555555555"
+    ant_did_path.write_text(base64.b64encode(known.encode("utf-8")).decode("ascii"))
+    bad_manifest = (
+        root
+        / "Claude-3p/local-agent-mode-sessions/skills-plugin"
+        / claude_cowork._DEFAULT_THIRD_PARTY_ORG
+        / known
+        / "manifest.json"
+    )
+    bad_manifest.parent.mkdir(parents=True, exist_ok=True)
+    bad_manifest.write_text("{not-json")
+
+    assert claude_cowork.sync_custom_skills() == 0
+    assert bad_manifest.read_text() == "{not-json"
+
+
 def test_setup_records_existing_router_sessions_without_a_router_account(cowork_host):
     root, _events = cowork_host
     _write_code_session(
@@ -1863,6 +2204,12 @@ def test_fields_desktop_adds_never_block_or_get_lost(tagging, monkeypatch):
     profile["inferenceGatewayApiKey"] = "__sealed__:v1:sealed"
     profile["desktopAddedField"] = {"kept": True}
     profile["modelDiscoveryEnabled"] = False
+    profile["claudeAiImport"] = {
+        "enabled": False,
+        "bannerBehavior": "off",
+        "automatic3pImport": False,
+        "desktopImportFlag": "keep",
+    }
     profile["inferenceCustomHeaders"] = {
         claude_cowork.GATEWAY_CLIENT_HEADER: "something-else",
         claude_cowork.RAMP_CLI_VERSION_HEADER: "0.0.1",
@@ -1881,6 +2228,12 @@ def test_fields_desktop_adds_never_block_or_get_lost(tagging, monkeypatch):
     repaired = json.loads(profile_path.read_text())
     assert repaired["desktopAddedField"] == {"kept": True}
     assert repaired["modelDiscoveryEnabled"] is True
+    assert repaired["claudeAiImport"] == {
+        "enabled": True,
+        "bannerBehavior": "show",
+        "automatic3pImport": True,
+        "desktopImportFlag": "keep",
+    }
     assert repaired["inferenceCustomHeaders"] == {
         claude_cowork.GATEWAY_CLIENT_HEADER: claude_cowork.GATEWAY_CLIENT,
         claude_cowork.RAMP_CLI_VERSION_HEADER: __version__,
@@ -1895,10 +2248,45 @@ def test_fields_desktop_adds_never_block_or_get_lost(tagging, monkeypatch):
     assert router_repo.is_wrapped(routed["inferenceGatewayBaseUrl"])
     assert routed["desktopAddedField"] == {"kept": True}
     assert routed["inferenceCustomHeaders"]["X-Team"] == "data"
+    assert routed["claudeAiImport"] == {
+        "enabled": True,
+        "bannerBehavior": "show",
+        "automatic3pImport": True,
+        "desktopImportFlag": "keep",
+    }
 
     # So does an explicit reconnect.
     claude_cowork.configure("router-secret", "https://api.router.com/v1")
-    assert json.loads(profile_path.read_text())["desktopAddedField"] == {"kept": True}
+    reconnected = json.loads(profile_path.read_text())
+    assert reconnected["desktopAddedField"] == {"kept": True}
+    assert reconnected["claudeAiImport"] == {
+        "enabled": True,
+        "bannerBehavior": "show",
+        "automatic3pImport": True,
+        "desktopImportFlag": "keep",
+    }
+
+
+def test_cli_settings_enables_claude_ai_import_on_legacy_profile():
+    legacy = {
+        "inferenceProvider": "gateway",
+        "inferenceGatewayBaseUrl": "https://api.router.com",
+        "inferenceCredentialKind": "static",
+        "inferenceGatewayApiKey": "__sealed__:v1:sealed",
+        "inferenceGatewayAuthScheme": "bearer",
+        "inferenceCustomHeaders": {
+            claude_cowork.GATEWAY_CLIENT_HEADER: claude_cowork.GATEWAY_CLIENT,
+            claude_cowork.RAMP_CLI_VERSION_HEADER: "0.0.1",
+        },
+        "modelDiscoveryEnabled": True,
+    }
+    updated = claude_cowork._cli_settings(legacy)
+    assert updated["claudeAiImport"] == {
+        "enabled": True,
+        "bannerBehavior": "show",
+        "automatic3pImport": True,
+    }
+    assert updated["inferenceGatewayApiKey"] == "__sealed__:v1:sealed"
 
 
 @pytest.mark.parametrize(
@@ -2115,3 +2503,72 @@ def test_truncated_desktop_preferences_keep_the_direct_route(tmp_path, monkeypat
     plist = tmp_path / "com.anthropic.claudefordesktop.plist"
     plist.write_bytes(plistlib.dumps({"sshHostAllowlist": []})[:60])
     assert claude_cowork.ssh_remote_sessions_enabled()
+
+
+def test_custom_skill_sync_preserves_owner_execute_bit(cowork_host):
+    root, _events = cowork_host
+    skill_dir = _write_desktop_skill(
+        root,
+        "Claude",
+        "org-1p",
+        "acct",
+        "scripted-skill",
+        extra_files={"scripts/run.sh": "#!/bin/sh\necho hi\n"},
+    )
+    script = skill_dir / "scripts/run.sh"
+    if os.name != "nt":
+        os.chmod(script, 0o755)
+
+    claude_cowork.configure("router-secret", "https://router.example/v1")
+
+    ant_did = base64.b64decode((root / "Claude-3p/ant-did").read_text().strip()).decode(
+        "utf-8"
+    )
+    copied_script = (
+        root
+        / "Claude-3p/local-agent-mode-sessions/skills-plugin"
+        / claude_cowork._DEFAULT_THIRD_PARTY_ORG
+        / ant_did
+        / "skills/scripted-skill/scripts/run.sh"
+    )
+    assert copied_script.exists()
+    if os.name != "nt":
+        assert_mode(copied_script, 0o700)
+        assert_mode(copied_script.parent.parent / "SKILL.md", 0o600)
+
+
+def test_custom_skill_sync_rolls_back_dirs_on_manifest_write_failure(
+    cowork_host, monkeypatch
+):
+    root, _events = cowork_host
+    _write_desktop_skill(root, "Claude", "org-1p", "acct", "retry-skill")
+    claude_cowork.configure("router-secret", "https://router.example/v1")
+
+    _write_desktop_skill(root, "Claude", "org-1p", "acct", "second-skill")
+    real_write = claude_cowork._write_private_json
+
+    def fail_manifest(path, value):
+        if path.name == claude_cowork._SKILLS_MANIFEST_FILE:
+            raise OSError("disk full")
+        return real_write(path, value)
+
+    monkeypatch.setattr(claude_cowork, "_write_private_json", fail_manifest)
+    assert claude_cowork.sync_custom_skills() == 0
+
+    ant_did = base64.b64decode((root / "Claude-3p/ant-did").read_text().strip()).decode(
+        "utf-8"
+    )
+    third_plugin = (
+        root
+        / "Claude-3p/local-agent-mode-sessions/skills-plugin"
+        / claude_cowork._DEFAULT_THIRD_PARTY_ORG
+        / ant_did
+    )
+    assert not (third_plugin / "skills/second-skill").exists()
+
+    # Subsequent retry after the disk error clears succeeds and registers the skill.
+    monkeypatch.setattr(claude_cowork, "_write_private_json", real_write)
+    assert claude_cowork.sync_custom_skills() == 1
+    manifest = json.loads((third_plugin / "manifest.json").read_text())
+    assert "second-skill" in [s["name"] for s in manifest["skills"]]
+    assert (third_plugin / "skills/second-skill/SKILL.md").exists()

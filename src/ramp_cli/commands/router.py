@@ -2906,7 +2906,10 @@ def _run_configure(
                 cowork_note = (
                     "Claude Desktop was restarted. "
                     f"Pick {preferred_label} in Claude Desktop and send a message to "
-                    "verify the connection."
+                    "verify the connection. Your Claude.ai chats and projects are "
+                    "not deleted — use the Import banner in Claude Desktop (or "
+                    "Settings > Import & export) to sign in to claude.ai and bring "
+                    "them over."
                 )
                 if migrated_selections:
                     count = len(migrated_selections)
@@ -3459,9 +3462,10 @@ def _refresh_cowork_model_selections(
     """
     if not claude_cowork.state_path().exists():
         return None
-    # Pick up sessions a mode switch hid.
+    # Pick up sessions and custom skills a mode switch hid.
     with contextlib.suppress(click.ClickException):
         claude_cowork.sync_code_sessions()
+        claude_cowork.sync_custom_skills()
     # Background refreshes also keep the route in step (the agent setting, or
     # SSH sessions that cannot reach it), but only while Desktop is closed, so
     # they never quit it. A temporary fallback is undone the same way.

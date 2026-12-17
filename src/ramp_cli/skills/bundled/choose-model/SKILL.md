@@ -149,10 +149,12 @@ if listed; otherwise filter the saved catalog directly and estimate each turn se
 
 ### Benchmarks and latency
 
-`--benchmarks featured` currently shows only `ramp_swebench` (coding). Choose explicit IDs for other
-jobs: `ifbench` for strict format or instruction following, `tau2_bench` for customer interactions,
-`gdpval_aa_v2` for professional writing, `intelligence_index` for general capability, and `output_speed`
-for generation throughput. Check `higher_is_better` before ranking.
+`--benchmarks featured` shows all benchmarks the catalog marks as featured, or the first five if
+none are marked. Use `--list-benchmarks --json` to check the current set. For task-specific
+comparisons, choose explicit IDs such as `ifbench` for strict format or instruction following,
+`tau2_bench` for customer interactions, `gdpval_aa_v2` for professional writing,
+`intelligence_index` for general capability, and `output_speed` for generation throughput.
+Check `higher_is_better` before ranking.
 
 Missing scores aren't zeros. A hosted copy can borrow a first-party score as a proxy **only** for
 identical weights. Entire generations (e.g. Opus 5.5, Sonnet 5.5, Fable 5.2, GPT-6.x and Gemini 4)
