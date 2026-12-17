@@ -40,7 +40,13 @@ from pathlib import Path
 from xml.parsers.expat import ExpatError
 from xml.sax.saxutils import escape as _xml_escape
 
-from ramp_cli.commands import conductor, router_repo, router_sync, router_winsec
+from ramp_cli.commands import (
+    codex_tls,
+    conductor,
+    router_repo,
+    router_sync,
+    router_winsec,
+)
 from ramp_cli.commands.router_sync import (
     SYNC_OPT_OUT_ENV,
     log_failure,
@@ -61,6 +67,7 @@ INTERVAL_SECONDS = 15 * 60
 AGENT_LABEL = "com.ramp.router"
 AGENT_THROTTLE_SECONDS = 5
 AGENT_SYSTEMD_NAME = "ramp-router"
+GATEWAY_SOCKET = f"{AGENT_SYSTEMD_NAME}-codex.socket"
 AGENT_BINARY = (
     "ramp-router-agent.exe" if sys.platform == "win32" else "ramp-router-agent"
 )
@@ -524,6 +531,12 @@ def render_agent_plist(agent: Path, ramp: Path, listen: int | None) -> bytes:
                 "SockFamily": "IPv4",
             }
         }
+        tls_port = codex_tls.configured_port()
+        if tls_port and tls_port != listen:
+            plist["Sockets"]["CodexHTTPS"] = {
+                **plist["Sockets"]["Listeners"],
+                "SockServiceName": str(tls_port),
+            }
     return plistlib.dumps(plist)
 
 
@@ -827,6 +840,24 @@ def _install_agent_systemd(service: str, socket: str | None = None) -> None:
     _remember_systemd_dir(unit_dir)
     socket_name = f"{AGENT_SYSTEMD_NAME}.socket"
     changed = _write_if_changed(unit_dir / name, service.encode())
+    # Separate units keep a busy gateway port from taking down Legacy.
+    gateway = unit_dir / GATEWAY_SOCKET
+    tls_port = codex_tls.configured_port() if socket else None
+    gateway_changed = False
+    if tls_port and f"ListenStream=127.0.0.1:{tls_port}\n" not in socket:
+        gateway_changed = _write_if_changed(
+            gateway,
+            (
+                "[Unit]\nDescription=Ramp Router Codex HTTPS listener\n\n"
+                f"[Socket]\nListenStream=127.0.0.1:{tls_port}\nService={name}\n\n"
+                "[Install]\nWantedBy=sockets.target\n"
+            ).encode(),
+        )
+        changed = changed or gateway_changed
+    elif gateway.exists():
+        _run("systemctl", "--user", "disable", "--now", GATEWAY_SOCKET)
+        gateway.unlink()
+        changed = True
     socket_changed = False
     if socket is None:
         if (unit_dir / socket_name).exists():
@@ -837,6 +868,8 @@ def _install_agent_systemd(service: str, socket: str | None = None) -> None:
         socket_changed = _write_if_changed(unit_dir / socket_name, socket.encode())
         changed = socket_changed or changed
     units = [unit_dir / name]
+    if gateway.exists():
+        units.append(gateway)
     if socket is not None:
         units.append(unit_dir / socket_name)
     if not _ensure_systemd_loadable(units):
@@ -845,6 +878,13 @@ def _install_agent_systemd(service: str, socket: str | None = None) -> None:
         not changed
         and _run("systemctl", "--user", "is-active", name)
         and _run("systemctl", "--user", "is-enabled", name)
+        and (
+            not gateway.exists()
+            or (
+                _run("systemctl", "--user", "is-active", GATEWAY_SOCKET)
+                and _run("systemctl", "--user", "is-enabled", GATEWAY_SOCKET)
+            )
+        )
         and (
             socket is None
             or (
@@ -855,11 +895,19 @@ def _install_agent_systemd(service: str, socket: str | None = None) -> None:
     ):
         return
     ok = _run("systemctl", "--user", "daemon-reload")
-    if ok and socket_changed:
+    if ok and (socket_changed or gateway_changed):
         # The running service holds a copy of the old socket; release it before
         # rebinding the new ListenStream, then start it with the replacement.
         ok = _run("systemctl", "--user", "stop", name)
-        ok = ok and _run("systemctl", "--user", "restart", socket_name)
+        if socket_changed:
+            ok = ok and _run("systemctl", "--user", "restart", socket_name)
+    if ok and gateway.exists():
+        if gateway_changed:
+            _run("systemctl", "--user", "stop", GATEWAY_SOCKET)
+        if not _run("systemctl", "--user", "enable", "--now", GATEWAY_SOCKET):
+            log_failure(
+                "Could not reserve the Codex HTTPS port; keeping HTTP available"
+            )
     if ok and socket is not None:
         # Started first, so the service receives the listening socket.
         ok = _run("systemctl", "--user", "enable", "--now", socket_name)
@@ -1112,7 +1160,11 @@ def _uninstall_agent() -> None:
             _run("launchctl", "bootout", f"gui/{os.getuid()}/{AGENT_LABEL}")
     elif sys.platform.startswith("linux"):
         unit_dir = _systemd_dir()
-        names = (f"{AGENT_SYSTEMD_NAME}.socket", f"{AGENT_SYSTEMD_NAME}.service")
+        names = (
+            GATEWAY_SOCKET,
+            f"{AGENT_SYSTEMD_NAME}.socket",
+            f"{AGENT_SYSTEMD_NAME}.service",
+        )
         systemctl = shutil.which("systemctl") is not None
         for name in names:
             if systemctl and (unit_dir / name).exists():

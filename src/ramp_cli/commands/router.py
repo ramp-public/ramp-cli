@@ -63,11 +63,13 @@ from ramp_cli.commands import (
     claude_code,
     claude_code_default,
     codex_default,
+    codex_tls,
     conductor,
     cursor,
     cursor_models,
     router_auto_update,
     router_credentials,
+    router_local_auth,
     router_picks,
     router_repo,
     router_schedule,
@@ -159,6 +161,7 @@ KNOWN_DEPLOYMENT_UI_URLS = {
     "https://qa-internal-api.router.com/v1": "https://qa-internal.router.com",
 }
 ROUTER_PROVIDER = "ramp-router"
+CODEX_LEGACY_NAME = "Ramp Router (Legacy)"
 # The provider name inside Hermes's own configuration. Hermes ships a bundled
 # ``router`` provider profile (hermes-agent plugins/model-providers/router),
 # and the ``providers.router`` entry written for older Hermes versions uses
@@ -723,10 +726,206 @@ def _codex_http_headers(headers: dict[str, str]) -> str:
     return f"http_headers = {{ {pairs} }}"
 
 
+CODEX_GATEWAY = "ramp-router-siwc"
+CODEX_GATEWAY_VERSION = "codex_gateway_version"
+CODEX_GATEWAY_DIGEST = "codex_gateway_digest"
+CODEX_GATEWAY_PENDING = "codex_gateway_sessions_pending"
+
+
+def _set_restart_nudge(harness: str, *, required: bool) -> None:
+    if harness not in AGENT_NAMES:
+        raise ValueError("Unknown Router harness")
+    directory = config_dir() / "restart-required"
+    path = directory / f"{harness}.json"
+    try:
+        if required:
+            router_local_auth.make_directory(directory)
+            router_local_auth.write_private(
+                path, json.dumps({"version": 1, "restart_required_at": time.time()})
+            )
+        elif directory.exists():
+            router_local_auth.check_directory(directory)
+            path.unlink(missing_ok=True)
+    except OSError as exc:
+        # The configuration is committed; failing to notify Desktop cannot undo it.
+        log_failure(f"Could not update the {harness} restart signal: {exc!r}")
+
+
+@dataclass(frozen=True)
+class _CodexGateway:
+    endpoint: str
+    token: str = field(repr=False)
+    signed_in: bool
+    restart_required: bool
+    rollback: contextlib.ExitStack
+
+    def commit(self) -> None:
+        self.rollback.pop_all()
+        if self.restart_required:
+            _set_restart_nudge("codex", required=True)
+
+
+def _codex_chatgpt_login(executable: str | Path | None) -> bool:
+    if not executable:
+        return False
+    try:
+        status = subprocess.run(
+            [str(executable), "login", "status"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return status.returncode == 0 and b"Logged in using ChatGPT" in (
+        status.stdout + status.stderr
+    )
+
+
+def _discover_codex_gateway(
+    path: Path,
+    catalog: dict,
+    base_url: str | None,
+    api_key: str,
+    executable: str | Path | None,
+    rollback: contextlib.ExitStack,
+) -> _CodexGateway | None:
+    # A custom Router deployment must never be able to opt itself into
+    # receiving a user's ChatGPT token by advertising this capability.
+    direct = (base_url or router_base_url()).rstrip("/")
+    if (
+        not getattr(catalog, "gateway_enabled", False)
+        or direct not in KNOWN_DEPLOYMENT_UI_URLS
+    ):
+        return None
+    receipt = _read_state_file(path.parent / "ramp-router-state.json")
+    _, current = _read_codex_config(path)
+    provider = current.get("model_providers", {}).get(CODEX_GATEWAY)
+    if provider is not None and _gateway_digest(provider) != receipt.get(
+        CODEX_GATEWAY_DIGEST
+    ):
+        raise click.ClickException(
+            f"Refusing to overwrite the existing Codex provider {CODEX_GATEWAY}."
+        )
+    try:
+        credentials = router_repo.codex_gateway_credentials(
+            direct, api_key, path.parent, rollback
+        )
+    except (
+        OSError,
+        subprocess.SubprocessError,
+        ValueError,
+        KeyError,
+        TypeError,
+    ) as exc:
+        router_repo._log(f"Deferring Codex HTTPS setup ({type(exc).__name__})")
+        return None
+    if credentials is None:
+        return None
+    endpoint, token, trust_changed = credentials
+    return _CodexGateway(
+        endpoint,
+        token,
+        not receipt.get(CODEX_GATEWAY_VERSION) and _codex_chatgpt_login(executable),
+        trust_changed or receipt.get(CODEX_GATEWAY_VERSION) != 2 or provider is None,
+        rollback,
+    )
+
+
+def _gateway_digest(provider: dict) -> str:
+    # Desktop can quote table names or reorder inline headers when saving.
+    return _content_digest(json.dumps(provider, sort_keys=True, default=str))
+
+
+def _managed_gateway_chunk(chunk: list[str], receipt: dict) -> bool:
+    digest = receipt.get(CODEX_GATEWAY_DIGEST)
+    if not digest or not chunk or CODEX_GATEWAY not in chunk[0]:
+        return False
+    table = tomllib.loads("".join(chunk)).get("model_providers", {})
+    return (
+        isinstance(table, dict)
+        and CODEX_GATEWAY in table
+        and _gateway_digest(table[CODEX_GATEWAY]) == digest
+    )
+
+
+def _set_codex_provider_name(chunks: list[list[str]], key: str, name: str) -> None:
+    for chunk in chunks[1:]:
+        if tomllib.loads(chunk[0]) != {"model_providers": {key: {}}}:
+            continue
+        for i, line in enumerate(chunk[1:], 1):
+            if re.match(r"""^\s*(["']?)name\1\s*=""", line):
+                chunk[i] = f"name = {json.dumps(name)}\n"
+                return
+        chunk.insert(1, f"name = {json.dumps(name)}\n")
+        return
+
+
+def _apply_codex_gateway(
+    config: str,
+    previous: dict,
+    receipt: dict,
+    gateway: _CodexGateway,
+    *,
+    model: str,
+    caps: str | None,
+) -> str:
+    chunks = _config_chunks(config)
+    data = tomllib.loads(config)
+    providers = data["model_providers"]
+    if CODEX_GATEWAY in providers:
+        # A manually defined or edited provider belongs to the user.
+        if not any(_managed_gateway_chunk(chunk, receipt) for chunk in chunks):
+            raise click.ClickException(
+                f"Codex provider {CODEX_GATEWAY} was edited or belongs to another setup. Left it unchanged."
+            )
+        chunks = [
+            chunk for chunk in chunks if not _managed_gateway_chunk(chunk, receipt)
+        ]
+    active = previous.get("model_provider", ROUTER_PROVIDER)
+    if not receipt.get(CODEX_GATEWAY_VERSION):
+        active = CODEX_GATEWAY if gateway.signed_in else ROUTER_PROVIDER
+        if active == CODEX_GATEWAY:
+            receipt[CODEX_GATEWAY_PENDING] = True
+    headers = _codex_http_headers(
+        {
+            GATEWAY_CLIENT_HEADER: CODEX_CLIENT_NAME,
+            claude_code.RAMP_CLI_VERSION_HEADER: __version__,
+            "X-Gateway-Key": gateway.token,
+            **({claude_code.CONTEXT_WINDOW_CAPS_HEADER: caps} if caps else {}),
+        }
+    )
+    block = f"""[model_providers.{CODEX_GATEWAY}]
+name = "Ramp Router"
+base_url = {json.dumps(gateway.endpoint)}
+wire_api = "responses"
+requires_openai_auth = true
+supports_websockets = false
+{headers}
+"""
+    # A root catalog overrides discovery for every provider, even after the
+    # user switches in Desktop. Keep the legacy snapshot off the shared root.
+    values = {"model": model, "model_provider": active}
+    if data.get("model_instructions_file"):
+        values["model_instructions_file"] = data["model_instructions_file"]
+    chunks[0] = [_render_root_config(chunks[0], values)]
+    _set_codex_provider_name(chunks, ROUTER_PROVIDER, CODEX_LEGACY_NAME)
+    updated = "".join("".join(chunk) for chunk in chunks).rstrip() + "\n\n" + block
+    providers[ROUTER_PROVIDER]["name"] = CODEX_LEGACY_NAME
+    providers[CODEX_GATEWAY] = tomllib.loads(block)["model_providers"][CODEX_GATEWAY]
+    expected = {k: v for k, v in data.items() if k not in _OWNED_ROOT_KEYS}
+    if tomllib.loads(updated) != {**expected, **values}:
+        raise click.ClickException("Could not safely configure the Codex gateway.")
+    receipt[CODEX_GATEWAY_VERSION] = 2
+    receipt[CODEX_GATEWAY_DIGEST] = _gateway_digest(providers[CODEX_GATEWAY])
+    return updated
+
+
 def _codex_provider(
     key_path: Path,
     base_url: str | None = None,
     *,
+    display_name: str = "Ramp Router",
     repository_attribution: bool = False,
     api_key: str | None = None,
     context_window_caps: str | None = None,
@@ -768,7 +967,7 @@ def _codex_provider(
             key_path = router_repo.local_token_path(local_key)
     command, args = _codex_key_command(key_path)
     return f'''[model_providers.ramp-router]
-name = "Ramp Router"
+name = {json.dumps(display_name)}
 base_url = "{(setup_base_url or router_base_url()).rstrip("/")}"
 wire_api = "responses"
 supports_websockets = false
@@ -1561,7 +1760,7 @@ register_router_user_commands(
 def router_codex_connection_fingerprint() -> None:
     path = _client_config_path("codex")
     _, config = _read_codex_config(path)
-    if config.get("model_provider") != ROUTER_PROVIDER:
+    if config.get("model_provider") not in (ROUTER_PROVIDER, CODEX_GATEWAY):
         click.echo("unconfigured")
         return
     base_url = _stored_router_base_url("codex", path)
@@ -3114,10 +3313,18 @@ def _run_configure(
             if connectors:
                 result["connectors_enabled"] = True
             if item == "codex":
+                with contextlib.suppress(click.ClickException):
+                    _, current_config = _read_codex_config(path)
+                    result["provider"] = current_config.get(
+                        "model_provider", ROUTER_PROVIDER
+                    )
                 catalog = _read_codex_catalog(
                     str((path.parent / CODEX_ROUTER_CATALOG).resolve())
                 )
                 result["model_view"] = _configured_codex_model_view(path)
+                if result["provider"] == CODEX_GATEWAY:
+                    result["model_view"] = "all"
+                    catalog = None
                 if catalog is not None:
                     result["models_visible"] = sum(
                         model.get("visibility", "list") == "list"
@@ -4254,6 +4461,13 @@ def _refresh_clients(
         added_skills.extend(router_skills.sync(client, quiet=models_only))
         try:
             path = _client_config_path(client)
+            if client == "codex":
+                _, current = _read_codex_config(path)
+                if current.get("model_provider", ROUTER_PROVIDER) not in (
+                    ROUTER_PROVIDER,
+                    CODEX_GATEWAY,
+                ):
+                    continue
             if models_only and client in {"opencode", "pi"}:
                 # Local upgrade repair must work even if discovery is offline.
                 # Do not reconfigure options, credentials, or user registrations.
@@ -4464,9 +4678,11 @@ def _refresh_clients(
         }
         if client == CODEX_CLIENT_NAME:
             with codex_config_lock(path):
-                result["catalog_refresh"] = codex_desktop.refresh_catalog(
-                    path, path.parent / CODEX_ROUTER_CATALOG
-                )
+                _, current_config = _read_codex_config(path)
+                if current_config.get("model_catalog_json"):
+                    result["catalog_refresh"] = codex_desktop.refresh_catalog(
+                        path, path.parent / CODEX_ROUTER_CATALOG
+                    )
         if client == "opencode" and (notes := _opencode_user_model_note(path)):
             result["note_lines"] = notes
         if client == "claude-code":
@@ -8516,6 +8732,7 @@ def _unconfigure_codex(path: Path) -> None:
         if not chunk
         or not (
             _OWNED_CODEX_TABLE.match(chunk[0])
+            or _managed_gateway_chunk(chunk, state)
             # Only the receipt makes a matching group ours to remove; the
             # sync group must match its recorded rendering exactly.
             or (cost_hook_managed is True and _is_owned_cost_hook_chunk(chunk))
@@ -8530,16 +8747,24 @@ def _unconfigure_codex(path: Path) -> None:
         else ""
     )
 
+    restored = {}
     if updated:
         try:
-            tomllib.loads(updated)
+            restored = tomllib.loads(updated)
         except tomllib.TOMLDecodeError as exc:
             raise click.ClickException(
                 f"Could not restore Codex config {path}: {exc}"
             ) from None
+    removed_gateway = state.get(
+        CODEX_GATEWAY_VERSION
+    ) and CODEX_GATEWAY not in restored.get("model_providers", {})
     try:
+        if removed_gateway:
+            _reclaim_codex_router_sessions(
+                path.parent, [], ROUTER_PROVIDER, source=CODEX_GATEWAY
+            )
         _restore_codex_sessions(path.parent, sessions)
-    except (OSError, click.ClickException) as exc:
+    except (OSError, sqlite3.Error, click.ClickException) as exc:
         _rollback_codex_sessions(path.parent, sessions)
         raise click.ClickException(
             f"Could not restore Codex config {path}: {exc}"
@@ -8612,7 +8837,13 @@ def _unconfigure_codex(path: Path) -> None:
                     catalog_path = path.parent / Path(original_catalog).name
                     if _is_unmodified(catalog_path, original_catalog_digest):
                         catalog_path.unlink(missing_ok=True)
+        if removed_gateway:
+            if state.get(CODEX_GATEWAY_VERSION) == 2:
+                codex_tls.remove(path.parent)
+                router_repo.health()
+            router_repo.release_codex_gateway()
         state_path.unlink()
+        _set_restart_nudge("codex", required=False)
     except OSError as exc:
         raise click.ClickException(
             f"Restored Codex config but could not remove Ramp Router state: {exc}"
@@ -11924,7 +12155,7 @@ def _apply_codex_admin_default(path: Path) -> bool:
         if admin_default is None:
             return False
         existing, existing_data = _read_codex_config(path)
-        if existing_data.get("model_provider") != ROUTER_PROVIDER:
+        if existing_data.get("model_provider") not in (ROUTER_PROVIDER, CODEX_GATEWAY):
             return False
         if existing_data.get("model") == admin_default:
             return False
@@ -12689,6 +12920,16 @@ def _changed(path: Path, content: str) -> bool:
         return True
 
 
+def _codex_instruction_writes(
+    path: Path, config: dict, model: str, models: list[RouterModel]
+) -> list[tuple[Path, str]]:
+    instructions = path.parent / "ramp-router-instructions.md"
+    if config.get("model_instructions_file") != str(instructions.resolve()):
+        return []
+    prompt = _codex_harness_prompt(model, router_models=models)
+    return [(instructions, prompt)] if prompt else []
+
+
 def _refresh_codex_models(
     path: Path,
     api_key: str,
@@ -12726,14 +12967,19 @@ def _refresh_codex_models(
     native_windows = _codex_bundled_context_windows(codex_executable)
     builtin_default = codex_default.builtin_default_model(codex_executable)
     router_fallback = _router_fallback_model(CODEX_CLIENT_NAME, api_key, base_url)
-    with codex_config_lock(path):
+    with codex_config_lock(path), contextlib.ExitStack() as rollback:
         existing, existing_data = _read_codex_config(path)
         state_path = path.parent / "ramp-router-state.json"
-        if (
-            not state_path.exists()
-            or existing_data.get("model_provider") != ROUTER_PROVIDER
+        if not state_path.exists() or existing_data.get("model_provider") not in (
+            ROUTER_PROVIDER,
+            CODEX_GATEWAY,
         ):
             raise _not_configured("codex")
+        gateway = _discover_codex_gateway(
+            path, router_catalog, base_url, api_key, codex_executable, rollback
+        )
+        if gateway is None and existing_data.get("model_provider") == CODEX_GATEWAY:
+            return existing_data.get("model") or CODEX_DEFAULT_MODEL
         if replace_model is not _UNCHECKED:
             if existing_data.get("model") != replace_model:
                 selected_model = existing_data.get("model")
@@ -12790,6 +13036,13 @@ def _refresh_codex_models(
         catalog_body = _render_codex_catalog(
             picker_catalog, default_model, models, native_windows=native_windows
         )
+        # ChatGPT may supply a model absent from the Router-only snapshot.
+        if (
+            existing_data.get("model_provider") == CODEX_GATEWAY
+            and selected_model
+            and not admin_default
+        ):
+            default_model, router_pick = selected_model, None
         writes: list[tuple[Path, str]] = []
         original_receipt = dict(receipt)
         receipt[CODEX_ROUTER_CATALOG_DIGEST_KEY] = _content_digest(catalog_body)
@@ -12797,9 +13050,6 @@ def _refresh_codex_models(
             receipt[CODEX_ADMIN_DEFAULT_MODEL_STATE_KEY] = admin_default
         else:
             receipt.pop(CODEX_ADMIN_DEFAULT_MODEL_STATE_KEY, None)
-        if receipt != original_receipt:
-            # The receipt first: unconfigure recognizes the catalog by it.
-            writes.append((state_path, json.dumps(receipt, indent=2) + "\n"))
         catalog_path = path.parent / CODEX_ROUTER_CATALOG
         if _changed(catalog_path, catalog_body):
             writes.append((catalog_path, catalog_body))
@@ -12815,17 +13065,34 @@ def _refresh_codex_models(
             config = _with_root_model(
                 path, config, tomllib.loads(config), default_model
             )
+        if gateway is not None:
+            if (
+                _stored_router_api_key("codex", path) != api_key
+                or _refresh_router_base_url("codex", path) != base_url
+            ):
+                raise click.ClickException(
+                    "Codex connection changed during discovery. Retry refresh."
+                )
+            config = _apply_codex_gateway(
+                config,
+                existing_data,
+                receipt,
+                gateway,
+                model=default_model,
+                caps=_context_window_caps(router_catalog),
+            )
+        if receipt != original_receipt:
+            writes.insert(0, (state_path, json.dumps(receipt, indent=2) + "\n"))
         if config != existing:
             writes.append((path, config))
         if existing_data.get("model") != default_model:
-            instructions_path = path.parent / "ramp-router-instructions.md"
-            if existing_data.get("model_instructions_file") == str(
-                instructions_path.resolve()
-            ):
-                prompt = _codex_harness_prompt(default_model, router_models=models)
-                if prompt:
-                    writes.append((instructions_path, prompt))
+            writes.extend(
+                _codex_instruction_writes(path, existing_data, default_model, models)
+            )
         _write_model_files(writes, "codex")
+        if gateway:
+            gateway.commit()
+        _finish_codex_gateway_migration(state_path, receipt)
         router_picks.record(CODEX_CLIENT_NAME, path, router_pick)
     return default_model
 
@@ -13985,7 +14252,9 @@ class RouterModels(list):
 
 
 class CodexCatalog(dict):
-    """Router's Codex catalog, with the caps marker Router sent with it."""
+    """Router's Codex catalog and deployment capabilities."""
+
+    gateway_enabled: bool = False
 
     context_window_caps: str | None = None
 
@@ -14284,6 +14553,7 @@ def _fetch_codex_catalog(
             "Ramp Router returned an invalid Codex model catalog. Please try again."
         )
     fetched = CodexCatalog(catalog)
+    fetched.gateway_enabled = response.headers.get("X-Router-Codex-Gateway") == "1"
     fetched.context_window_caps = (
         response.headers.get(claude_code.CONTEXT_WINDOW_CAPS_HEADER) or None
     )
@@ -14982,7 +15252,7 @@ def _configure_codex(
     # Starts the installed Codex once per version (cached after).
     builtin_default = codex_default.builtin_default_model(codex_executable)
     router_fallback = _router_fallback_model(CODEX_CLIENT_NAME, api_key, base_url)
-    with codex_config_lock(path):
+    with codex_config_lock(path), contextlib.ExitStack() as rollback:
         if strict_model and (
             _stored_router_api_key("codex", path) != api_key
             or _stored_router_base_url("codex", path) != base_url
@@ -14990,11 +15260,20 @@ def _configure_codex(
             raise click.ClickException(
                 "The Codex connection changed during model discovery. Reload before saving."
             )
+        # A Desktop model edit must never enroll a legacy user in ChatGPT billing.
+        gateway = None
+        if not strict_model or _read_state_file(
+            path.parent / "ramp-router-state.json"
+        ).get(CODEX_GATEWAY_VERSION):
+            gateway = _discover_codex_gateway(
+                path, router_catalog, base_url, api_key, codex_executable, rollback
+            )
         configured = _configure_codex_in_lock(
             path,
             api_key,
             models,
             router_catalog,
+            gateway=gateway,
             base_url=base_url,
             selected_model=selected_model,
             cost_hook_command=cost_hook_command,
@@ -15028,6 +15307,7 @@ def _configure_codex_in_lock(
     selected_model: str | None,
     cost_hook_command: str | None,
     sync_hook_command: str | None,
+    gateway: _CodexGateway | None = None,
     explicit_model: bool = False,
     replace_model: str | None | object = _UNCHECKED,
     admin_default: str | None = None,
@@ -15041,6 +15321,18 @@ def _configure_codex_in_lock(
     if not router_settings.harness_widget_enabled():
         cost_hook_command = None
     existing, existing_data = _read_codex_config(path)
+    if gateway is None and existing_data.get("model_provider") == CODEX_GATEWAY:
+        # A transient failure or disabled rollout must not change the billing path.
+        if (
+            not explicit_model
+            and _stored_router_api_key("codex", path) == api_key
+            and _refresh_router_base_url("codex", path)
+            == (base_url or router_base_url())
+        ):
+            return existing_data.get("model") or CODEX_DEFAULT_MODEL, False
+        raise click.ClickException(
+            "The Codex gateway is unavailable. Select Ramp Router (Legacy) to use Router billing."
+        )
     if selected_model is None:
         # A picker preference is not a request to reset the current model.
         # Read under the lock so a selection made during discovery wins.
@@ -15102,6 +15394,12 @@ def _configure_codex_in_lock(
     router_catalog_body = _render_codex_catalog(
         picker_catalog, default_model, models, native_windows=native_windows
     )
+    if (
+        existing_data.get("model_provider") == CODEX_GATEWAY
+        and selected_model
+        and not admin_default
+    ):
+        default_model, router_pick = selected_model, None
     chunks = _config_chunks(existing)
     repaired = _codex_provider_is_out_of_date(existing_data)
 
@@ -15347,9 +15645,12 @@ def _configure_codex_in_lock(
             or (cost_hook_command is not None and _is_owned_cost_hook_chunk(chunk))
         )
     ).rstrip()
+    providers = existing_data.get("model_providers", {})
+    legacy = providers.get(ROUTER_PROVIDER, {}).get("name") == CODEX_LEGACY_NAME
     provider = _codex_provider(
         key_path,
         base_url,
+        display_name=CODEX_LEGACY_NAME if legacy else "Ramp Router",
         repository_attribution=True,
         api_key=api_key,
         context_window_caps=_context_window_caps(router_catalog),
@@ -15378,6 +15679,16 @@ def _configure_codex_in_lock(
         )
         if receipt_changed:
             state_document = receipt
+    if gateway is not None:
+        updated = _apply_codex_gateway(
+            updated,
+            existing_data,
+            receipt,
+            gateway,
+            model=default_model,
+            caps=_context_window_caps(router_catalog),
+        )
+        state_document = receipt
     # Serialized after the sync registration, the receipt's last write.
     state = (
         json.dumps(state_document, indent=2) + "\n"
@@ -15414,8 +15725,10 @@ def _configure_codex_in_lock(
     created_catalog = False
     previous_original_instructions_body = None
     created_instructions = False
+    session_provider = ROUTER_PROVIDER
     try:
-        tomllib.loads(updated)
+        if tomllib.loads(updated).get("model_provider") == CODEX_GATEWAY:
+            session_provider = CODEX_GATEWAY
         path.parent.mkdir(parents=True, exist_ok=True)
         if state is not None:
             _write_private_file(state_path, state)
@@ -15457,8 +15770,10 @@ def _configure_codex_in_lock(
             _write_private_file(instructions_path, harness_prompt)
         else:
             instructions_path.unlink(missing_ok=True)
-        _sync_codex_sessions(path.parent, saved_sessions)
-        _update_codex_session_index(path.parent, saved_sessions, restore=False)
+        _sync_codex_sessions(path.parent, saved_sessions, session_provider)
+        _update_codex_session_index(
+            path.parent, saved_sessions, restore=False, router_provider=session_provider
+        )
     except (
         OSError,
         UnicodeError,
@@ -15469,7 +15784,7 @@ def _configure_codex_in_lock(
         # Restoring the cumulative receipt would retag sessions that belonged
         # to the previously working Router setup.
         try:
-            _restore_codex_sessions(path.parent, sessions)
+            _restore_codex_sessions(path.parent, sessions, session_provider)
         except (OSError, click.ClickException):
             # Already failing; a failed undo must not replace the real cause.
             pass
@@ -15498,6 +15813,9 @@ def _configure_codex_in_lock(
         raise click.ClickException(
             f"Could not write Codex config {path}: {message}"
         ) from None
+    if gateway:
+        gateway.commit()
+    _finish_codex_gateway_migration(state_path, receipt)
     router_picks.record(CODEX_CLIENT_NAME, path, router_pick)
     return default_model, repaired
 
@@ -15636,7 +15954,7 @@ def _prepare_codex_sessions(home: Path) -> list[dict]:
         if (
             not isinstance(item_session_id, str)
             or (provider is not None and not isinstance(provider, str))
-            or provider == ROUTER_PROVIDER
+            or provider in (ROUTER_PROVIDER, CODEX_GATEWAY)
         ):
             continue
         sessions.append(
@@ -15722,7 +16040,7 @@ def _record_codex_index_providers(home: Path, sessions: list[dict]) -> None:
                 if (
                     not has_rollout_path
                     or provider is None
-                    or provider == ROUTER_PROVIDER
+                    or provider in (ROUTER_PROVIDER, CODEX_GATEWAY)
                 ):
                     continue
                 try:
@@ -15751,7 +16069,11 @@ def _record_codex_index_providers(home: Path, sessions: list[dict]) -> None:
 
 
 def _update_codex_session_index(
-    home: Path, sessions: list[dict], *, restore: bool
+    home: Path,
+    sessions: list[dict],
+    *,
+    restore: bool,
+    router_provider: str = ROUTER_PROVIDER,
 ) -> None:
     database_path = home / "state_5.sqlite"
     if not database_path.is_file() or not sessions:
@@ -15769,9 +16091,9 @@ def _update_codex_session_index(
                     if "index_model_provider" not in session:
                         continue
                     provider = session["index_model_provider"]
-                    expected_provider = ROUTER_PROVIDER
+                    expected_provider = router_provider
                 else:
-                    provider = ROUTER_PROVIDER
+                    provider = router_provider
                     expected_provider = session.get(
                         "index_model_provider", session.get("model_provider")
                     )
@@ -15800,11 +16122,34 @@ def _codex_restored_provider(root_values: dict) -> str:
     return "openai"
 
 
+def _finish_codex_gateway_migration(state_path: Path, receipt: dict) -> None:
+    # A busy thread index can fail after config.toml has been committed.
+    # Leave the marker in place until both transcripts and index rows moved.
+    if not receipt.get(CODEX_GATEWAY_PENDING):
+        return
+    try:
+        _reclaim_codex_router_sessions(
+            state_path.parent,
+            [],
+            CODEX_GATEWAY,
+            preexisting_router_sessions=receipt.get(
+                CODEX_PREEXISTING_ROUTER_SESSIONS_STATE_KEY, ()
+            ),
+        )
+        receipt.pop(CODEX_GATEWAY_PENDING)
+        _write_private_file(state_path, json.dumps(receipt, indent=2) + "\n")
+    except (OSError, sqlite3.Error) as exc:
+        raise click.ClickException(
+            f"Close Codex and retry Router refresh to finish moving conversations: {exc}"
+        ) from None
+
+
 def _reclaim_codex_router_sessions(
     home: Path,
     sessions: list[dict],
     provider: str,
     *,
+    source: str = ROUTER_PROVIDER,
     preexisting_router_sessions: list[str] | tuple[str, ...] = (),
 ) -> None:
     """Move conversations Router itself created onto the restored provider.
@@ -15846,20 +16191,22 @@ def _reclaim_codex_router_sessions(
         if (
             not isinstance(identifier, str)
             or identifier in recorded
-            or payload.get("model_provider") != ROUTER_PROVIDER
+            or payload.get("model_provider") != source
         ):
             continue
         _rewrite_codex_session_provider(
             home,
             {"path": str(transcript.relative_to(home)), "id": identifier},
-            expected_provider=ROUTER_PROVIDER,
+            expected_provider=source,
             provider_present=True,
             provider=index_only_providers.get(identifier, provider),
         )
-    _reclaim_codex_index_rows(home, recorded, provider)
+    _reclaim_codex_index_rows(home, recorded, provider, source)
 
 
-def _reclaim_codex_index_rows(home: Path, recorded: set, provider: str) -> None:
+def _reclaim_codex_index_rows(
+    home: Path, recorded: set, provider: str, source: str
+) -> None:
     """Point index rows Router still owns at the restored provider.
 
     The index is what the pickers read, and it holds rows for threads whose
@@ -15876,7 +16223,7 @@ def _reclaim_codex_index_rows(home: Path, recorded: set, provider: str) -> None:
         if not {"id", "model_provider"}.issubset(columns):
             return
         stranded = database.execute(
-            "SELECT id FROM threads WHERE model_provider = ?", (ROUTER_PROVIDER,)
+            "SELECT id FROM threads WHERE model_provider = ?", (source,)
         ).fetchall()
         for (identifier,) in stranded:
             if identifier in recorded:
@@ -15884,11 +16231,13 @@ def _reclaim_codex_index_rows(home: Path, recorded: set, provider: str) -> None:
             database.execute(
                 "UPDATE threads SET model_provider = ? "
                 "WHERE id = ? AND model_provider = ?",
-                (provider, identifier, ROUTER_PROVIDER),
+                (provider, identifier, source),
             )
 
 
-def _restore_codex_sessions(home: Path, sessions: list[dict]) -> None:
+def _restore_codex_sessions(
+    home: Path, sessions: list[dict], router_provider: str = ROUTER_PROVIDER
+) -> None:
     def restore(session: dict, locate: _CodexTranscriptLocator) -> bool:
         if not session.get("transcript_updated", True):
             return True
@@ -15902,17 +16251,21 @@ def _restore_codex_sessions(home: Path, sessions: list[dict]) -> None:
         return _rewrite_codex_session_provider(
             home,
             session,
-            expected_provider=ROUTER_PROVIDER,
+            expected_provider=router_provider,
             provider_present=had_provider,
             provider=provider,
             locate=locate,
         )
 
     _rewrite_codex_sessions_reconciled(home, sessions, restore)
-    _update_codex_session_index(home, sessions, restore=True)
+    _update_codex_session_index(
+        home, sessions, restore=True, router_provider=router_provider
+    )
 
 
-def _sync_codex_sessions(home: Path, sessions: list[dict]) -> None:
+def _sync_codex_sessions(
+    home: Path, sessions: list[dict], router_provider: str = ROUTER_PROVIDER
+) -> None:
     def sync(session: dict, locate: _CodexTranscriptLocator) -> bool:
         if not session.get("transcript_updated", True):
             return True
@@ -15929,7 +16282,7 @@ def _sync_codex_sessions(home: Path, sessions: list[dict]) -> None:
             expected_provider=expected_provider,
             expected_present=provider_present,
             provider_present=True,
-            provider=ROUTER_PROVIDER,
+            provider=router_provider,
             locate=locate,
         )
 

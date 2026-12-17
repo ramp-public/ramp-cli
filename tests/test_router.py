@@ -163,6 +163,7 @@ def _mock_models(
     cost_hook=_COST_HOOK_SCRIPT,
     coding_agent_settings=None,
     switchyard_offered=None,
+    codex_gateway=False,
 ):
     models = models or [{"id": "gpt-5.4"}]
     if switchyard_offered is not None and coding_agent_settings is None:
@@ -230,6 +231,7 @@ def _mock_models(
         if view == "codex":
             return httpx.Response(
                 200,
+                headers={"X-Router-Codex-Gateway": "1"} if codex_gateway else {},
                 json={
                     "models": [
                         {
@@ -7176,6 +7178,47 @@ base_url = "https://stale.example.com"
     config = tomllib.loads(config_path.read_text())
     assert config["model_providers"]["ramp-router"]["base_url"] == ROUTER_BASE_URL
     assert "https://stale.example.com" not in config_path.read_text()
+
+
+def test_codex_router_names_preserves_active_gateway_and_survives_configure(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    path = tmp_path / "config.toml"
+    original = """model_provider = "gateway"
+["model_providers".'ramp-router']
+name = "Ramp Router"
+[model_providers.ramp-router.auth]
+command = "/bin/cat"
+[model_providers.gateway]
+name = "Dev"
+requires_openai_auth = true
+http_headers = { X-Gateway-Key = "local-token" }
+[model_providers.other]
+name = "Other"
+"""
+    path.write_text(original)
+    runner = CliRunner()
+    args = ["codex", "router-names", "--gateway", "gateway", "--agent"]
+    assert runner.invoke(cli, [*args, "--dry-run"]).exit_code == 0
+    assert path.read_text() == original
+    expected = tomllib.loads(original)
+    expected["model_providers"]["ramp-router"]["name"] = "Ramp Router (Legacy)"
+    expected["model_providers"]["gateway"]["name"] = "Ramp Router"
+    for changed in (True, False):
+        result = runner.invoke(cli, args)
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.output)["data"][0]["updated"] is changed
+        assert tomllib.loads(path.read_text()) == expected
+
+    _mock_models(monkeypatch)
+    result = runner.invoke(
+        cli, ["--human", "router", "configure", "codex"], input="router-secret\n"
+    )
+    assert result.exit_code == 0, result.output
+    providers = tomllib.loads(path.read_text())["model_providers"]
+    assert providers["ramp-router"]["name"] == "Ramp Router (Legacy)"
+    assert providers["gateway"] == expected["model_providers"]["gateway"]
 
 
 def _cost_hook_groups(codex_home):
@@ -15252,6 +15295,287 @@ def test_background_refresh_keeps_a_claude_code_model_the_user_chose(
     _background_refresh(monkeypatch)
 
     assert json.loads(settings_path.read_text()) == settings
+
+
+@pytest.mark.parametrize("signed_in", [True, False])
+def test_codex_gateway_setup_and_upgrade(tmp_path, monkeypatch, signed_in):
+    live_catalog = _mock_codex_catalog(monkeypatch)
+    home = tmp_path / "codex"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    path = home / "config.toml"
+    repo = router_module.router_repo
+    tls = router_module.codex_tls
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("CODEX_CA_CERTIFICATE", raising=False)
+    monkeypatch.setattr(
+        tls, "_issue", lambda: {"ca": "test issuer", "expires": 4102444800}
+    )
+    repo.router_local_auth.make_directory(home)
+    env = home / ".env"
+    env.write_text("OTHER=value")
+    if signed_in:
+        _mock_models(monkeypatch)
+        _configure_agent("codex")
+        transcript = _write_codex_session(
+            home / "sessions", "chat.jsonl", "chat", "ramp-router"
+        )
+        before = path.read_text()
+        assert "ramp-router-siwc" not in before
+    _mock_models(monkeypatch, codex_gateway=True)
+    monkeypatch.setattr(repo, "service_supported", lambda: True)
+    monkeypatch.setattr(repo, "START_WAIT_SECONDS", 0)
+    monkeypatch.setattr(repo, "health", lambda port=None: {"codex_gateway": True})
+    if signed_in:
+        _background_refresh(monkeypatch)
+        assert path.read_text() == before
+    monkeypatch.setattr(repo, "health", lambda port=None: {"codex_gateway_tls": True})
+    identity = config_dir() / tls.IDENTITY
+    signals = config_dir() / "restart-required"
+    signal = signals / "codex.json"
+    monkeypatch.setattr(tls, "_check_available", lambda port: None)
+    if signed_in:
+
+        def busy(port):
+            assert port == 47318
+            raise OSError("Address already in use")
+
+        with monkeypatch.context() as conflict:
+            conflict.setattr(tls, "_check_available", busy)
+            _background_refresh(monkeypatch)
+            assert not identity.exists()
+            assert env.read_text() == "OTHER=value"
+            assert path.read_text() == before
+
+        env.write_text("SSL_CERT_FILE=/company/custom.pem")
+        _background_refresh(monkeypatch)
+        assert env.read_text() == "SSL_CERT_FILE=/company/custom.pem"
+        assert not identity.exists()
+        assert path.read_text() == before
+        env.write_text("OTHER=value")
+
+        def reject(port, ca):
+            raise OSError("untrusted")
+
+        monkeypatch.setattr(tls, "_verify", reject)
+        _background_refresh(monkeypatch)
+        assert not signal.exists()
+        assert not identity.exists()
+        assert env.read_text() == "OTHER=value"
+        assert path.read_text() == before
+    monkeypatch.setattr(tls, "_verify", lambda port, ca: None)
+    run = subprocess.run
+
+    def login(args, **kwargs):
+        if args[1:] == ["login", "status"]:
+            return subprocess.CompletedProcess(
+                args,
+                0,
+                b"",
+                b"Logged in using ChatGPT"
+                if signed_in
+                else b"Logged in using an API key",
+            )
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(router_module.subprocess, "run", login)
+    if signed_in:
+        _background_refresh(monkeypatch)
+    else:
+        _configure_agent("codex")
+    config = tomllib.loads(path.read_text())
+    providers = config["model_providers"]
+    assert providers["ramp-router"]["name"] == "Ramp Router (Legacy)"
+    assert "auth" in providers["ramp-router"]
+    gateway = providers["ramp-router-siwc"]
+    assert gateway["name"] == "Ramp Router"
+    tls_port = json.loads(identity.read_text())["port"]
+    assert tls_port == 47318
+    endpoint = repo.wrap_url(ROUTER_BASE_URL, tls_port).replace("http://", "https://")
+    assert env.read_text().count("SSL_CERT_FILE=") == 1
+    assert gateway["base_url"] == endpoint
+    receipt_path = home / "ramp-router-state.json"
+    assert list(signals.iterdir()) == [signal]
+    migrated = json.loads(signal.read_text())["restart_required_at"]
+    assert migrated > 0
+    router_module._set_restart_nudge("pi", required=True)
+    pi_signal = (signals / "pi.json").read_text()
+    if signed_in:
+        # Existing HTTP installs must upgrade without reconsidering the user's
+        # provider choice, even when Codex no longer reports a ChatGPT login.
+        receipt = json.loads(receipt_path.read_text())
+        old_endpoint = repo.wrap_url(ROUTER_BASE_URL, 47317)
+        old_gateway = {**gateway, "base_url": old_endpoint}
+        receipt["codex_gateway_version"] = 1
+        receipt["codex_gateway_digest"] = router_module._gateway_digest(old_gateway)
+        receipt_path.write_text(json.dumps(receipt))
+        path.write_text(path.read_text().replace(endpoint, old_endpoint))
+        tls.remove(home)
+        monkeypatch.setattr(router_module, "_codex_chatgpt_login", lambda _: False)
+        _background_refresh(monkeypatch)
+        config = tomllib.loads(path.read_text())
+        gateway = config["model_providers"]["ramp-router-siwc"]
+        endpoint = gateway["base_url"]
+        assert endpoint.startswith("https://127.0.0.1:")
+        upgraded = json.loads(signal.read_text())["restart_required_at"]
+        assert upgraded > migrated
+        migrated = upgraded
+        assert config["model_provider"] == "ramp-router-siwc"
+    assert repo.listener_port() == 47317
+    assert not repo.enabled()
+    assert gateway["requires_openai_auth"] and "auth" not in gateway
+    token = gateway["http_headers"]["X-Gateway-Key"]
+    assert token.startswith("ramp-local-")
+    assert repo.upstream_api_key(token, endpoint) == "router-secret"
+    assert "router-secret" not in path.read_text()
+    if not signed_in:
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+        monkeypatch.setattr(repo, "ensure_running", lambda: True)
+        repo._save_settings({**repo.load_settings(), "enabled": True})
+        _configure_agent("claude-code")
+        _refresh_agents()
+        claude = tmp_path / "claude" / "settings.json"
+        assert repo.is_wrapped(
+            json.loads(claude.read_text())["env"]["ANTHROPIC_BASE_URL"]
+        )
+        assert repo.is_wrapped(
+            tomllib.loads(path.read_text())["model_providers"]["ramp-router"][
+                "base_url"
+            ]
+        )
+        protected = (path, claude, repo.settings_path(), signal)
+        before_change = {file: file.read_bytes() for file in protected}
+    port_change = CliRunner().invoke(
+        cli, ["--human", "router", "agent", "enable", "--port", "47319"]
+    )
+    assert port_change.exit_code != 0
+    assert "unconfigure codex" in port_change.output
+    assert repo.listener_port() == 47317
+    if not signed_in:
+        for file, contents in before_change.items():
+            assert file.read_bytes() == contents, file.name
+        repo._save_settings({**repo.load_settings(), "enabled": False})
+        _unconfigure_agent("claude-code")
+    assert (
+        tomllib.loads(path.read_text())["model_providers"]["ramp-router-siwc"]
+        == gateway
+    )
+    assert "model_catalog_json" not in config
+    assert config["model_provider"] == (
+        "ramp-router-siwc" if signed_in else "ramp-router"
+    )
+    runner = CliRunner()
+    listed = runner.invoke(cli, ["--agent", "router", "configure", "list"])
+    assert listed.exit_code == 0, listed.output
+    row = next(
+        item for item in json.loads(listed.output)["data"] if item["harness"] == "codex"
+    )
+    assert row["connected"] and row["endpoint"] == ROUTER_BASE_URL
+    assert row["auth_mode"] == ("chatgpt" if signed_in else "router")
+    assert token not in listed.output and "router-secret" not in listed.output
+    assert (
+        json.loads((home / "ramp-router-state.json").read_text())[
+            "codex_gateway_version"
+        ]
+        == 2
+    )
+    if signed_in:
+        assert _codex_session_provider(transcript) == "ramp-router-siwc"
+        later = _write_codex_session(
+            home / "sessions", "later.jsonl", "later", "openai"
+        )
+        with sqlite3.connect(home / "state_5.sqlite") as db:
+            db.execute(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, model_provider TEXT)"
+            )
+            db.execute("INSERT INTO threads VALUES ('later', 'openai')")
+        _refresh_agents()
+        assert _codex_session_provider(later) == "ramp-router-siwc"
+        query = "SELECT model_provider FROM threads WHERE id = 'later'"
+        assert db.execute(query).fetchone() == ("ramp-router-siwc",)
+        live_catalog["models"].append(
+            {
+                "slug": "chatgpt-only",
+                "display_name": "ChatGPT only",
+                "base_instructions": "ChatGPT prompt",
+            }
+        )
+        choices = runner.invoke(
+            cli, ["--agent", "router", "configure", "models", "codex"]
+        )
+        assert choices.exit_code == 0, choices.output
+        assert "chatgpt-only" in choices.output
+        saved = runner.invoke(
+            cli,
+            [
+                "--agent",
+                "router",
+                "configure",
+                "model",
+                "codex",
+                "--model",
+                "chatgpt-only",
+            ],
+        )
+        assert saved.exit_code == 0, saved.output
+        assert (home / "ramp-router-instructions.md").read_text() == "ChatGPT prompt"
+        assert tomllib.loads(path.read_text()) == {**config, "model": "chatgpt-only"}
+        _background_refresh(monkeypatch)
+        assert tomllib.loads(path.read_text())["model"] == "chatgpt-only"
+        before = path.read_text()
+        _mock_models(monkeypatch)
+        _refresh_agents()
+        _background_refresh(monkeypatch)
+        assert path.read_text() == before
+        _mock_models(monkeypatch, codex_gateway=True)
+    chosen = "ramp-router" if signed_in else "ramp-router-siwc"
+    path.write_text(
+        path.read_text().replace(
+            f'model_provider = "{config["model_provider"]}"',
+            f'model_provider = "{chosen}"',
+        )
+    )
+    _refresh_agents()
+    _background_refresh(monkeypatch)
+    assert tomllib.loads(path.read_text())["model_provider"] == chosen
+    assert path.read_text().count("[model_providers.ramp-router-siwc]") == 1
+    saved_identity = json.loads(identity.read_text())
+    assert json.loads(signal.read_text())["restart_required_at"] == migrated
+    repo.router_local_auth.write_private(
+        identity, json.dumps({**saved_identity, "port": 49123, "expires": 1})
+    )
+    monkeypatch.setenv("SSL_CERT_FILE", str(home / "company.pem"))
+    _background_refresh(monkeypatch)
+    assert json.loads(identity.read_text())["expires"] == 1
+    assert json.loads(signal.read_text())["restart_required_at"] == migrated
+    # Codex inherits the forward-slash form from .env even on Windows.
+    monkeypatch.setenv(
+        "SSL_CERT_FILE", (config_dir() / tls.BUNDLE).absolute().as_posix()
+    )
+    _background_refresh(monkeypatch)
+    renewed = json.loads(identity.read_text())
+    assert renewed["expires"] > 1 and renewed["port"] == 49123
+    assert json.loads(signal.read_text())["restart_required_at"] > migrated
+    assert "https://127.0.0.1:49123/" in path.read_text()
+    removed = runner.invoke(
+        cli, ["--agent", "router", "configure", "disconnect", "codex"]
+    )
+    assert removed.exit_code == 0, removed.output
+    listed = runner.invoke(cli, ["--agent", "router", "configure", "list"])
+    assert not next(
+        item for item in json.loads(listed.output)["data"] if item["harness"] == "codex"
+    )["connected"]
+    assert "ramp-router-siwc" not in path.read_text()
+    assert env.read_text() == "OTHER=value"
+    assert not identity.exists()
+    assert not (config_dir() / tls.BUNDLE).exists()
+    assert not signal.exists()
+    assert (signals / "pi.json").read_text() == pi_signal
+    assert repo.listener_port() is None
+    if signed_in:
+        assert _codex_session_provider(transcript) == "openai"
+        assert _codex_session_provider(later) == "openai"
+        assert db.execute(query).fetchone() == ("openai",)
+        db.close()
 
 
 def test_background_refresh_moves_only_the_codex_model_and_catalog(

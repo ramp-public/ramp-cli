@@ -45,7 +45,9 @@ def test_cell_dropdown_cancel_and_current_value_send_nothing(size):
         app = RouterApp(service, page="harnesses")
         async with app.run_test(size=size) as pilot:
             table = await open_cells(app, pilot)
+            # Focusing the table can schedule a scroll on short terminals.
             await pilot.pause()
+            await pilot.wait_for_scheduled_animations()
             body = app.screen.query_one("#body")
             assert table.region.intersection(body.content_region).height >= 3
             await pilot.press("enter")

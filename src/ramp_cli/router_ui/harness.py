@@ -2,6 +2,7 @@
 
 import hashlib
 import hmac
+import shutil
 import sys
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -18,10 +19,14 @@ class Connection:
     path: Path | None
     key: str = field(repr=False)
     base_url: str
+    provider: str | None = None
 
     @property
     def token(self) -> str:
-        return hashlib.sha256(f"{self.key}\0{self.base_url}".encode()).hexdigest()
+        identity = f"{self.key}\0{self.base_url}"
+        if self.provider:
+            identity += f"\0{self.provider}"
+        return hashlib.sha256(identity.encode()).hexdigest()
 
 
 @contextmanager
@@ -66,7 +71,13 @@ def connection(client: str):
             raise click.ClickException(
                 "The saved Router endpoint is missing. Repair this connection first."
             )
-        yield Connection(client, path, key, endpoint)
+        provider = None
+        if client == "codex":
+            _, live = router._read_codex_config(path)
+            provider = live.get("model_provider")
+            if provider not in (None, router.ROUTER_PROVIDER, router.CODEX_GATEWAY):
+                raise click.UsageError("Codex is using another provider.")
+        yield Connection(client, path, key, endpoint, provider)
 
 
 def connected(client: str) -> Connection:
@@ -106,15 +117,34 @@ def _models(current: Connection):
     choices = [(model.metadata.display_name, model.id) for model in models]
     org_values = {model.id for model in models if _is_org_workload(model)}
     if current.client == "codex":
-        catalog = router._fetch_codex_catalog(
-            current.key,
-            base_url=current.base_url,
-            client_version=router._codex_catalog_client_version(),
-        )
+        catalog = None
+        if current.provider == router.CODEX_GATEWAY:
+            # Only Codex has the ChatGPT session needed for merged discovery.
+            catalog = router._codex_catalog_from(
+                shutil.which("codex") or router._codex_app_bundled_cli()
+            )
+        if not catalog or not catalog["models"]:
+            catalog = router._fetch_codex_catalog(
+                current.key,
+                base_url=current.base_url,
+                client_version=router._codex_catalog_client_version(),
+            )
         choices = [
             (model.get("display_name") or model["slug"], model["slug"])
             for model in catalog["models"]
+            if isinstance(model, dict)
+            and isinstance(model.get("slug"), str)
+            and model["slug"]
+            and (
+                current.provider != router.CODEX_GATEWAY
+                or model.get("visibility", "list") == "list"
+            )
         ]
+        if current.provider == router.CODEX_GATEWAY:
+            selected = router._configured_model("codex", current.path)
+            if selected and selected not in {slug for _, slug in choices}:
+                choices.append((selected, selected))
+            return models, choices
         by_display: dict[str, list[object]] = {}
         for model in models:
             name = getattr(getattr(model, "metadata", None), "display_name", "")
@@ -187,7 +217,12 @@ def summaries() -> list[dict]:
                     row["model"] = router._configured_model(client, path)
                 if client == "codex":
                     _, live = router._read_codex_config(path)
-                    if live.get("model_provider") != router.ROUTER_PROVIDER:
+                    provider = live.get("model_provider")
+                    if provider == router.CODEX_GATEWAY:
+                        row["auth_mode"] = "chatgpt"
+                    elif provider == router.ROUTER_PROVIDER:
+                        row["auth_mode"] = "router"
+                    else:
                         # A receipt outlived the switch back to another provider.
                         row.update(connected=False, model=None, endpoint=None)
                         row["api_key"] = None
@@ -322,6 +357,23 @@ def set_model(
         }
         if dry_run:
             return {**result, "dry_run": True}
+        if current.provider == router.CODEX_GATEWAY:
+            # Reconfiguring from the Router-only catalog would reject ChatGPT
+            # models and can change the provider or its billing path.
+            with router.codex_config_lock(current.path):
+                check_connection(connected(client), current.token)
+                config, data = router._read_codex_config(current.path)
+                if data.get("model") != model:
+                    updated = router._with_root_model(current.path, config, data, model)
+                    writes = [(current.path, updated)]
+                    writes.extend(
+                        router._codex_instruction_writes(
+                            current.path, data, model, models
+                        )
+                    )
+                    router._write_model_files(writes, client)
+                    router.router_picks.record(client, current.path, None)
+            return result
         options = {"base_url": current.base_url, "selected_model": model}
         if client == "codex":
             options["strict_model"] = True

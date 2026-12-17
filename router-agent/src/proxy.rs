@@ -361,6 +361,7 @@ pub struct Server {
     pub verify_incremental: bool,
     pub started_at: SystemTime,
     active_requests: Arc<()>,
+    reload_gateway: tokio::sync::Notify,
     /// Test hook (RRH_TEST_UPSTREAM): allowed hosts are sent here instead.
     pub upstream_override: Option<String>,
     /// Background sync, told about agent activity so a new session gets fresh setups soon.
@@ -403,6 +404,7 @@ impl Server {
             verify_incremental: std::env::var("RRH_VERIFY_INCREMENTAL").is_ok_and(|v| v == "1"),
             started_at: SystemTime::now(),
             active_requests: Arc::new(()),
+            reload_gateway: tokio::sync::Notify::new(),
             upstream_override: std::env::var("RRH_TEST_UPSTREAM").ok().filter(|s| !s.is_empty()),
             scheduler,
             compression_value_warned: AtomicBool::new(false),
@@ -533,12 +535,13 @@ fn error_json(message: &str) -> String {
 /// Per-connection state: the calling process is looked up once per connection.
 pub struct Conn {
     pub peer: std::net::SocketAddr,
+    tls_port: Option<u16>,
     client: Mutex<Option<(i64, String)>>,
 }
 
 impl Conn {
     pub fn new(peer: std::net::SocketAddr) -> Arc<Conn> {
-        Arc::new(Conn { peer, client: Mutex::new(None) })
+        Arc::new(Conn { peer, tls_port: None, client: Mutex::new(None) })
     }
 }
 
@@ -555,7 +558,7 @@ impl attr::Ctx for AttrCtx<'_> {
     fn calling_process(&self, att: &mut Attribution) -> Option<String> {
         let mut c = self.conn.client.lock().unwrap();
         if c.is_none() {
-            *c = process::find(self.server.port, self.conn.peer.port());
+            *c = process::find(self.conn.tls_port.unwrap_or(self.server.port), self.conn.peer.port());
         }
         let (pid, cmd) = c.clone()?;
         att.client_pid = Some(pid);
@@ -774,7 +777,7 @@ fn health(server: &Server, headers: &HeaderMap) -> Response<Body2> {
         "requests_seen": server.logger.requests_seen.load(Ordering::Relaxed), "implementation": "rust", "tls_trust": crate::tls::trust_source(), "sync": server.scheduler.is_some(),
         "attribution_sources": server.logger.attribution_sources.lock().unwrap().clone(),
         "harnesses": server.logger.harnesses.lock().unwrap().clone(),
-        "health_proof": proof, "local_auth": true,
+        "health_proof": proof, "local_auth": true, "codex_gateway_tls": true,
         "upstream_compression": server.request_settings().1.encoding().unwrap_or("off"),
     });
     json_response(StatusCode::OK, body.to_string(), false)
@@ -799,6 +802,9 @@ pub async fn handle(server: Arc<Server>, conn: Arc<Conn>, req: Request<Incoming>
     let method = req.method().clone();
     let path_only = req.uri().path().to_string();
     if method == Method::GET && path_only == HEALTH_PATH {
+        if conn.tls_port.is_none() && req.headers().contains_key("x-ramp-health-challenge") {
+            server.reload_gateway.notify_one();
+        }
         return Ok(health(&server, req.headers()));
     }
     // HEAD (Claude Code's connectivity probe) is answered locally: Router returns 404 for it anyway,
@@ -818,13 +824,29 @@ pub async fn handle(server: Arc<Server>, conn: Arc<Conn>, req: Request<Incoming>
     let upstream = upstream.unwrap();
     // Authenticate before reading bodies, resolving paths, or forwarding any
     // request. An intercepted local token is not usable by another OS user.
-    let token = req.headers().get("authorization").and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer ")).unwrap_or("").to_owned();
+    let gateway = req.headers().contains_key("x-gateway-key");
+    if gateway != conn.tls_port.is_some() {
+        return Ok(json_response(StatusCode::UNAUTHORIZED, error_json("Codex gateway requires the HTTPS listener"), true));
+    }
+    let token = if gateway {
+        let path = upstream_path.split('?').next().unwrap_or("");
+        if !matches!((&method, path), (&Method::GET, "/v1/models") | (&Method::POST, "/v1/responses"))
+            || req.headers().get_all("x-gateway-key").iter().count() != 1
+            || req.headers().get_all("authorization").iter().count() != 1
+        {
+            return Ok(json_response(StatusCode::UNAUTHORIZED, error_json("invalid Codex gateway request"), true));
+        }
+        req.headers().get("x-gateway-key").and_then(|h| h.to_str().ok())
+    } else {
+        req.headers().get("authorization").and_then(|h| h.to_str().ok())
+            .and_then(|h| h.strip_prefix("Bearer "))
+    }.unwrap_or("").to_owned();
     let active_request = server.active_requests.clone();
     let auth_server = server.clone();
     let peer_port = conn.peer.port();
+    let local_port = conn.tls_port.unwrap_or(auth_server.port);
     let authorization = tokio::task::spawn_blocking(move || {
-        if !process::same_user(auth_server.port, peer_port) {
+        if !process::same_user(local_port, peer_port) {
             return None;
         }
         crate::auth::upstream_authorization(auth_server.settings_path.as_deref()?, &token, &upstream_host)
@@ -871,12 +893,18 @@ pub async fn handle(server: Arc<Server>, conn: Arc<Conn>, req: Request<Incoming>
     let mut up = HeaderMap::with_capacity(headers.len() + 4);
     for (name, value) in headers.iter() {
         let n = name.as_str();
-        if HOP_BY_HOP.contains(&n) || matches!(n, "accept-encoding" | "authorization" | "x-api-key") {
+        if HOP_BY_HOP.contains(&n) || matches!(n, "accept-encoding" | "authorization" | "x-api-key" | "x-gateway-key") {
             continue;
         }
         up.append(name, value.clone());
     }
-    up.insert("authorization", authorization);
+    if gateway {
+        // Router accepts a Bearer prefix on X-Gateway-Key. OAuth stays in Authorization.
+        up.insert("x-gateway-key", authorization);
+        up.insert("authorization", headers["authorization"].clone());
+    } else {
+        up.insert("authorization", authorization);
+    }
     let ae = headers.get("accept-encoding").cloned().unwrap_or(HeaderValue::from_static("identity"));
     up.insert("accept-encoding", ae);
     let client_encoded = headers.get("content-encoding").is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"));
@@ -1068,22 +1096,36 @@ async fn wait_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
 
 pub async fn serve_listener(
     listener: tokio::net::TcpListener,
+    inherited_gateway: Option<tokio::net::TcpListener>,
     server: Arc<Server>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     drain_timeout: Duration,
 ) {
     let (drain_tx, mut drain_rx) = tokio::sync::mpsc::channel::<()>(1);
+    use crate::codex_tls::Gateway;
+    let mut gateway = None;
+    Gateway::refresh(server.settings_path.as_deref(), &mut gateway, inherited_gateway).await;
     loop {
-        let (stream, peer) = tokio::select! {
-            biased;
+        let (accepted, tls) = tokio::select! {
             _ = wait_shutdown(&mut shutdown) => break,
-            res = listener.accept() => match res {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("ramp-router-agent: accept failed: {e}");
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
+            _ = server.reload_gateway.notified() => {
+                Gateway::refresh(server.settings_path.as_deref(), &mut gateway, None).await;
+                continue;
+            }
+            res = listener.accept() => (res, None),
+            res = async {
+                match &gateway {
+                    Some(g) => (g.socket.accept().await, Some((g.port, g.acceptor.clone()))),
+                    None => std::future::pending().await,
                 }
+            } => res,
+        };
+        let (stream, peer) = match accepted {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("ramp-router-agent: accept failed: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
             },
         };
         let _ = stream.set_nodelay(true);
@@ -1092,8 +1134,17 @@ pub async fn serve_listener(
         let conn_guard = drain_tx.clone();
         tokio::spawn(async move {
             let _guard = conn_guard;
-            let conn = Conn::new(peer);
-            let io = hyper_util::rt::TokioIo::new(stream);
+            let conn = Arc::new(Conn {
+                peer,
+                tls_port: tls.as_ref().map(|(port, _)| *port),
+                client: Mutex::new(None),
+            });
+            let io = if let Some((_, acceptor)) = tls {
+                let Ok(Ok(secure)) = tokio::time::timeout(Duration::from_secs(5), acceptor.accept(stream)).await else { return };
+                hyper_util::rt::TokioIo::new(tokio_util::either::Either::Right(secure))
+            } else {
+                hyper_util::rt::TokioIo::new(tokio_util::either::Either::Left(stream))
+            };
             let svc = hyper::service::service_fn(move |req| handle(server.clone(), conn.clone(), req));
             let mut http = std::pin::pin!(
                 hyper::server::conn::http1::Builder::new()
@@ -1111,6 +1162,7 @@ pub async fn serve_listener(
         });
     }
     drop(listener);
+    drop(gateway);
     drop(drain_tx);
     let _ = tokio::time::timeout(drain_timeout, drain_rx.recv()).await;
 }

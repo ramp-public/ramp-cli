@@ -38,7 +38,7 @@ from pathlib import Path
 import click
 import httpx
 
-from ramp_cli.commands import router_local_auth, router_schedule
+from ramp_cli.commands import codex_tls, router_local_auth, router_schedule
 from ramp_cli.config.settings import config_dir
 
 DEFAULT_PORT = 47317
@@ -167,13 +167,16 @@ def enabled() -> bool:
 
 
 def listener_port() -> int | None:
-    """The port the agent should listen on, or None while tagging is off.
+    """The gateway needs a listener even when repository tagging is off.
 
     ``keep_listening`` holds the listener after a disable that could not
     point every setup back at Router: those setups would otherwise lose it.
     """
     settings = load_settings()
-    if settings.get("enabled") is True or settings.get("keep_listening") is True:
+    if any(
+        settings.get(key) is True
+        for key in ("enabled", "keep_listening", "codex_gateway")
+    ):
         return port()
     return None
 
@@ -207,7 +210,7 @@ def is_wrapped(url: object) -> bool:
     try:
         parts = urllib.parse.urlsplit(url.strip())
         return (
-            parts.scheme == "http"
+            parts.scheme in ("http", "https")
             and parts.hostname in _LOOPBACK_HOSTS
             and split_upstream_path(parts.path) is not None
         )
@@ -259,7 +262,65 @@ def answering(attempts: int = 3) -> bool:
 def client_credentials(base_url: str, api_key: str) -> tuple[str, str]:
     """Select the endpoint and credential together; never send a real key locally."""
     direct = unwrap_url(base_url)
-    endpoint = attribution_url(direct)
+    return _bind_credentials(direct, attribution_url(direct), api_key)
+
+
+def codex_gateway_credentials(
+    direct: str, api_key: str, home: Path, rollback: contextlib.ExitStack
+) -> tuple[str, str, bool] | None:
+    """Require an authenticated, dual-auth capable agent before handing Codex a URL."""
+    if not service_supported():
+        return None
+    helper_port = port()
+    previous = load_settings()
+    if not previous.get("codex_gateway"):
+        _save_settings({**previous, "codex_gateway": True})
+        rollback.callback(release_codex_gateway)
+    ready = False
+    try:
+        payload = health(helper_port)
+        if not payload or payload.get("codex_gateway_tls") is not True:
+            # An upgrade can reach discovery while the previous agent is still running.
+            if payload is None and _port_taken(helper_port):
+                return None
+            install_service()
+            deadline = time.monotonic() + START_WAIT_SECONDS
+            while (health(helper_port) or {}).get("codex_gateway_tls") is not True:
+                if time.monotonic() >= deadline:
+                    return None
+                time.sleep(0.2)
+
+        def reload_gateway() -> None:
+            if sys.platform != "win32":
+                install_service()
+            health(helper_port)
+
+        tls_port, trust_changed = codex_tls.provision(home, reload_gateway, rollback)
+        wrapped = wrap_url(direct, tls_port)
+        if not wrapped:
+            return None
+        endpoint = wrapped.replace("http://", "https://", 1)
+        url, token = _bind_credentials(direct, endpoint, api_key)
+        if url != endpoint or not token.startswith(router_local_auth.TOKEN_PREFIX):
+            return None
+        ready = True
+        return endpoint, token, trust_changed
+    finally:
+        if not ready:
+            rollback.close()
+
+
+def release_codex_gateway() -> None:
+    settings = load_settings()
+    if settings.pop("codex_gateway", None):
+        _save_settings(settings)
+        if listener_port() is None:
+            uninstall_service()
+        elif sys.platform != "win32":
+            install_service()
+
+
+def _bind_credentials(direct: str, endpoint: str, api_key: str) -> tuple[str, str]:
     if not is_wrapped(endpoint):
         return direct, api_key
     try:
@@ -879,6 +940,14 @@ def enable(ctx: click.Context, helper_port: int | None = None) -> dict:
         and helper_port != port()
         and listener_port() is not None
     ):
+        # The gateway cannot detach to a direct URL. Reject before the refresh
+        # moves Legacy and other clients off the still-enabled listener.
+        if settings.get("codex_gateway"):
+            raise click.ClickException(
+                "The Codex gateway needs the current agent port. Close Codex, "
+                "run 'ramp router unconfigure codex', retry the port change, "
+                "then run 'ramp router configure codex' and check your provider."
+            )
         # Move clients to direct Router URLs before stopping the old listener.
         # A partial/failed refresh leaves them on either direct Router or the
         # still-live old port. After this succeeds, a failed refresh to the new
@@ -886,7 +955,8 @@ def enable(ctx: click.Context, helper_port: int | None = None) -> dict:
         _save_settings({**previous, "enabled": False, "keep_listening": True})
         try:
             _refresh(ctx, "json")
-            if router_module.clients_using_repo_helper():
+            remaining = router_module.clients_using_repo_helper()
+            if remaining:
                 raise click.ClickException(
                     "Some local coding agents still point at the old helper port. "
                     "Run 'ramp router refresh' before changing its port."

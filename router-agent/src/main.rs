@@ -23,15 +23,18 @@ fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
 }
 
-/// A listening socket handed over by the service manager, so restarts never refuse connections.
+/// systemd doesn't guarantee descriptor ordering across socket units.
 #[cfg(unix)]
-fn inherited_listener() -> Option<std::net::TcpListener> {
+fn inherited_listeners() -> Vec<std::net::TcpListener> {
     use std::os::fd::FromRawFd;
-    // systemd socket activation
+    let mut sockets = Vec::new();
     if std::env::var("LISTEN_PID").ok().and_then(|p| p.parse::<u32>().ok()) == Some(std::process::id())
-        && std::env::var("LISTEN_FDS").ok().and_then(|n| n.parse::<i32>().ok()).unwrap_or(0) >= 1
     {
-        return Some(unsafe { std::net::TcpListener::from_raw_fd(3) });
+        let count = std::env::var("LISTEN_FDS").ok().and_then(|n| n.parse::<i32>().ok()).unwrap_or(0);
+        for fd in 3..3 + count.clamp(0, 2) {
+            sockets.push(unsafe { std::net::TcpListener::from_raw_fd(fd) });
+        }
+        return sockets;
     }
     #[cfg(target_os = "macos")]
     {
@@ -39,23 +42,26 @@ fn inherited_listener() -> Option<std::net::TcpListener> {
             fn launch_activate_socket(name: *const libc::c_char, fds: *mut *mut libc::c_int, cnt: *mut libc::size_t) -> libc::c_int;
         }
         if std::env::var("XPC_SERVICE_NAME").map(|n| n == "com.ramp.router").unwrap_or(false) {
-            let mut fds: *mut libc::c_int = std::ptr::null_mut();
-            let mut cnt: libc::size_t = 0;
-            let rc = unsafe { launch_activate_socket(c"Listeners".as_ptr(), &mut fds, &mut cnt) };
-            if rc == 0 && cnt >= 1 && !fds.is_null() {
-                let fd = unsafe { *fds };
-                unsafe { libc::free(fds as *mut libc::c_void) };
-                return Some(unsafe { std::net::TcpListener::from_raw_fd(fd) });
+            for name in [c"Listeners", c"CodexHTTPS"] {
+                let mut fds: *mut libc::c_int = std::ptr::null_mut();
+                let mut cnt: libc::size_t = 0;
+                let rc = unsafe { launch_activate_socket(name.as_ptr(), &mut fds, &mut cnt) };
+                if rc == 0 && !fds.is_null() {
+                    for &fd in unsafe { std::slice::from_raw_parts(fds, cnt) } {
+                        sockets.push(unsafe { std::net::TcpListener::from_raw_fd(fd) });
+                    }
+                    unsafe { libc::free(fds as *mut libc::c_void) };
+                }
             }
         }
     }
-    None
+    sockets
 }
 
 /// Task Scheduler hands over no socket.
 #[cfg(windows)]
-fn inherited_listener() -> Option<std::net::TcpListener> {
-    None
+fn inherited_listeners() -> Vec<std::net::TcpListener> {
+    Vec::new()
 }
 
 /// 127.0.0.1:port with SO_REUSEADDR and a 1024-connection backlog (std's default is 128).
@@ -156,8 +162,17 @@ async fn serve(args: Vec<String>) {
     let settings = arg(&args, "--settings").map(PathBuf::from);
     let version = arg(&args, "--reported-version").or_else(|| std::env::var("RAMP_CLI_VERSION").ok()).unwrap_or_else(|| rrh::version::release().to_string());
     // launchd hands over an unbound socket when another program held the port at load.
-    let inherited = inherited_listener().filter(|l| l.local_addr().is_ok_and(|a| a.port() != 0));
-    let mut inherited = inherited.map(Ok);
+    let mut inherited = None;
+    let mut gateway = None;
+    for socket in inherited_listeners() {
+        let Ok(addr) = socket.local_addr() else { continue };
+        if addr.ip() != std::net::Ipv4Addr::LOCALHOST || addr.port() == 0 { continue; }
+        if addr.port() == port {
+            inherited = Some(Ok(socket));
+        } else if socket.set_nonblocking(true).is_ok() {
+            gateway = tokio::net::TcpListener::from_std(socket).ok();
+        }
+    }
     let mut down = false;
     // Windows: Task Scheduler's End returns before the previous agent has exited and released
     // the port, so a restart's first binds can fail for a moment; keep trying briefly before
@@ -209,11 +224,19 @@ async fn serve(args: Vec<String>) {
     }
     let server = Server::new(local_port, log, settings, version, scheduler);
     println!("ready");
-    proxy::serve_listener(listener, server, shutdown_rx, DRAIN_TIMEOUT).await;
+    proxy::serve_listener(listener, gateway, server, shutdown_rx, DRAIN_TIMEOUT).await;
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["--issue-codex-tls"] {
+        use std::io::IsTerminal;
+        if std::io::stdout().is_terminal() {
+            std::process::exit(2);
+        }
+        println!("{}", rrh::codex_tls::issue().expect("generate local Codex identity"));
+        return;
+    }
     #[cfg(windows)]
     {
         if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h" | "--version" | "-V")) {

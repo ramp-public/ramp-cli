@@ -11,7 +11,7 @@ Codex reads context-compaction settings from root keys in
 - ``model_context_window`` — optional override for the context window Codex
   assumes for the model.
 
-These commands only manage those root keys and preserve everything else in
+The compaction command only manages those root keys and preserves everything else in
 the file, including comments and unrelated tables. Every rewrite is verified
 by reparsing before it is written; a file whose layout defeats the rewriter
 (for example a multiline string whose lines look like TOML structure) is
@@ -23,14 +23,18 @@ from __future__ import annotations
 import json
 import re
 import tomllib
+from contextlib import nullcontext
 from pathlib import Path
 
 import click
 
 from ramp_cli.commands.router import (
+    CODEX_LEGACY_NAME,
+    ROUTER_PROVIDER,
     _codex_config_path,
     _config_chunks,
     _read_codex_config,
+    _set_codex_provider_name,
     _write_private_file,
     codex_config_lock,
 )
@@ -63,6 +67,58 @@ _COMPACTION_ROOT_KEY = re.compile(
 @click.group("codex", help="Manage OpenAI Codex CLI settings")
 def codex_group() -> None:
     pass
+
+
+@codex_group.command("router-names")
+@click.option("--gateway", required=True, help="Existing ChatGPT gateway provider ID.")
+@click.option("--dry-run", is_flag=True, help="Preview names without saving.")
+@click.pass_context
+def router_names(ctx: click.Context, gateway: str, dry_run: bool) -> None:
+    """Label the ChatGPT gateway Ramp Router and the old provider Ramp Router (Legacy)."""
+    path = _codex_config_path()
+    names = {ROUTER_PROVIDER: CODEX_LEGACY_NAME, gateway: "Ramp Router"}
+    with nullcontext() if dry_run else codex_config_lock(path):
+        existing, data = _read_codex_config(path)
+        providers = data.get("model_providers", {})
+        if (
+            gateway == ROUTER_PROVIDER
+            or not isinstance(providers, dict)
+            or not all(isinstance(providers.get(key), dict) for key in names)
+        ):
+            raise click.UsageError(
+                "Specify an existing gateway distinct from ramp-router."
+            )
+        if providers[gateway].get("requires_openai_auth") is not True:
+            raise click.UsageError("The gateway must use ChatGPT authentication.")
+        if providers[ROUTER_PROVIDER].get("requires_openai_auth"):
+            raise click.UsageError("ramp-router already uses ChatGPT authentication.")
+
+        chunks = _config_chunks(existing)
+        for key, name in names.items():
+            if providers[key].get("name") == name:
+                continue
+            providers[key]["name"] = name
+            _set_codex_provider_name(chunks, key, name)
+        rendered = "".join("".join(chunk) for chunk in chunks)
+        try:
+            verified = tomllib.loads(rendered) == data
+        except tomllib.TOMLDecodeError:
+            verified = False
+        if not verified:
+            raise click.ClickException(
+                "Cannot safely rewrite provider names in this TOML layout."
+            )
+        if not dry_run and rendered != existing:
+            _write_private_file(path, rendered)
+
+    if resolve_format(ctx.obj["format"], ctx.obj["config_format"]) == "json":
+        print_agent_json(
+            {"names": names, "dry_run": dry_run, "updated": rendered != existing},
+            pagination=None,
+        )
+    else:
+        for key, name in names.items():
+            click.echo(f"{key} → {name}")
 
 
 @codex_group.command(

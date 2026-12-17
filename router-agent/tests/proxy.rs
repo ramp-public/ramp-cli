@@ -36,6 +36,60 @@ async fn local_token_is_replaced_and_cannot_select_another_upstream() {
         }
         let _ = response.into_body().collect().await.unwrap();
     }
+    let plain = Request::get(format!("{url}/u/api.router.com/v1/models"))
+        .header("authorization", "Bearer chatgpt").header("x-gateway-key", TOKEN)
+        .body(Full::new(Bytes::new())).unwrap();
+    assert_eq!(client.request(plain).await.unwrap().status(), 401);
+    task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn codex_gateway_requires_its_own_tls_issuer() {
+    use rustls_pki_types::{pem::PemObject, CertificateDer};
+    let mut identity = rrh::codex_tls::issue().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    identity["port"] = port.into();
+    let dir = std::env::temp_dir().join(format!("rrh-gateway-{}-{port}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let _cleanup = Cleanup(Some(dir.clone()));
+    let file = dir.join("router-codex-tls.json");
+    std::fs::write(&file, identity.to_string()).unwrap();
+    #[cfg(windows)]
+    private_on_windows(&dir);
+    #[cfg(unix)]
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (http, task, upstream) = proxy(Some(dir.join("settings.json"))).await;
+    health(&http).await;
+    let url = format!("https://127.0.0.1:{port}");
+    let make_client = |issuer: &serde_json::Value| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from_pem_slice(issuer["ca"].as_str().unwrap().as_bytes()).unwrap()).unwrap();
+        let config = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let https = hyper_rustls::HttpsConnectorBuilder::new().with_tls_config(config).https_only().enable_http1().build();
+        hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new()).build::<_,Full<Bytes>>(https)
+    };
+    let wrong = make_client(&rrh::codex_tls::issue().unwrap());
+    assert!(wrong.get(format!("{url}{HEALTH_PATH}").parse().unwrap()).await.is_err());
+    let client = make_client(&identity);
+    for (method, path, key, expected) in [
+        ("GET", "models?client_version=1", TOKEN, 200),
+        ("POST", "responses", TOKEN, 200),
+        ("GET", "models", "bad-token", 401),
+        ("POST", "messages", TOKEN, 401),
+    ] {
+        let request = Request::builder().method(method).uri(format!("{url}/u/api.router.com/v1/{path}"))
+            .header("authorization", "Bearer chatgpt")
+            .header("chatgpt-account-id", "account")
+            .header("x-gateway-key", key)
+            .body(Full::new(Bytes::new())).unwrap();
+        let response = client.request(request).await.unwrap();
+        assert_eq!(response.status(), expected);
+        if expected == 200 {
+            assert_eq!(response.headers()["x-observed-authorization"], "Bearer chatgpt");
+        }
+        let _ = response.into_body().collect().await.unwrap();
+    }
     task.abort();
     upstream.abort();
 }
@@ -71,6 +125,10 @@ async fn proxy_peer(settings: Option<PathBuf>, verified: bool) -> (String, tokio
             tokio::spawn(async move {
                 let echo = hyper::service::service_fn(|req: Request<hyper::body::Incoming>| async move {
                     let authorization = req.headers().get("authorization").cloned().unwrap();
+                    if authorization == "Bearer chatgpt" {
+                        assert_eq!(req.headers()["x-gateway-key"], "Bearer real-upstream-key");
+                        assert_eq!(req.headers()["chatgpt-account-id"], "account");
+                    }
                     assert!(!req.headers().contains_key("x-api-key"));
                     let body = req.into_body().collect().await.unwrap().to_bytes();
                     Ok::<_, Infallible>(Response::builder().header("x-observed-authorization", authorization).body(Full::new(body)).unwrap())
@@ -107,11 +165,15 @@ async fn serve_proxy_with(settings: Option<PathBuf>, verified: bool, upstream_ad
     Arc::get_mut(&mut server).unwrap().shadow = shadow;
     let task = tokio::spawn(async move {
         let _cleanup = cleanup;
+        if verified {
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+            return rrh::proxy::serve_listener(listener, None, server, rx, std::time::Duration::ZERO).await;
+        }
         loop {
             let (stream, peer) = listener.accept().await.unwrap();
             let server = server.clone();
             tokio::spawn(async move {
-                let conn = Conn::new(if verified { peer } else { std::net::SocketAddr::from(([127, 0, 0, 1], 0)) });
+                let conn = Conn::new(std::net::SocketAddr::from((peer.ip(), 0)));
                 let handler = hyper::service::service_fn(move |req| rrh::proxy::handle(server.clone(), conn.clone(), req));
                 let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), handler).await;
             });
@@ -318,6 +380,7 @@ async fn graceful_shutdown_drains_inflight_response_and_closes_idle_keepalive() 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(rrh::proxy::serve_listener(
         listener,
+        None,
         server,
         shutdown_rx,
         std::time::Duration::from_secs(5),

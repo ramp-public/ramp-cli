@@ -123,6 +123,44 @@ can contain the supplied applicant details; no new applicant logging is added.
 
 ## Codex model picker
 
+For eligible Router accounts, `ramp router configure codex` and the refresh
+after a CLI update set up two providers. The first setup selects **Ramp Router**
+if Codex reports a ChatGPT login. Otherwise it selects **Ramp Router (Legacy)**.
+Later refreshes keep your selection. If you sign in later, select **Ramp Router**
+in Codex's provider settings. Switching to Legacy sends OpenAI requests through
+your Router account for billing.
+
+**Ramp Router** uses the models available to your ChatGPT account alongside
+Router workloads and other providers. Both entries use live discovery because
+a local model catalog would override the picker for both. Gateway setup requires
+a supported local agent and an eligible hosted Router deployment. The agent
+starts a local listener for authentication without enabling repository tagging
+or background sync. Restart Codex to load provider changes.
+
+The ChatGPT gateway uses a separate, certificate-verified HTTPS listener on
+127.0.0.1. New gateways use port 47318; existing HTTPS gateways keep their
+saved port across upgrades and certificate renewals. If 47318 is busy, setup
+defers enrollment until a later refresh without choosing another port.
+Legacy HTTP defaults to 47317. Setup and refresh provision HTTPS automatically, including for existing
+HTTP gateway installs. Legacy clients keep their existing endpoints. The agent
+does not accept ChatGPT gateway credentials on the HTTP listener.
+
+The CLI adds a managed `SSL_CERT_FILE` entry to Codex's `.env`, not the system
+trust store. The bundle includes standard public roots and the local issuer;
+tools spawned by Codex can inherit it. The issuer signing key is discarded.
+An existing custom `SSL_CERT_FILE` or `CODEX_CA_CERTIFICATE` setting prevents
+automatic enrollment. Refresh rotates the local identity within 30 days of
+expiry. Restart Codex after rotation. Compatible Router Desktop versions flag
+apps and terminal sessions started before migration or rotation and offer to
+restart them. Background refresh never forces a restart. The CLI signals each
+harness independently under `$XDG_CONFIG_HOME/ramp/restart-required/` (default
+`~/.config/ramp/restart-required/`). This migration writes only `codex.json`;
+disconnect removes only that signal.
+Unconfigure removes the managed entry
+and local TLS files.
+
+### Router-only installations
+
 Codex CLI and Desktop use Router's recommended model shortlist by default.
 Connect normally, or explicitly select the compact view:
 
@@ -151,9 +189,9 @@ Codex next reloads them.
 
 ## Router agent: background refresh and repository tagging
 
-One optional agent keeps configured Router model lists and defaults current and
-tags supported local coding-agent requests with their Git repository. It is
-**disabled by default**:
+The agent can also keep configured Router model lists and defaults current and
+tag supported local coding-agent requests with their Git repository. These
+features are **disabled by default**:
 `ramp update`, configure, and refresh do not opt you in.
 
 After configuring Router on macOS or Linux:

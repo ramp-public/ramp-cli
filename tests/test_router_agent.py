@@ -264,8 +264,9 @@ def test_sync_opt_out_removes_the_agent_and_its_manifest(
     assert schedule.opted_out()
 
 
-def test_tagging_switches_the_same_agent_to_a_listener(tmp_path, launchd):
+def test_tagging_switches_the_same_agent_to_a_listener(tmp_path, launchd, monkeypatch):
     _REAL_INSTALL()
+    monkeypatch.setattr(schedule.codex_tls, "configured_port", lambda: 47318)
     _tagging(True)
     launchd.calls.clear()
 
@@ -277,6 +278,7 @@ def test_tagging_switches_the_same_agent_to_a_listener(tmp_path, launchd):
     assert "--sync-manifest" in arguments  # sync keeps running
     assert "ProcessType" not in plist  # serving requests: normal priority
     listener = plist["Sockets"]["Listeners"]
+    assert plist["Sockets"]["CodexHTTPS"] == {**listener, "SockServiceName": "47318"}
     assert (listener["SockNodeName"], listener["SockServiceName"]) == (
         "127.0.0.1",
         "47317",
@@ -777,6 +779,15 @@ def test_systemd_port_change_restarts_socket_before_service(monkeypatch, tmp_pat
     start = calls.index(("systemctl", "--user", "restart", name))
     assert stop < rebind < start
     assert "ListenStream=127.0.0.1:47999" in (unit_dir / socket_name).read_text()
+
+    gateway = unit_dir / schedule.GATEWAY_SOCKET
+    with monkeypatch.context() as tls:
+        tls.setattr(schedule.codex_tls, "configured_port", lambda: 49123)
+        schedule._install_agent_systemd(service, socket)
+        assert "ListenStream=127.0.0.1:49123" in gateway.read_text()
+        assert f"Service={name}" in gateway.read_text()
+    schedule._install_agent_systemd(service, socket)
+    assert not gateway.exists()
 
 
 def test_tagging_does_not_opt_default_off_users_into_sync(
