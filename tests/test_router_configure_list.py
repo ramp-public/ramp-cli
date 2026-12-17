@@ -69,7 +69,7 @@ def machine(monkeypatch):
             ),
         ]
 
-    def fetch_codex(key, *, base_url):
+    def fetch_codex(key, *, base_url, **_kwargs):
         assert (key, base_url) == (SECRET, BASE_URL)
         state["fetched"].append("codex")
         return {

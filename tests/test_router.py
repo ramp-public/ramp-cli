@@ -171,7 +171,8 @@ def _mock_models(
         {**m, "router": m.get("router", _router_metadata(m["id"]))} for m in models
     ]
 
-    def get(url, *, headers, timeout):
+    def get(url, *, headers, timeout, params=None):
+        get.params_requests.append(params)
         if url.endswith("/self-service/coding-agent-settings"):
             # Older Routers without the endpoint leave selections alone.
             assert headers["Authorization"] == f"Bearer {key}"
@@ -248,6 +249,7 @@ def _mock_models(
         )
 
     get.settings_requests = []
+    get.params_requests = []
     monkeypatch.setattr("ramp_cli.commands.router.httpx.get", get)
     return get
 
@@ -6551,7 +6553,9 @@ def test_codex_catalog_keeps_every_row_and_lifts_the_selected_model(
 
     catalog = json.loads(
         router_module._render_codex_catalog(
-            router_module._fetch_codex_catalog("router-secret"), "model-100", []
+            router_module._fetch_codex_catalog("router-secret", client_version=None),
+            "model-100",
+            [],
         )
     )
 
@@ -6578,8 +6582,196 @@ def test_codex_catalog_refuses_a_selected_model_missing_from_its_projection(
 
     with pytest.raises(click.ClickException, match="generic-only"):
         router_module._render_codex_catalog(
-            router_module._fetch_codex_catalog("router-secret"), "generic-only", []
+            router_module._fetch_codex_catalog("router-secret", client_version=None),
+            "generic-only",
+            [],
         )
+
+
+def _mock_codex_client_versions(monkeypatch, versions):
+    """PATH/bundled Codex doubles: keys present are installed, values report.
+
+    A present key with a None value is an installed binary whose version
+    cannot be read; an absent key is a binary that does not exist here.
+    """
+    path_executable = "/fake/codex"
+    bundled_executable = Path("/fake/Codex.app/Contents/Resources/codex")
+    monkeypatch.setattr(
+        router_module.shutil,
+        "which",
+        lambda name: (
+            path_executable if name == "codex" and "path" in versions else None
+        ),
+    )
+    monkeypatch.setattr(
+        router_module,
+        "_codex_app_bundled_clis",
+        lambda: [bundled_executable] if "bundled" in versions else [],
+    )
+    monkeypatch.setattr(
+        router_module.codex_default,
+        "version",
+        lambda executable: {
+            path_executable: versions.get("path"),
+            str(bundled_executable): versions.get("bundled"),
+        }[executable],
+    )
+
+
+def _mock_catalog_get(monkeypatch):
+    calls = []
+
+    def get(url, *, headers, timeout, **kwargs):
+        calls.append(kwargs)
+        return httpx.Response(
+            200,
+            json={"models": [{"slug": "gpt-5.4", "base_instructions": ""}]},
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr(router_module.httpx, "get", get)
+    return calls
+
+
+def test_codex_catalog_sends_the_lowest_client_version(monkeypatch):
+    # 0.99.0 < 0.178.0 numerically, though not lexically, and it comes from
+    # the second candidate: the lowest wins, not the first one found.
+    _mock_codex_client_versions(monkeypatch, {"path": "0.178.0", "bundled": "0.99.0"})
+    calls = _mock_catalog_get(monkeypatch)
+    client_version = router_module._codex_catalog_client_version()
+    router_module._fetch_codex_catalog("router-secret", client_version=client_version)
+    assert calls == [{"params": {"client_version": "0.99.0"}}]
+
+
+@pytest.mark.parametrize(
+    "versions",
+    [
+        {"path": "0.178.0", "bundled": None},
+        {"path": None, "bundled": "0.178.0"},
+    ],
+)
+def test_codex_catalog_omits_client_version_when_one_binary_is_unreadable(
+    monkeypatch, versions
+):
+    _mock_codex_client_versions(monkeypatch, versions)
+    calls = _mock_catalog_get(monkeypatch)
+    client_version = router_module._lowest_codex_version(
+        router_module._codex_catalog_executables()
+    )
+    router_module._fetch_codex_catalog("router-secret", client_version=client_version)
+    assert calls == [{}]
+
+
+def test_codex_catalog_omits_client_version_when_no_codex_exists(monkeypatch):
+    _mock_codex_client_versions(monkeypatch, {})
+    calls = _mock_catalog_get(monkeypatch)
+    client_version = router_module._lowest_codex_version(
+        router_module._codex_catalog_executables()
+    )
+    router_module._fetch_codex_catalog("router-secret", client_version=client_version)
+    assert calls == [{}]
+
+
+def test_codex_catalog_uses_the_callers_client_version(monkeypatch):
+    _mock_codex_client_versions(monkeypatch, {"path": "0.99.0"})
+    calls = _mock_catalog_get(monkeypatch)
+    router_module._fetch_codex_catalog("router-secret", client_version="0.177.0")
+    assert calls == [{"params": {"client_version": "0.177.0"}}]
+
+
+def test_codex_catalog_explicit_none_omits_the_client_version(monkeypatch):
+    _mock_codex_client_versions(monkeypatch, {"path": "0.178.0"})
+    calls = _mock_catalog_get(monkeypatch)
+    router_module._fetch_codex_catalog("router-secret", client_version=None)
+    assert calls == [{}]
+
+
+def test_codex_version_reads_once_per_executable(monkeypatch):
+    calls = []
+
+    def run(args, **_kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, "codex-cli 0.178.0\n", "")
+
+    monkeypatch.setattr(router_module.codex_default.subprocess, "run", run)
+    executable = "/fake/codex-cache-test"
+
+    assert router_module.codex_default.version(executable) == "0.178.0"
+    assert router_module.codex_default.version(executable) == "0.178.0"
+    assert calls == [[executable, "--version"]]
+
+
+def _fake_codex_executable(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\n")
+    return path
+
+
+@pytest.mark.posix_only(reason="app bundles are a macOS layout")
+def test_every_installed_desktop_app_counts_toward_the_lowest_version(
+    tmp_path, monkeypatch
+):
+    # ChatGPT and Codex can both be installed; each reads the shared catalog.
+    chatgpt = tmp_path / "ChatGPT.app"
+    codex_app = tmp_path / "Codex.app"
+    newer = _fake_codex_executable(chatgpt / "Contents/Resources/codex-cli/bin/codex")
+    older = _fake_codex_executable(codex_app / "Contents/Resources/codex")
+    monkeypatch.setattr(router_module.sys, "platform", "darwin")
+    monkeypatch.setattr(router_module, "_CODEX_APP_LOCATIONS", (chatgpt, codex_app))
+    monkeypatch.setattr(router_module.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(
+        router_module.codex_default,
+        "version",
+        lambda executable: {str(newer): "0.178.0", str(older): "0.174.0"}[executable],
+    )
+
+    assert router_module._codex_app_bundled_cli() == newer
+    assert router_module._codex_catalog_client_version() == "0.174.0"
+
+
+def test_codex_version_key_orders_numerically_and_ignores_suffixes():
+    # 0.99 < 0.178 numerically, though not lexically; a suffix changes
+    # nothing, since Router gates on the major/minor release only.
+    key = router_module._codex_version_key
+    assert key("0.99.0") < key("0.178.0")
+    assert key("0.177.0-alpha.1") == key("0.177.0")
+    assert key("0.177.9") < key("0.178.0-alpha.1")
+
+
+def test_lowest_codex_version_is_the_lowest_not_the_first(monkeypatch):
+    versions = {
+        "/fake/codex-a": "0.178.0",
+        "/fake/codex-b": "0.177.0",
+        "/fake/codex-c": "0.179.0",
+    }
+    monkeypatch.setattr(
+        router_module.codex_default,
+        "version",
+        lambda executable: versions[executable],
+    )
+    executables = list(versions)
+    assert router_module._lowest_codex_version(executables) == "0.177.0"
+    assert router_module._lowest_codex_version(executables[::-1]) == "0.177.0"
+
+
+@pytest.mark.posix_only(reason="the binary under test is reached through a symlink")
+def test_a_symlinked_codex_binary_is_versioned_once(tmp_path, monkeypatch):
+    real = _fake_codex_executable(tmp_path / "real" / "codex")
+    link = tmp_path / "link" / "codex"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(real)
+    monkeypatch.setattr(router_module.shutil, "which", lambda _name: str(link))
+    monkeypatch.setattr(router_module, "_codex_app_bundled_clis", lambda: [real])
+    calls = []
+
+    def version(executable):
+        calls.append(executable)
+        return "0.178.0"
+
+    monkeypatch.setattr(router_module.codex_default, "version", version)
+
+    assert router_module._codex_catalog_client_version() == "0.178.0"
+    assert len(calls) == 1
 
 
 def test_configure_codex_preserves_unrelated_config_and_is_idempotent(
@@ -13335,8 +13527,8 @@ def test_codex_app_alone_supplies_the_harness_prompt(tmp_path, monkeypatch):
     assert config["model_instructions_file"] == str(instructions.resolve())
     # The app's own binary, reading its shipped catalog rather than whatever
     # provider the shared config already selects.
-    assert commands[0][0] == str(app / "Contents/Resources/codex-cli/bin/codex")
-    assert "--bundled" in commands[0]
+    bundled = next(command for command in commands if "--bundled" in command)
+    assert bundled[0] == str(app / "Contents/Resources/codex-cli/bin/codex")
 
 
 def test_a_codex_on_path_is_preferred_over_the_app_for_the_prompt(

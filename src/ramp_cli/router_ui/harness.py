@@ -106,7 +106,11 @@ def _models(current: Connection):
     choices = [(model.metadata.display_name, model.id) for model in models]
     org_values = {model.id for model in models if _is_org_workload(model)}
     if current.client == "codex":
-        catalog = router._fetch_codex_catalog(current.key, base_url=current.base_url)
+        catalog = router._fetch_codex_catalog(
+            current.key,
+            base_url=current.base_url,
+            client_version=router._codex_catalog_client_version(),
+        )
         choices = [
             (model.get("display_name") or model["slug"], model["slug"])
             for model in catalog["models"]

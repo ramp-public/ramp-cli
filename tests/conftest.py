@@ -131,6 +131,8 @@ def isolated_config(
         "ramp_cli.admin_defaults.fallback_model", lambda *_args, **_kwargs: None
     )
     router._bundled_codex_catalog_from.cache_clear()
+    # A test's fake Codex version must not answer the next test's reads.
+    router.codex_default.version.cache_clear()
     # Codex discovers personal skills in ~/.agents independently of CODEX_HOME.
     home = tmp_path / "home"
     monkeypatch.setenv("HOME", str(home))

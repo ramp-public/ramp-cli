@@ -32,6 +32,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterator
+from functools import lru_cache
 from pathlib import Path
 
 from ramp_cli.config.settings import config_dir
@@ -61,29 +62,39 @@ def builtin_default_model(executable: str | Path | None = None) -> str | None:
     executable = str(executable) if executable else shutil.which("codex")
     if not executable:
         return None
-    version = _version(executable)
-    if version is None:
+    codex_version = version(executable)
+    if codex_version is None:
         return None
     cache = _read_cache()
-    cached = cache.get(version)
+    cached = cache.get(codex_version)
     if isinstance(cached, str) and cached:
         return cached
     model = _probe(executable)
     if model is not None:
-        _write_cache({**cache, version: model})
+        _write_cache({**cache, codex_version: model})
     return model
 
 
-def _version(executable: str) -> str | None:
+@lru_cache(maxsize=None)
+def version(executable: str) -> str | None:
+    """The version ``executable`` reports, cached per executable path.
+
+    Setup reads the version of every Codex binary that shares one catalog,
+    and the answer cannot change while this process lives, so repeat
+    lookups reuse the first run instead of spawning ``--version`` again.
+    None when the binary is missing, fails, or reports nothing parseable.
+    """
     try:
         result = subprocess.run(
             [executable, "--version"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=_VERSION_TIMEOUT_SECONDS,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, UnicodeError, subprocess.SubprocessError):
         return None
     match = re.search(r"\b\d+\.\d+\.\d+\S*", result.stdout)
     if result.returncode != 0 or match is None:

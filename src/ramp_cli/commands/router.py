@@ -1160,16 +1160,23 @@ def _installed_clients() -> tuple[str, ...]:
     )
 
 
-def _codex_app_bundled_cli() -> Path | None:
-    """Locate the Codex CLI bundled inside Codex or ChatGPT on this Mac."""
+def _codex_app_bundled_clis() -> list[Path]:
+    """The Codex CLI bundled inside each installed Codex or ChatGPT app."""
     if sys.platform != "darwin":
-        return None
+        return []
+    found: list[Path] = []
     for location in _CODEX_APP_LOCATIONS:
         for relative_path in _CODEX_APP_BUNDLED_CLIS:
             bundled_cli = location / relative_path
             if bundled_cli.is_file():
-                return bundled_cli
-    return None
+                found.append(bundled_cli)
+                break
+    return found
+
+
+def _codex_app_bundled_cli() -> Path | None:
+    """Locate the Codex CLI bundled inside Codex or ChatGPT on this Mac."""
+    return next(iter(_codex_app_bundled_clis()), None)
 
 
 def _codex_app_installed() -> bool:
@@ -9029,7 +9036,15 @@ def _configure_conductor(
     # unreachable Router leaves no partial setup behind, and the lock never
     # waits on the network.
     vendored_codex = conductor.vendored_binary("codex")
-    fetched_catalog = _fetch_codex_catalog(api_key, base_url=base_url)
+    # The isolated home's only reader is the vendored binary, so only its
+    # version gates what Router sends.
+    fetched_catalog = _fetch_codex_catalog(
+        api_key,
+        base_url=base_url,
+        client_version=_lowest_codex_version(
+            [vendored_codex] if vendored_codex.is_file() else []
+        ),
+    )
     router_catalog = _render_codex_catalog(
         fetched_catalog,
         default_model,
@@ -12687,7 +12702,12 @@ def _refresh_codex_models(
     receipt follows, so the Codex hooks put back the current default.
     """
     # Discovery before the lock, as in _configure_codex.
-    router_catalog = _fetch_codex_catalog(api_key, base_url=base_url)
+    # The version subprocesses stay outside the lock too.
+    router_catalog = _fetch_codex_catalog(
+        api_key,
+        base_url=base_url,
+        client_version=_codex_catalog_client_version(),
+    )
     compact_models = (
         _fetch_models(api_key, model_view="compact", base_url=base_url)
         if _configured_codex_model_view(path) == "compact"
@@ -12816,7 +12836,15 @@ def _refresh_conductor_models(
 ) -> None:
     """Rewrite the isolated Codex home's catalog and ``model``; nothing else."""
     vendored_codex = conductor.vendored_binary("codex")
-    fetched_catalog = _fetch_codex_catalog(api_key, base_url=base_url)
+    # The isolated home's only reader is the vendored binary, so only its
+    # version gates what Router sends.
+    fetched_catalog = _fetch_codex_catalog(
+        api_key,
+        base_url=base_url,
+        client_version=_lowest_codex_version(
+            [vendored_codex] if vendored_codex.is_file() else []
+        ),
+    )
     router_catalog = _render_codex_catalog(
         fetched_catalog,
         default_model,
@@ -14134,13 +14162,76 @@ def _serves_responses(model: dict) -> bool:
     return not isinstance(surfaces, list) or "responses" in surfaces
 
 
-def _fetch_codex_catalog(api_key: str, *, base_url: str | None = None) -> CodexCatalog:
+def _resolved_executable_path(executable: str | Path) -> Path:
+    """A binary's real path, so a symlink and its target count once."""
+    try:
+        return Path(executable).resolve()
+    except (OSError, RuntimeError):
+        return Path(executable).absolute()
+
+
+def _codex_version_key(version: str) -> tuple[int, ...]:
+    """Order Codex versions numerically (0.99 below 0.178) by major.minor.patch.
+
+    ``codex_default.version`` only returns strings that start with all three;
+    any prerelease suffix is ignored, as Router gates on major/minor alone.
+    """
+    match = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
+    return tuple(int(part) for part in match.groups()) if match else (0, 0, 0)
+
+
+def _lowest_codex_version(executables: Iterable[str | Path]) -> str | None:
+    """The lowest version among ``executables``.
+
+    None when any executable's version is unreadable, or when there are
+    none: best-effort, so callers omit ``client_version`` in either case.
+    """
+    versions: list[str] = []
+    seen: set[Path] = set()
+    for executable in executables:
+        if not executable:
+            continue
+        resolved = _resolved_executable_path(executable)
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        reported = codex_default.version(str(executable))
+        if reported is None:
+            return None
+        versions.append(reported)
+    if not versions:
+        return None
+    return min(versions, key=_codex_version_key)
+
+
+def _codex_catalog_executables() -> list[str | Path]:
+    """The Codex binaries that read the shared Router catalog: PATH and every app."""
+    path_codex = shutil.which("codex")
+    return [*([path_codex] if path_codex else []), *_codex_app_bundled_clis()]
+
+
+def _codex_catalog_client_version() -> str | None:
+    """The shared catalog's ``client_version``: its readers' lowest version."""
+    return _lowest_codex_version(_codex_catalog_executables())
+
+
+def _fetch_codex_catalog(
+    api_key: str,
+    *,
+    base_url: str | None = None,
+    client_version: str | None,
+) -> CodexCatalog:
     """Fetch Router's exact provider-specific catalog for Codex Desktop.
 
     Codex stores every provider in one shared cache. Saving the same catalog
     Router serves dynamically makes the active provider authoritative, so a
     first-party refresh cannot replace Router's model picker with OpenAI's.
     ``ramp router refresh`` rewrites this snapshot whenever Router changes.
+
+    ``client_version`` is the Codex version Router gates newer catalog
+    features on, resolved by the caller for the binary or binaries that
+    read the catalog being written: the shared catalog's lowest installed
+    version, or a Conductor vendored binary's own version. None omits it.
     """
     url = f"{(base_url or router_base_url()).rstrip('/')}/models"
     try:
@@ -14152,6 +14243,9 @@ def _fetch_codex_catalog(api_key: str, *, base_url: str | None = None) -> CodexC
                 **_router_telemetry_headers(),
             },
             timeout=10,
+            **(
+                {"params": {"client_version": client_version}} if client_version else {}
+            ),
         )
         response.raise_for_status()
         catalog = response.json()
@@ -14846,7 +14940,12 @@ def _configure_codex(
     # would stall every other config.toml writer, and a user or Codex edit
     # made while this request is in flight can be replaced by the stale
     # pre-request copy.
-    router_catalog = _fetch_codex_catalog(api_key, base_url=base_url)
+    # The version subprocesses stay outside the lock too.
+    router_catalog = _fetch_codex_catalog(
+        api_key,
+        base_url=base_url,
+        client_version=_codex_catalog_client_version(),
+    )
     if strict_model and selected_model not in {
         *(model.id for model in models),
         *(model["slug"] for model in router_catalog["models"]),

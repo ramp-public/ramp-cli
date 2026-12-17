@@ -73,7 +73,8 @@ def _mock_models(monkeypatch, models=None, base_url=ROUTER_BASE_URL):
         {**m, "router": m.get("router", _router_metadata(m["id"]))} for m in models
     ]
 
-    def get(url, *, headers, timeout):
+    def get(url, *, headers, timeout, params=None):
+        get.params_requests.append(params)
         if url.endswith("/claude-code-statusline") or url.endswith("/codex-cost-hook"):
             return httpx.Response(404, request=httpx.Request("GET", url))
         if url.endswith("/session-usage/usage/balance?include_strategy_settings=true"):
@@ -108,6 +109,8 @@ def _mock_models(monkeypatch, models=None, base_url=ROUTER_BASE_URL):
         )
 
     monkeypatch.setattr("ramp_cli.commands.router.httpx.get", get)
+    get.params_requests = []
+    return get
 
 
 def _configure(runner=None):
@@ -994,6 +997,44 @@ def test_conductor_non_gpt_defaults_keep_the_full_override_window(
         row = json.loads(path.read_text())["models"][0]
         assert row["context_window"] == default
         assert row["max_context_window"] == window
+
+
+@pytest.mark.posix_only(
+    reason="Conductor runs only on macOS and its wrappers are POSIX shell scripts"
+)
+def test_conductor_codex_catalog_sends_the_vendored_codex_version(
+    monkeypatch, tmp_path
+):
+    get = _mock_models(monkeypatch)
+    home = conductor.conductor_home()
+    home.mkdir(parents=True)
+    vendored = conductor.vendored_binary("codex")
+    vendored.parent.mkdir(parents=True)
+    vendored.write_text("#!/bin/sh\n")
+    path_codex = tmp_path / "bin" / "codex"
+    path_codex.parent.mkdir(parents=True)
+    path_codex.write_text("#!/bin/sh\n")
+    monkeypatch.setattr(
+        router_module.shutil,
+        "which",
+        lambda name: str(path_codex) if name == "codex" else None,
+    )
+    # PATH Codex reports lower than the vendored binary: sending the
+    # vendored version proves only the vendored binary was consulted.
+    monkeypatch.setattr(
+        router_module.codex_default,
+        "version",
+        lambda executable: {
+            str(vendored.resolve()): "0.177.0",
+            str(path_codex.resolve()): "0.99.0",
+        }[str(Path(executable).resolve())],
+    )
+
+    result = _configure()
+
+    assert result.exit_code == 0, result.output
+    assert {"client_version": "0.177.0"} in get.params_requests
+    assert {"client_version": "0.99.0"} not in get.params_requests
 
 
 def test_configure_conductor_writes_the_vendored_harness_prompt(monkeypatch):
