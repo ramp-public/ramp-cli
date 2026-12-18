@@ -9,7 +9,6 @@ updates, and go away only with the last setup.
 from __future__ import annotations
 
 import json
-import os
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
@@ -335,9 +334,12 @@ def test_scheduled_sync_rerenders_the_agent_for_an_updated_binary(
     assert result.exit_code == 0, result.output
     arguments = _plist(tmp_path)["ProgramArguments"]
     assert arguments[arguments.index("--build") + 1] == schedule.agent_build(agent)
-    target = f"gui/{os.getuid()}/{schedule.AGENT_LABEL}"
-    assert ("launchctl", "kill", "SIGTERM", target) in launchd.calls
-    assert ("bootout", schedule.AGENT_LABEL) not in launchd.verbs()
+    assert [verb for verb, _ in launchd.verbs()] == [
+        "print",
+        "bootout",
+        "bootstrap",
+        "kickstart",
+    ]
     assert "--port" in arguments
     # Nothing to check: the agent stays idle until its daily recheck.
     manifest = json.loads(schedule.manifest_path().read_text())

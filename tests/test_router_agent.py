@@ -30,6 +30,7 @@ pytestmark = pytest.mark.posix_only(
 _REAL_INSTALL = schedule.install
 _REAL_UNINSTALL = schedule.uninstall
 _REAL_UPDATE_AGENT = schedule.update_agent
+_REAL_RUN = schedule._run
 
 
 def test_helper_url_round_trips_to_the_real_router_url():
@@ -617,20 +618,61 @@ def test_listener_upgrade_waits_for_throttle_and_stream(monkeypatch, tmp_path, l
     monkeypatch.setattr(subprocess, "Popen", lambda args, **kw: spawned.append(args))
     _REAL_INSTALL()
     assert spawned[0][1:] == ["router", "agent", "restart-when-idle", "42"]
-    assert ("kill", schedule.AGENT_LABEL) not in launchd.verbs()
+    assert ("bootout", schedule.AGENT_LABEL) not in launchd.verbs()
     health.update(uptime_seconds=6, active_requests=1)
 
     def finish_stream(_seconds):
         assert health["active_requests"] == 1
-        assert ("kill", schedule.AGENT_LABEL) not in launchd.verbs()
+        assert ("bootout", schedule.AGENT_LABEL) not in launchd.verbs()
         health.update(active_requests=0)
 
     monkeypatch.setattr(schedule.time, "sleep", finish_stream)
     schedule.restart_when_idle(42)
     assert health["active_requests"] == 0
-    assert launchd.verbs().count(("kill", schedule.AGENT_LABEL)) == 1
-    assert ("bootout", schedule.AGENT_LABEL) not in launchd.verbs()
+    assert [verb for verb, _ in launchd.verbs()] == [
+        "print",
+        "bootout",
+        "bootstrap",
+        "kickstart",
+    ]
     assert schedule.agent_build(agent) in _plist(tmp_path)["ProgramArguments"]
+
+
+def test_listener_upgrade_retries_bootstrap_after_bootout(
+    monkeypatch, tmp_path, launchd
+):
+    _tagging(True)
+    _REAL_INSTALL()
+    agent = schedule.agent_executable()
+    agent.write_text("new build")
+    launchd.calls.clear()
+    monkeypatch.setattr(router_repo, "health", lambda: None)
+    sleeps = []
+    monkeypatch.setattr(schedule.time, "sleep", sleeps.append)
+    orig_run = launchd.run
+    bootstrap_attempts = 0
+
+    def flaky_bootstrap(*command: str) -> bool:
+        nonlocal bootstrap_attempts
+        if command[:2] == ("launchctl", "bootstrap"):
+            bootstrap_attempts += 1
+            if bootstrap_attempts < 3:
+                launchd.calls.append(command)
+                return False
+        return orig_run(*command)
+
+    monkeypatch.setattr(schedule, "_run", flaky_bootstrap)
+    _REAL_INSTALL()
+    assert bootstrap_attempts == 3
+    assert len(sleeps) == 2
+    assert [verb for verb, _ in launchd.verbs()] == [
+        "print",
+        "bootout",
+        "bootstrap",
+        "bootstrap",
+        "bootstrap",
+        "kickstart",
+    ]
 
 
 def test_an_updated_binary_reloads_the_agent(monkeypatch, tmp_path, launchd):
@@ -1095,3 +1137,84 @@ def test_another_config_root_never_replaces_the_installed_agent(
     _tagging(True)
     _REAL_UPDATE_AGENT()
     assert plist.read_bytes() == installed
+
+
+def test_agent_reload_retries_transient_bootstrap_failures_after_bootout(
+    monkeypatch, tmp_path, launchd
+):
+    _REAL_INSTALL()
+    _tagging(True)
+    launchd.calls.clear()
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(schedule.time, "sleep", sleeps.append)
+    failures_remaining = {"count": 2}
+    original_run = launchd.run
+
+    def flaky_run(*command: str) -> bool:
+        if command[:2] == ("launchctl", "bootstrap") and failures_remaining["count"]:
+            launchd.calls.append(command)
+            failures_remaining["count"] -= 1
+            return False
+        return original_run(*command)
+
+    monkeypatch.setattr(schedule, "_run", flaky_run)
+    _REAL_UPDATE_AGENT()
+
+    assert [verb for verb, _ in launchd.verbs()] == [
+        "print",
+        "bootout",
+        "bootstrap",
+        "bootstrap",
+        "bootstrap",
+        "kickstart",
+    ]
+    assert sleeps == list(schedule._LAUNCHD_BOOTSTRAP_RETRY_DELAYS[:2])
+    assert schedule.AGENT_LABEL in launchd.loaded
+    assert not schedule.log_path().exists()
+
+
+def test_agent_reload_logs_launchctl_error_detail_when_bootstrap_keeps_failing(
+    monkeypatch, tmp_path, launchd
+):
+    _REAL_INSTALL()
+    _tagging(True)
+    sleeps: list[float] = []
+    monkeypatch.setattr(schedule.time, "sleep", sleeps.append)
+    monkeypatch.setattr(schedule, "_run", _REAL_RUN)
+
+    def fake_subprocess_run(command, **_kwargs):
+        if command[:2] == ("launchctl", "bootstrap"):
+            return subprocess.CompletedProcess(
+                command, 5, b"", b"Bootstrap failed: 5: Input/output error\n"
+            )
+        return subprocess.CompletedProcess(command, 0, b"", b"")
+
+    monkeypatch.setattr(schedule.subprocess, "run", fake_subprocess_run)
+    _REAL_UPDATE_AGENT()
+
+    assert sleeps == list(schedule._LAUNCHD_BOOTSTRAP_RETRY_DELAYS)
+    logged = schedule.log_path().read_text(encoding="utf-8")
+    assert (
+        "could not load the Ramp Router agent with launchctl "
+        "(exit 5: Bootstrap failed: 5: Input/output error)" in logged
+    )
+
+
+def test_codex_loopback_ca_bundle_does_not_trigger_agent_reload(
+    monkeypatch, tmp_path, launchd
+):
+    _REAL_INSTALL()
+    launchd.calls.clear()
+
+    bundle = schedule.config_dir() / schedule.codex_tls.BUNDLE
+    bundle.parent.mkdir(parents=True, exist_ok=True)
+    bundle.write_text("-----BEGIN CERTIFICATE-----\n", encoding="utf-8")
+    monkeypatch.setenv("SSL_CERT_FILE", str(bundle))
+
+    _REAL_INSTALL()
+
+    assert ("bootout", schedule.AGENT_LABEL) not in launchd.verbs()
+    assert schedule.ca_files() == []
+    assert schedule.EXTRA_CA_ENV not in _plist(tmp_path)["EnvironmentVariables"]
+    assert "SSL_CERT_FILE" not in json.loads(schedule.env_file_path().read_text())

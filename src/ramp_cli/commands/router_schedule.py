@@ -33,6 +33,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -157,7 +158,11 @@ def _job_environment() -> dict[str, str]:
             value = value.strip()
         if not value:
             continue
-        if name in CA_ENV_VARS or name == AGENT_PATH_ENV:
+        if name in CA_ENV_VARS:
+            value = str(Path(value).expanduser().absolute())
+            if _is_codex_ca_bundle(value):
+                continue
+        elif name == AGENT_PATH_ENV:
             value = str(Path(value).expanduser().absolute())
         elif name in _PATH_LOCATION_ENVS:
             # Readers expand ~ themselves. Relative values are joined, not
@@ -411,6 +416,11 @@ def clear_manifest() -> None:
         installed.unlink(missing_ok=True)
 
 
+def _is_codex_ca_bundle(path: str) -> bool:
+    codex_bundle = os.path.abspath(str(config_dir() / codex_tls.BUNDLE))
+    return os.path.normcase(os.path.abspath(path)) == os.path.normcase(codex_bundle)
+
+
 def ca_files() -> list[str]:
     """CA bundles the agent trusts: those seen before plus any set right now.
 
@@ -427,7 +437,14 @@ def ca_files() -> list[str]:
         value = os.environ.get(name, "").strip()
         if value:
             seen.append(os.path.abspath(os.path.expanduser(value)))
-    files = [f for f in dict.fromkeys(seen) if os.path.isfile(f)]
+    # Codex hooks inherit SSL_CERT_FILE pointing at Ramp's own loopback CA
+    # bundle; treating it as a corporate CA would rewrite the plist and boot
+    # out the agent mid-session.
+    files = [
+        f
+        for f in dict.fromkeys(seen)
+        if not _is_codex_ca_bundle(f) and os.path.isfile(f)
+    ]
     if files != known:
         with contextlib.suppress(OSError):
             path = _agent_settings_path()
@@ -750,17 +767,31 @@ def _listener_idle(health: dict) -> bool:
     return sockets.returncode == 0 and names == [f"n127.0.0.1:{port}"]
 
 
-def _restart_listener(target: str, content: bytes) -> None:
-    if _run("launchctl", "kill", "SIGTERM", target):
-        _write_if_changed(_agent_plist_path(), content)
-    else:
-        log_failure("could not signal the Ramp Router agent for upgrade")
+def _reload_agent_launchd(
+    domain: str, plist: Path, content: bytes, *, loaded: bool
+) -> None:
+    target = f"{domain}/{AGENT_LABEL}"
+    if loaded:
+        _run("launchctl", "bootout", target)
+    _write_if_changed(plist, content)
+    if _launchd_disabled(AGENT_LABEL):
+        # The user turned it off in Login Items: loading would fail, and only
+        # the user (or an MDM login-items profile) can turn it back on.
+        log_failure(f"the Ramp Router agent is off; {LOGIN_ITEMS_HINT}")
+        return
+    if not _bootstrap_launchd(
+        domain, plist, "could not load the Ramp Router agent with launchctl"
+    ):
+        return
+    # RunAtLoad and KeepAlive spawns wait while the domain is in launchd's
+    # on-demand-only mode; a demand spawn starts the agent regardless.
+    _run("launchctl", "kickstart", target)
 
 
 def restart_when_idle(pid: int) -> None:
     if sys.platform != "darwin":
         return
-    target = f"gui/{os.getuid()}/{AGENT_LABEL}"
+    domain = f"gui/{os.getuid()}"
     ramp = ramp_executable()
     agent = agent_executable(ramp)
     if not ramp or not agent:
@@ -771,9 +802,10 @@ def restart_when_idle(pid: int) -> None:
             return
         while time.monotonic() < deadline:
             with _schedule_lock():
-                if not _agent_plist_path().exists():
+                plist = _agent_plist_path()
+                if not plist.exists():
                     return
-                previous = _agent_plist_path().read_bytes()
+                previous = plist.read_bytes()
                 content = render_agent_plist(agent, ramp, _listener_port())
                 if previous == content or not _listener_build_changed(
                     previous, content
@@ -783,7 +815,7 @@ def restart_when_idle(pid: int) -> None:
                 if not health or health["pid"] != pid:
                     return
                 if _listener_idle(health):
-                    _restart_listener(target, content)
+                    _reload_agent_launchd(domain, plist, content, loaded=True)
                     return
             time.sleep(1)
     log_failure("Router listener still busy; deferring upgrade until the next refresh")
@@ -804,33 +836,23 @@ def _install_agent_launchd(content: bytes) -> None:
         return
     if loaded and _listener_build_changed(previous, content):
         health = router_repo.health()
-        if not health:
-            _run("launchctl", "kickstart", target)
-        elif _listener_idle(health):
-            _restart_listener(target, content)
-        elif ramp := ramp_executable():
-            subprocess.Popen(
-                [str(ramp), "router", "agent", "restart-when-idle", str(health["pid"])],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-        return
-    _write_if_changed(plist, content)
-    if loaded:
-        _run("launchctl", "bootout", target)
-    if _launchd_disabled(AGENT_LABEL):
-        # The user turned it off in Login Items: loading would fail, and only
-        # the user (or an MDM login-items profile) can turn it back on.
-        log_failure(f"the Ramp Router agent is off; {LOGIN_ITEMS_HINT}")
-        return
-    if not _run("launchctl", "bootstrap", domain, str(plist)):
-        log_failure("could not load the Ramp Router agent with launchctl")
-        return
-    # RunAtLoad and KeepAlive spawns wait while the domain is in launchd's
-    # on-demand-only mode; a demand spawn starts the agent regardless.
-    _run("launchctl", "kickstart", target)
+        if health and not _listener_idle(health):
+            if ramp := ramp_executable():
+                subprocess.Popen(
+                    [
+                        str(ramp),
+                        "router",
+                        "agent",
+                        "restart-when-idle",
+                        str(health["pid"]),
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            return
+    _reload_agent_launchd(domain, plist, content, loaded=loaded)
 
 
 def _install_agent_systemd(service: str, socket: str | None = None) -> None:
@@ -1275,7 +1297,28 @@ def render_systemd(executable: Path, log: Path, env_file: Path) -> tuple[str, st
     return service, timer
 
 
+_LAUNCHD_BOOTSTRAP_RETRY_DELAYS = (0.1, 0.25, 0.5, 1.0, 2.0)
+_LAST_RUN_ERROR = threading.local()
+
+
+def _bootstrap_launchd(domain: str, plist: Path, failure_message: str) -> bool:
+    # launchctl bootout tears down services and their sockets asynchronously;
+    # an immediate bootstrap can fail with EIO/EALREADY until teardown finishes.
+    _LAST_RUN_ERROR.detail = None
+    if _run("launchctl", "bootstrap", domain, str(plist)):
+        return True
+    for delay in _LAUNCHD_BOOTSTRAP_RETRY_DELAYS:
+        time.sleep(delay)
+        _LAST_RUN_ERROR.detail = None
+        if _run("launchctl", "bootstrap", domain, str(plist)):
+            return True
+    detail = getattr(_LAST_RUN_ERROR, "detail", None)
+    log_failure(f"{failure_message} ({detail})" if detail else failure_message)
+    return False
+
+
 def _run(*command: str) -> bool:
+    _LAST_RUN_ERROR.detail = None
     try:
         environment = None
         if command[:2] == ("systemctl", "--user"):
@@ -1296,9 +1339,19 @@ def _run(*command: str) -> bool:
             check=False,
             env=environment,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as exc:
+        _LAST_RUN_ERROR.detail = f"{type(exc).__name__}: {exc}"
         return False
-    return result.returncode == 0
+    if result.returncode != 0:
+        stderr = (result.stderr or b"").decode("utf-8", errors="replace").strip()
+        first_line = stderr.splitlines()[0] if stderr else ""
+        _LAST_RUN_ERROR.detail = (
+            f"exit {result.returncode}: {first_line}"
+            if first_line
+            else f"exit {result.returncode}"
+        )
+        return False
+    return True
 
 
 def _launchd_paths() -> tuple[Path, str]:
@@ -1469,8 +1522,9 @@ def _install_launchd() -> None:
 
 
 def _bootstrap(domain: str, plist: Path) -> None:
-    if not _run("launchctl", "bootstrap", domain, str(plist)):
-        log_failure("could not load the scheduled router sync with launchctl")
+    _bootstrap_launchd(
+        domain, plist, "could not load the scheduled router sync with launchctl"
+    )
 
 
 def _install_systemd() -> None:
