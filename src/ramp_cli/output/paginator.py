@@ -147,7 +147,7 @@ class ToolPaginator:
 
         raw_items, new_cursor = self._fetch(cursor)
         if not raw_items:
-            self._cursors[self._page_idx] = None
+            self._cursors[self._page_idx] = new_cursor if new_cursor != cursor else None
             self._render()
             return
 
