@@ -406,7 +406,7 @@ def test_a_queued_change_is_due_once_cursor_has_closed(cursor_setup, monkeypatch
     _edit_settings_row(lambda settings: settings.update(useOpenAIKey=False))
     router_module._write_agent_manifest(router_module._scheduled_sync_connections())
     manifest = json.loads(schedule.manifest_path().read_text())
-    assert manifest["due_at"] > time.time() + 3600
+    assert manifest["due_at"] > time.time() + 3000
 
 
 def test_a_revoked_cursor_key_does_not_loop_with_another_healthy_connection(
@@ -436,7 +436,7 @@ def test_a_revoked_cursor_key_does_not_loop_with_another_healthy_connection(
     # Even with another healthy connection, manifest does not force immediate rerun.
     router_module._write_agent_manifest([cursor_conn, other])
     manifest = json.loads(schedule.manifest_path().read_text())
-    assert manifest["due_at"] > now + 3600
+    assert manifest["due_at"] >= now + schedule.SCHEDULED_SYNC_SECONDS
 
 
 def test_a_refresh_keeps_chosen_levels_with_the_opt_in(cursor_setup, monkeypatch):

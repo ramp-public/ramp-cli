@@ -1,10 +1,10 @@
-"""Background CLI updates from the Router agent's daily sync.
+"""Background CLI updates from the Router agent's scheduled sync.
 
 The Ramp Router Mac app runs `ramp --no-input update` before it updates
 itself. Without the app (or on Linux), the CLI only shows "run `ramp update`",
 and the Router agent keeps running a release that may lack tagging fixes. The
 agent's scheduled sync already runs on those machines, so it runs the same
-update at most once a day. With --background the update's refresh only updates
+update at most once every 2 hours. With --background the update's refresh only updates
 model lists, so nobody's changed settings are reset behind their back.
 
 Supported targets:
@@ -56,7 +56,7 @@ STATE_FILE = "router-auto-update.json"
 RESTART_MARKER_FILE = "router-agent-restart"
 # Where install-public.sh unpacks the CLI; ~/.local/bin/ramp links into it.
 INSTALLER_LIB_DIR = Path(".local") / "lib" / "ramp-cli"
-ATTEMPT_INTERVAL_SECONDS = 24 * 60 * 60
+ATTEMPT_INTERVAL_SECONDS = 2 * 60 * 60
 # The app allows its installer 300 seconds; the update also runs a refresh.
 TIMEOUT_SECONDS = 600
 GATE_PATH = "/self-service/cli-auto-update"
@@ -340,6 +340,8 @@ def _run_bounded(
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
         "env": env,
     }
     if sys.platform == "win32":
@@ -398,7 +400,7 @@ def maybe_update(now: float | None = None) -> None:
         now = time.time() if now is None else now
         if not _attempt_due(now):
             return
-        # Recorded first, so a failing or hanging update is tried once a day,
+        # Recorded first, so a failing or hanging update is tried once per interval,
         # not on every tick.
         _record_attempt(now)
         latest = _newer_version(is_npm=install_method == "npm")

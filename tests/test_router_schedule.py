@@ -512,7 +512,7 @@ def test_revocation_clears_pending_retries_and_keeps_the_agent_idle(
     assert not {"retry_connections", "retry_after", "retry_delay"} & state.keys()
     manifest = json.loads(schedule.manifest_path().read_text())
     until = now["value"] + schedule.FULL_REFRESH_SECONDS
-    assert manifest["due_at"] == until
+    assert manifest["due_at"] == now["value"] + schedule.SCHEDULED_SYNC_SECONDS
     assert manifest["connections"][0]["skip_until"] == until
     assert _sync().exit_code == 0
     assert _state() == state
@@ -990,7 +990,7 @@ def test_partial_refresh_retains_unavailable_connections_for_retry(
     monkeypatch.setattr(schedule, "agent_executable", lambda: tmp_path / "agent")
     router_module._write_agent_manifest([_CONNECTION, other])
     manifest = json.loads(schedule.manifest_path().read_text())
-    assert manifest["due_at"] == delayed["retry_after"]
+    assert manifest["due_at"] == now["value"] + schedule.SCHEDULED_SYNC_SECONDS
     assert manifest["due_at"] > now["value"]
     assert _sync().exit_code == 0
     assert _state() == delayed  # an early tick neither retries nor extends the backoff

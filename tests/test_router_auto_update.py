@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import httpx
@@ -13,7 +14,7 @@ from ramp_cli import version_check
 from ramp_cli.commands import router, router_auto_update, router_schedule, update
 from ramp_cli.commands.router_schedule import SCHEDULED_ENV
 
-DAY = 24 * 60 * 60
+CHECK_INTERVAL = 2 * 60 * 60
 
 
 def _executable(path: Path, target: Path | None = None) -> Path:
@@ -111,15 +112,15 @@ def updates(monkeypatch, tmp_path):
 
 @pytest.mark.posix_only(reason="the background update is macOS/Linux only")
 @pytest.mark.parametrize("platform", ["darwin", "linux"])
-def test_installer_copy_updates_once_a_day_and_restarts_the_agent(
+def test_installer_copy_updates_every_two_hours_and_restarts_the_agent(
     updates, monkeypatch, platform
 ):
     installed, calls = updates
     monkeypatch.setattr(router_auto_update.sys, "platform", platform)
 
     router_auto_update.maybe_update(now=1_000.0)
-    router_auto_update.maybe_update(now=1_000.0 + DAY - 1)
-    router_auto_update.maybe_update(now=1_000.0 + DAY)
+    router_auto_update.maybe_update(now=1_000.0 + CHECK_INTERVAL - 1)
+    router_auto_update.maybe_update(now=1_000.0 + CHECK_INTERVAL)
 
     assert [command for command, _ in calls] == [
         [str(installed), "--no-input", "update", "--background"]
@@ -226,9 +227,9 @@ def test_update_is_skipped_unless_router_allows_it(updates, gate, answers):
 
     assert calls == []
     assert gate.reported == []
-    # The skipped attempt still counts, so Router is asked once a day.
+    # The skipped attempt still counts, so Router is asked once per interval.
     asked = len(gate.asked)
-    router_auto_update.maybe_update(now=1_000.0 + DAY - 1)
+    router_auto_update.maybe_update(now=1_000.0 + CHECK_INTERVAL - 1)
     assert len(gate.asked) == asked
 
 
@@ -608,3 +609,29 @@ def test_windows_git_bash_standalone_install_without_cmd_launcher_is_recognized(
     monkeypatch.setattr(update, "_installed_executable", lambda: missing_cmd)
 
     assert router_auto_update._installer_managed_executable() == exe.resolve()
+
+
+def test_run_bounded_decodes_utf8_output_under_posix_locale(monkeypatch):
+    seen_kwargs: dict = {}
+    real_popen = subprocess.Popen
+
+    def capture_popen(command, **kwargs):
+        seen_kwargs.update(kwargs)
+        return real_popen(command, **kwargs)
+
+    monkeypatch.setattr(router_auto_update.subprocess, "Popen", capture_popen)
+    result = router_auto_update._run_bounded(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.buffer.write('Update available: v0.2.132 \\u2192 v0.2.134\\n'.encode('utf-8') + b'\\xff')",
+        ],
+        env={"LC_ALL": "C", "LANG": "C"},
+        timeout=10,
+    )
+
+    assert seen_kwargs["encoding"] == "utf-8"
+    assert seen_kwargs["errors"] == "replace"
+    assert result.returncode == 0
+    assert "Update available: v0.2.132 \u2192 v0.2.134" in result.stdout
+    assert "\ufffd" in result.stdout

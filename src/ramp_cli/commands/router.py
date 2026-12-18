@@ -6340,6 +6340,7 @@ def _write_agent_manifest(
             due_at = max(due_at, min(entry["skip_until"] for entry in entries))
         if renew_at is not None:
             due_at = min(due_at, renew_at)
+        due_at = min(due_at, now + router_schedule.SCHEDULED_SYNC_SECONDS)
         unsupported_due_at = router_sync_module.cooldown_due_at()
         if isinstance(retry_after, int | float):
             # Rust checks this deadline independently of due_at. An expired

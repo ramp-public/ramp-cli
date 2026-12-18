@@ -97,6 +97,7 @@ SCHEDULED_ENV = "RAMP_ROUTER_SCHEDULED_RUN"
 # Conductor's Codex wrapper parks the user's own CODEX_HOME here before pointing
 # CODEX_HOME at its isolated home (router.CONDUCTOR_ORIGINAL_CODEX_HOME_ENV).
 _CONDUCTOR_ORIGINAL_CODEX_HOME_ENV = "RAMP_CONDUCTOR_ORIGINAL_CODEX_HOME"
+SCHEDULED_SYNC_SECONDS = 60 * 60
 FULL_REFRESH_SECONDS = 24 * 60 * 60
 _FALLBACK_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 # Retry a failed scheduled refresh after an hour rather than on every tick,

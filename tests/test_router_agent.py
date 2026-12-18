@@ -531,7 +531,7 @@ def test_manifest_lists_each_version_request_with_what_was_applied(
     path = schedule.manifest_path()
     assert_mode(path, 0o600)
     manifest = json.loads(path.read_text())
-    assert manifest["due_at"] == now - 3600 + schedule.FULL_REFRESH_SECONDS
+    assert manifest["due_at"] == now + schedule.SCHEDULED_SYNC_SECONDS
     first, second = manifest["connections"]
     assert first["checks"] == [
         {"kind": "sync", "url": "https://router.test/v1/client/sync-version"},
@@ -575,7 +575,7 @@ def test_no_refreshable_connections_stay_idle(monkeypatch, launchd, state):
 
     manifest = json.loads(schedule.manifest_path().read_text())
     assert manifest["connections"] == []
-    assert manifest["due_at"] == now + schedule.FULL_REFRESH_SECONDS
+    assert manifest["due_at"] == now + schedule.SCHEDULED_SYNC_SECONDS
 
 
 def test_no_manifest_without_the_agent(monkeypatch, tmp_path, launchd):
@@ -601,7 +601,7 @@ def test_manifest_legacy_cooldown_respects_retry_backoff(
         [router_module._SyncConnection("https://router.test/v1", "key")]
     )
     manifest = json.loads(schedule.manifest_path().read_text())
-    assert manifest["due_at"] == now + retry_delay
+    assert manifest["due_at"] == now + min(retry_delay, schedule.SCHEDULED_SYNC_SECONDS)
     assert manifest["unsupported_due_at"] == now + max(cooldown_offset, retry_delay)
 
 
