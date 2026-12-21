@@ -146,18 +146,29 @@ function modelBaseURL(api: RouterApi, routerBaseURL: string): string {
     : routerBaseURL
 }
 
+// Recent Claude models accept only adaptive thinking, whatever a stale host
+// catalog says. An Anthropic model the host doesn't list is assumed to be a
+// continuation of them.
+function requiresAdaptiveThinking(model: RouterModel, native?: NativeModel): boolean {
+  const major = /^claude-(?:opus|sonnet|haiku|fable)-(\d+)/.exec(model.id)?.[1]
+  if (major !== undefined && Number(major) >= 5) return true
+  return native === undefined && model.routerOwner === "anthropic"
+}
+
 function withNativeModelMetadata(model: RouterModel, native?: NativeModel): RouterModel {
   if (native?.promptCache && model.routerOwner !== "other") {
     model = { ...model, promptCache: { ...native.promptCache, ...model.promptCache } }
   }
   if (model.api === "anthropic-messages") {
     const compat = { ...native?.compat, ...model.compat }
-    // Opus 5.5 rejects budget-based and disabled thinking.
-    if (model.id === "claude-opus-5-5") {
+    // Adaptive-only models reject budget-based and disabled thinking.
+    if (requiresAdaptiveThinking(model, native)) {
       return {
         ...model,
         reasoning: true,
-        thinkingLevelMap: { ...model.thinkingLevelMap, off: null },
+        // Anthropic's effort scale starts at "low"; Router may still advertise
+        // "minimal", which Pi would send (off clamps up to it) and Anthropic rejects.
+        thinkingLevelMap: { ...model.thinkingLevelMap, off: null, minimal: "low" },
         compat: { ...compat, forceAdaptiveThinking: true },
       }
     }

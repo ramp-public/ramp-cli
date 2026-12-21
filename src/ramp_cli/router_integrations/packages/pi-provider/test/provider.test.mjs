@@ -1472,7 +1472,9 @@ describe("Pi provider extension", () => {
     const [provider] = registered.mock.calls[0].arguments
     assert.deepEqual(provider.getModels().map((model) => model.id), [id, terra.id, "claude-user-only-fixture"])
     const [model, terraModel, userOnly] = provider.getModels()
-    assert.equal(userOnly.compat?.forceAdaptiveThinking, undefined)
+    // User overrides aren't native authority, so this model counts as unknown
+    // and is assumed to need adaptive thinking.
+    assert.equal(userOnly.compat?.forceAdaptiveThinking, true)
     assert.deepEqual(model.promptCache, native.promptCache)
     assert.deepEqual(terraModel.promptCache, terra.promptCache)
     assert.equal(fetcher.mock.calls.length, 1)

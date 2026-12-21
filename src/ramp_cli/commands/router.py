@@ -789,6 +789,8 @@ def _discover_codex_gateway(
     api_key: str,
     executable: str | Path | None,
     rollback: contextlib.ExitStack,
+    *,
+    model_view: str | None = None,
 ) -> _CodexGateway | None:
     # A custom Router deployment must never be able to opt itself into
     # receiving a user's ChatGPT token by advertising this capability.
@@ -823,11 +825,17 @@ def _discover_codex_gateway(
     if credentials is None:
         return None
     endpoint, token, trust_changed = credentials
+    view = model_view or (
+        "all" if receipt.get(CODEX_MODEL_VIEW_KEY) == "all" else "compact"
+    )
     return _CodexGateway(
         endpoint,
         token,
         not receipt.get(CODEX_GATEWAY_VERSION) and _codex_chatgpt_login(executable),
-        trust_changed or receipt.get(CODEX_GATEWAY_VERSION) != 2 or provider is None,
+        trust_changed
+        or receipt.get(CODEX_GATEWAY_VERSION) != 2
+        or provider is None
+        or provider.get("http_headers", {}).get(claude_code.MODEL_VIEW_HEADER) != view,
         rollback,
     )
 
@@ -870,6 +878,10 @@ def _apply_codex_gateway(
     model: str,
     caps: str | None,
 ) -> str:
+    view = "all" if receipt.get(CODEX_MODEL_VIEW_KEY) == "all" else "compact"
+    config = _with_codex_discovery_headers(
+        config, tomllib.loads(config), caps, model_view=view
+    )
     chunks = _config_chunks(config)
     data = tomllib.loads(config)
     providers = data["model_providers"]
@@ -892,6 +904,7 @@ def _apply_codex_gateway(
             GATEWAY_CLIENT_HEADER: CODEX_CLIENT_NAME,
             claude_code.RAMP_CLI_VERSION_HEADER: __version__,
             "X-Gateway-Key": gateway.token,
+            claude_code.MODEL_VIEW_HEADER: view,
             **({claude_code.CONTEXT_WINDOW_CAPS_HEADER: caps} if caps else {}),
         }
     )
@@ -3323,7 +3336,6 @@ def _run_configure(
                 )
                 result["model_view"] = _configured_codex_model_view(path)
                 if result["provider"] == CODEX_GATEWAY:
-                    result["model_view"] = "all"
                     catalog = None
                 if catalog is not None:
                     result["models_visible"] = sum(
@@ -12206,11 +12218,13 @@ def _rewrite_codex_root_model(
     return None
 
 
-_CODEX_HTTP_HEADERS_LINE = re.compile(r"^\s*http_headers\s*=")
+_CODEX_HTTP_HEADERS_LINE = re.compile(r"""^\s*(["']?)http_headers\1\s*=""")
 
 
-def _with_codex_caps_header(config: str, data: dict, marker: str | None) -> str:
-    """The Codex config with Router's provider echoing ``marker``.
+def _with_codex_discovery_headers(
+    config: str, data: dict, marker: str | None, *, model_view: str | None = None
+) -> str:
+    """Update Router's live discovery headers.
 
     Only the provider's ``http_headers`` line changes, and only when the
     result parses to the same document apart from that header; otherwise the
@@ -12228,6 +12242,8 @@ def _with_codex_caps_header(config: str, data: dict, marker: str | None) -> str:
     }
     if marker is not None:
         headers[claude_code.CONTEXT_WINDOW_CAPS_HEADER] = marker
+    if model_view is not None:
+        headers[claude_code.MODEL_VIEW_HEADER] = model_view
     if headers == provider["http_headers"]:
         return config
     expected = {
@@ -13059,9 +13075,10 @@ def _refresh_codex_models(
             if router_settings.harness_widget_enabled()
             else _without_managed_cost_hook(existing, receipt)
         )
-        config = _with_codex_caps_header(
-            config, tomllib.loads(config), _context_window_caps(router_catalog)
-        )
+        if gateway is None:
+            config = _with_codex_discovery_headers(
+                config, tomllib.loads(config), _context_window_caps(router_catalog)
+            )
         if existing_data.get("model") != default_model:
             config = _with_root_model(
                 path, config, tomllib.loads(config), default_model
@@ -13136,7 +13153,7 @@ def _refresh_conductor_models(
     catalog_path = codex_home / CODEX_ROUTER_CATALOG
     if _changed(catalog_path, router_catalog):
         writes.append((catalog_path, router_catalog))
-    config = _with_codex_caps_header(
+    config = _with_codex_discovery_headers(
         existing, data, _context_window_caps(fetched_catalog)
     )
     if data.get("model") != default_model:
@@ -15267,7 +15284,13 @@ def _configure_codex(
             path.parent / "ramp-router-state.json"
         ).get(CODEX_GATEWAY_VERSION):
             gateway = _discover_codex_gateway(
-                path, router_catalog, base_url, api_key, codex_executable, rollback
+                path,
+                router_catalog,
+                base_url,
+                api_key,
+                codex_executable,
+                rollback,
+                model_view=model_view,
             )
         configured = _configure_codex_in_lock(
             path,

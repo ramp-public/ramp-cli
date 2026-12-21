@@ -15388,6 +15388,8 @@ def test_codex_gateway_setup_and_upgrade(tmp_path, monkeypatch, signed_in):
     assert "auth" in providers["ramp-router"]
     gateway = providers["ramp-router-siwc"]
     assert gateway["name"] == "Ramp Router"
+    for provider in (gateway, providers["ramp-router"]):
+        assert provider["http_headers"]["X-Gateway-Model-View"] == "compact"
     tls_port = json.loads(identity.read_text())["port"]
     assert tls_port == 47318
     endpoint = repo.wrap_url(ROUTER_BASE_URL, tls_port).replace("http://", "https://")
@@ -15528,15 +15530,25 @@ def test_codex_gateway_setup_and_upgrade(tmp_path, monkeypatch, signed_in):
         assert path.read_text() == before
         _mock_models(monkeypatch, codex_gateway=True)
     chosen = "ramp-router" if signed_in else "ramp-router-siwc"
+    receipt = json.loads(receipt_path.read_text())
+    receipt["codex_model_view"] = "all"
+    receipt_path.write_text(json.dumps(receipt))
     path.write_text(
-        path.read_text().replace(
+        path.read_text()
+        .replace("http_headers =", '"http_headers" =', 1)
+        .replace(
             f'model_provider = "{config["model_provider"]}"',
             f'model_provider = "{chosen}"',
         )
     )
     _refresh_agents()
+    changed_view = json.loads(signal.read_text())["restart_required_at"]
+    assert changed_view > migrated
+    migrated = changed_view
     _background_refresh(monkeypatch)
     assert tomllib.loads(path.read_text())["model_provider"] == chosen
+    for provider in tomllib.loads(path.read_text())["model_providers"].values():
+        assert provider["http_headers"]["X-Gateway-Model-View"] == "all"
     assert path.read_text().count("[model_providers.ramp-router-siwc]") == 1
     saved_identity = json.loads(identity.read_text())
     assert json.loads(signal.read_text())["restart_required_at"] == migrated
