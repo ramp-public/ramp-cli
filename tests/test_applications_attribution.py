@@ -27,6 +27,8 @@ def transport(monkeypatch):
     real_client = httpx.Client
 
     def handle(request):
+        if request.url.path.endswith("/challenge"):
+            return httpx.Response(404)
         requests.append(request)
         status = statuses.pop(0) if statuses else 202
         return httpx.Response(status, content=b"{}")

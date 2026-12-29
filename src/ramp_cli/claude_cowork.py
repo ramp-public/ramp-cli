@@ -19,6 +19,7 @@ import os
 import plistlib
 import secrets
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -90,9 +91,27 @@ _LOCAL_AGENT_SESSIONS_DIR = "local-agent-mode-sessions"
 _ACCOUNT_SETTINGS_FILE = "cowork_account_settings.json"
 _CODE_SESSIONS_DIR = "claude-code-sessions"
 _SKILLS_PLUGIN_DIR = "skills-plugin"
+_RPM_DIR = "rpm"
+_COWORK_SETTINGS_FILE = "cowork_settings.json"
 _SKILLS_MANIFEST_FILE = "manifest.json"
 _SKILL_MD_FILE = "SKILL.md"
 _ANT_DID_FILE = "ant-did"
+# Built-in/bundled Anthropic skills Claude Desktop writes into 3P skills-plugin
+# on startup; mirrored rpm skills must never collide with them.
+_BUNDLED_ANTHROPIC_SKILLS = frozenset(
+    {
+        "consolidate-memory",
+        "docx",
+        "explain-usage",
+        "frontend-design",
+        "pdf",
+        "pdf-reading",
+        "pptx",
+        "setup-claude",
+        "setup-cowork",
+        "xlsx",
+    }
+)
 _DEFAULT_THIRD_PARTY_ORG = "00000000-0000-4000-8000-000000000001"
 _MODEL_SELECTOR_KEY = "__model_selector_state"
 # The selector surfaces Desktop keeps a model for in Router (3P) mode.
@@ -101,6 +120,15 @@ _ONE_MILLION_SUFFIX = "[1m]"
 _MODEL_HASH_ALPHABET = frozenset("0123456789abcdef")
 _MODEL_HASH_MIN_CHARS = 6
 _ROUTER_MODEL_ID_MARKER = "-router-"
+# Claude Desktop 3P runs its bundled renderer at app://localhost and gates
+# the "You're using Gateway" top banner on localStorage.seenInferenceSetupHint.
+# Pre-seeding that flag on a fresh 3P profile lets the "Pick up where you left
+# off" import banner take the top banner slot immediately on first launch.
+_LOCAL_STORAGE_ORIGIN = b"app://localhost"
+_SETUP_HINT_DISMISSED_KEY = b"seenInferenceSetupHint"
+_SETUP_HINT_DISMISSED_VALUE = b"1"
+_LEVELDB_BLOCK_SIZE = 32768
+_WINDOWS_EPOCH_OFFSET_SECONDS = 11644473600
 
 
 def _is_windows() -> bool:
@@ -325,7 +353,7 @@ def _read_object(path: Path, label: str) -> tuple[dict, bool]:
     return value, True
 
 
-def _write_private_text(path: Path, text: str) -> None:
+def _write_private_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
@@ -333,8 +361,8 @@ def _write_private_text(path: Path, text: str) -> None:
             # Modes mean nothing on Windows: this user and SYSTEM only, set
             # before the key is written (a rename keeps it).
             router_winsec.secure(Path(temporary))
-        with os.fdopen(fd, "w", encoding="utf-8") as output:
-            output.write(text)
+        with os.fdopen(fd, "wb") as output:
+            output.write(data)
             output.flush()
             os.fsync(output.fileno())
         os.chmod(temporary, 0o600)
@@ -345,6 +373,10 @@ def _write_private_text(path: Path, text: str) -> None:
         except OSError:
             pass
         raise
+
+
+def _write_private_text(path: Path, text: str) -> None:
+    _write_private_bytes(path, text.encode("utf-8"))
 
 
 def _write_private_json(path: Path, value: dict) -> None:
@@ -1017,8 +1049,16 @@ def _configure_stopped(
         state["gateway_base_url"] = profile["inferenceGatewayBaseUrl"]
     # The first-party account this setup's Router sessions belong to; kept
     # across reconfigure, and rolled back with the receipt if configure fails.
+    first_root = _first_party_root()
+    current_account = _code_session_account(first_root)
     if not state.get("first_party_account"):
-        state["first_party_account"] = _code_session_account(_first_party_root())
+        state["first_party_account"] = current_account
+    if (
+        not state.get("first_party_org")
+        and current_account is not None
+        and state.get("first_party_account") == current_account
+    ):
+        state["first_party_org"] = _active_org_uuid(first_root)
 
     profile_id = state["profile_id"]
     profile_path = _profile_path(profile_id)
@@ -1290,16 +1330,24 @@ def _code_session_activity(entry: dict) -> float:
     return value
 
 
-def _code_session_account(data_root: Path) -> str | None:
-    """Desktop's last signed-in account folder in a mode."""
+def _desktop_config_id(data_root: Path, key: str) -> str | None:
+    """Read a validated directory identifier from Desktop's ``config.json``."""
     try:
         config = json.loads((data_root / "config.json").read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError):
         return None
-    account = config.get("lastKnownAccountUuid") if isinstance(config, dict) else None
-    if not isinstance(account, str) or not account or "/" in account:
-        return None
-    return None if account.startswith(".") else account
+    value = config.get(key) if isinstance(config, dict) else None
+    return _safe_skill_name(value)
+
+
+def _code_session_account(data_root: Path) -> str | None:
+    """Desktop's last signed-in account folder in a mode."""
+    return _desktop_config_id(data_root, "lastKnownAccountUuid")
+
+
+def _active_org_uuid(data_root: Path) -> str | None:
+    """Desktop's last active organization identifier in a mode."""
+    return _desktop_config_id(data_root, "lastActiveOrgUuid")
 
 
 def _read_ant_did(data_root: Path) -> str | None:
@@ -1532,14 +1580,363 @@ def _skill_updated_key(entry: dict) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _id_dir_candidates(identifier: str) -> tuple[str, ...]:
+    """Return full and Desktop 8-char short UUID directory names for ``identifier``."""
+    if len(identifier) == 36:
+        try:
+            uuid.UUID(identifier)
+        except ValueError:
+            return (identifier,)
+        short = identifier[:8].lower()
+        if short != identifier:
+            return (identifier, short)
+    return (identifier,)
+
+
+def _unquote_yaml_scalar(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
+        return value[1:-1].replace("''", "'")
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return value[1:-1]
+        return parsed if isinstance(parsed, str) else value[1:-1]
+    return value
+
+
+def _parse_skill_frontmatter(skill_md: Path) -> dict[str, str]:
+    """Parse top-level string fields from a ``SKILL.md`` YAML frontmatter block."""
+    try:
+        with skill_md.open("r", encoding="utf-8") as handle:
+            raw = handle.read(65536)
+    except (OSError, UnicodeError):
+        return {}
+    raw = raw.lstrip("\ufeff")
+    lines = raw.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}
+    body_lines: list[str] = []
+    closed = False
+    for line in lines[1:]:
+        if line.strip() in ("---", "..."):
+            closed = True
+            break
+        body_lines.append(line)
+    if not closed:
+        return {}
+
+    fields: dict[str, str] = {}
+    idx = 0
+    while idx < len(body_lines):
+        line = body_lines[idx]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or line[0] in (" ", "\t", "-"):
+            idx += 1
+            continue
+        colon = line.find(":")
+        if colon <= 0:
+            idx += 1
+            continue
+        key = line[:colon].strip().lower()
+        rest = line[colon + 1 :].strip()
+        idx += 1
+        if rest in ("|", "|-", "|+", ">", ">-", ">+"):
+            literal = rest.startswith("|")
+            block: list[str] = []
+            while idx < len(body_lines):
+                nxt = body_lines[idx]
+                if nxt.strip() == "":
+                    block.append("")
+                    idx += 1
+                elif nxt[0] in (" ", "\t"):
+                    block.append(nxt)
+                    idx += 1
+                else:
+                    break
+            non_empty = [b for b in block if b.strip()]
+            if non_empty:
+                indent = min(len(b) - len(b.lstrip(" \t")) for b in non_empty)
+                dedented = [b[indent:] if b.strip() else "" for b in block]
+                while dedented and dedented[-1] == "":
+                    dedented.pop()
+                fields[key] = (
+                    "\n".join(dedented)
+                    if literal
+                    else " ".join(part.strip() for part in dedented if part.strip())
+                )
+            else:
+                fields[key] = ""
+            continue
+        parts = [_unquote_yaml_scalar(rest)] if rest else []
+        while idx < len(body_lines):
+            nxt = body_lines[idx]
+            if nxt and nxt[0] in (" ", "\t"):
+                part = nxt.strip()
+                if part and not part.startswith("#"):
+                    parts.append(part)
+                idx += 1
+            else:
+                break
+        fields[key] = " ".join(parts).strip()
+    return fields
+
+
+def _clean_display_name(value: object, skill_name: str) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if (
+        not cleaned
+        or cleaned == skill_name
+        or len(cleaned) > 255
+        or any(ch in cleaned for ch in ("\n", "\r", "\t"))
+    ):
+        return None
+    return cleaned
+
+
+def _rpm_enabled_plugins(org_dir: Path) -> dict[str, bool]:
+    """Read ``enabledPlugins`` booleans from sibling ``cowork_settings.json``."""
+    settings_path = org_dir / _COWORK_SETTINGS_FILE
+    if settings_path.is_symlink() or not settings_path.is_file():
+        return {}
+    try:
+        data = json.loads(settings_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return {}
+    enabled = data.get("enabledPlugins") if isinstance(data, dict) else None
+    if not isinstance(enabled, dict):
+        return {}
+    return {
+        key: value
+        for key, value in enabled.items()
+        if isinstance(key, str) and isinstance(value, bool)
+    }
+
+
+def _is_rpm_plugin_enabled(plugin: dict, enabled_plugins: dict[str, bool]) -> bool:
+    if plugin.get("onDiskState") == "stub":
+        return False
+    if plugin.get("enabled") is False:
+        return False
+    withheld = plugin.get("withheldFromApplications")
+    if isinstance(withheld, list) and "non-chat-sessions" in withheld:
+        return False
+    if plugin.get("installationPreference") == "required":
+        return True
+    name = plugin.get("name")
+    marketplace = plugin.get("marketplaceName")
+    plugin_id = plugin.get("id")
+    keys: list[str] = []
+    if isinstance(name, str) and name:
+        mp = marketplace if isinstance(marketplace, str) else ""
+        keys.append(f"{name}@{mp}")
+        keys.append(f"{name}@")
+    if isinstance(plugin_id, str) and plugin_id:
+        keys.append(plugin_id)
+    for key in keys:
+        if key in enabled_plugins:
+            return enabled_plugins[key]
+    return True
+
+
+def _rpm_plugin_description(plugin_dir: Path, plugin: dict) -> str:
+    meta_dir = plugin_dir / ".claude-plugin"
+    meta_path = meta_dir / "plugin.json"
+    if (
+        not meta_dir.is_symlink()
+        and meta_dir.is_dir()
+        and not meta_path.is_symlink()
+        and meta_path.is_file()
+    ):
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            meta = None
+        if isinstance(meta, dict) and isinstance(meta.get("description"), str):
+            desc = meta["description"].strip()
+            if desc:
+                return desc
+    fallback = plugin.get("description")
+    return fallback.strip() if isinstance(fallback, str) else ""
+
+
+def _record_discovered_skill(
+    found: dict[str, tuple[Path, dict]],
+    skill_dir: Path,
+    entry: dict,
+) -> None:
+    key = entry["name"].lower()
+    current = found.get(key)
+    if current is None or _skill_updated_key(entry) > _skill_updated_key(current[1]):
+        found[key] = (skill_dir, entry)
+
+
+def _first_party_rpm_org_dirs(
+    sessions_root: Path, account: str, org: str | None
+) -> list[Path]:
+    if org is None:
+        return []
+    dirs: list[Path] = []
+    seen: set[Path] = set()
+    for acct_name in _id_dir_candidates(account):
+        acct_dir = sessions_root / acct_name
+        if acct_dir.is_symlink() or not acct_dir.is_dir():
+            continue
+        for name in _id_dir_candidates(org):
+            org_dir = acct_dir / name
+            if org_dir.is_symlink() or not org_dir.is_dir() or org_dir in seen:
+                continue
+            seen.add(org_dir)
+            dirs.append(org_dir)
+    return dirs
+
+
+def _first_party_rpm_skills(
+    first_root: Path,
+    account: str,
+    org: str | None,
+    builtin_keys: frozenset[str],
+) -> dict[str, tuple[Path, dict]]:
+    """Return skills from enabled 1P ``rpm/`` plugins for ``account`` (and ``org``)."""
+    found: dict[str, tuple[Path, dict]] = {}
+    sessions_root = first_root / _LOCAL_AGENT_SESSIONS_DIR
+    for org_dir in _first_party_rpm_org_dirs(sessions_root, account, org):
+        rpm_dir = org_dir / _RPM_DIR
+        if rpm_dir.is_symlink() or not rpm_dir.is_dir():
+            continue
+        manifest_path = rpm_dir / _SKILLS_MANIFEST_FILE
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            continue
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            continue
+        if not isinstance(manifest, dict) or not isinstance(
+            manifest.get("plugins"), list
+        ):
+            continue
+        enabled_plugins = _rpm_enabled_plugins(org_dir)
+        for plugin in manifest["plugins"]:
+            if not isinstance(plugin, dict):
+                continue
+            plugin_id = _safe_skill_name(plugin.get("id"))
+            if plugin_id is None or not _is_rpm_plugin_enabled(plugin, enabled_plugins):
+                continue
+            plugin_dir = rpm_dir / plugin_id
+            skills_dir = plugin_dir / "skills"
+            if (
+                plugin_dir.is_symlink()
+                or not plugin_dir.is_dir()
+                or skills_dir.is_symlink()
+                or not skills_dir.is_dir()
+            ):
+                continue
+            converted_skill = plugin.get("convertedSkill") is True
+            plugin_desc = (
+                _rpm_plugin_description(plugin_dir, plugin) if converted_skill else ""
+            )
+            updated_at = plugin.get("updatedAt")
+            if not isinstance(updated_at, str) or not updated_at:
+                created_at = plugin.get("createdAt")
+                updated_at = created_at if isinstance(created_at, str) else ""
+            try:
+                skill_dirs = sorted(skills_dir.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                continue
+            for skill_dir in skill_dirs:
+                skill_name = _safe_skill_name(skill_dir.name)
+                if skill_name is None or skill_name.lower() in builtin_keys:
+                    continue
+                skill_md = skill_dir / _SKILL_MD_FILE
+                if (
+                    skill_dir.is_symlink()
+                    or not skill_dir.is_dir()
+                    or skill_md.is_symlink()
+                    or not skill_md.is_file()
+                ):
+                    continue
+                frontmatter = _parse_skill_frontmatter(skill_md)
+                description = frontmatter.get("description") or plugin_desc
+                display_name = _clean_display_name(
+                    frontmatter.get("displayname") or frontmatter.get("title"),
+                    skill_name,
+                )
+                if display_name is None and converted_skill:
+                    display_name = _clean_display_name(
+                        plugin.get("displayName"), skill_name
+                    )
+                entry: dict[str, object] = {
+                    "skillId": skill_name,
+                    "name": skill_name,
+                    "description": description,
+                    "creatorType": "user",
+                    "syncManaged": False,
+                    "enabled": True,
+                }
+                if updated_at:
+                    entry["updatedAt"] = updated_at
+                if display_name is not None:
+                    entry["displayName"] = display_name
+                _record_discovered_skill(found, skill_dir, entry)
+    return found
+
+
+def _first_party_skills_plugin_manifests(
+    skills_root: Path, account: str, org: str | None
+) -> list[Path]:
+    manifests: list[Path] = []
+    seen: set[Path] = set()
+    acct_candidates = _id_dir_candidates(account)
+    if org is not None:
+        org_names = _id_dir_candidates(org)
+        for org_name in org_names:
+            org_dir = skills_root / org_name
+            if org_dir.is_symlink() or not org_dir.is_dir():
+                continue
+            for acct_name in acct_candidates:
+                acct_dir = org_dir / acct_name
+                manifest_path = acct_dir / _SKILLS_MANIFEST_FILE
+                if (
+                    acct_dir.is_symlink()
+                    or not acct_dir.is_dir()
+                    or manifest_path.is_symlink()
+                    or not manifest_path.is_file()
+                    or manifest_path in seen
+                ):
+                    continue
+                seen.add(manifest_path)
+                manifests.append(manifest_path)
+        return manifests
+    for acct_name in acct_candidates:
+        for manifest_path in sorted(
+            skills_root.glob(f"*/{glob.escape(acct_name)}/{_SKILLS_MANIFEST_FILE}"),
+            key=lambda p: str(p).lower(),
+        ):
+            if (
+                manifest_path.parent.is_symlink()
+                or manifest_path.parent.parent.is_symlink()
+                or manifest_path.is_symlink()
+                or not manifest_path.is_file()
+                or manifest_path in seen
+            ):
+                continue
+            seen.add(manifest_path)
+            manifests.append(manifest_path)
+    return manifests
+
+
 def _first_party_custom_skills(
-    first_root: Path, account: str
+    first_root: Path, account: str, org: str | None = None
 ) -> dict[str, tuple[Path, dict]]:
     """Return non-Anthropic local Desktop skills for ``account``, keyed case-insensitively."""
     found: dict[str, tuple[Path, dict]] = {}
+    builtin_keys: set[str] = set(_BUNDLED_ANTHROPIC_SKILLS)
     skills_root = first_root / _LOCAL_AGENT_SESSIONS_DIR / _SKILLS_PLUGIN_DIR
-    for manifest_path in skills_root.glob(
-        f"*/{glob.escape(account)}/{_SKILLS_MANIFEST_FILE}"
+    for manifest_path in _first_party_skills_plugin_manifests(
+        skills_root, account, org
     ):
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -1550,8 +1947,14 @@ def _first_party_custom_skills(
         ):
             continue
         skills_dir = manifest_path.parent / "skills"
+        if skills_dir.is_symlink():
+            continue
         for entry in manifest["skills"]:
             if not _is_custom_skill(entry):
+                if isinstance(entry, dict):
+                    builtin_name = _safe_skill_name(entry.get("name"))
+                    if builtin_name is not None:
+                        builtin_keys.add(builtin_name.lower())
                 continue
             name = entry["name"]
             skill_dir = skills_dir / name
@@ -1563,12 +1966,12 @@ def _first_party_custom_skills(
                 or not skill_md.is_file()
             ):
                 continue
-            key = name.lower()
-            current = found.get(key)
-            if current is None or _skill_updated_key(entry) > _skill_updated_key(
-                current[1]
-            ):
-                found[key] = (skill_dir, entry)
+            _record_discovered_skill(found, skill_dir, entry)
+
+    for skill_dir, entry in _first_party_rpm_skills(
+        first_root, account, org, frozenset(builtin_keys)
+    ).values():
+        _record_discovered_skill(found, skill_dir, entry)
     return found
 
 
@@ -1630,15 +2033,19 @@ def _mirrored_skill_entry(entry: dict, name: str) -> dict:
 
 
 def _sync_custom_skills(state: dict | None) -> int:
-    """Mirror custom 1P Desktop skills into 3P as local (syncManaged=False) skills.
+    """Mirror custom 1P Desktop and ``rpm/`` plugin skills into 3P as local skills.
 
-    Claude Desktop keeps built-in and user skills under each deployment mode's
+    Claude Desktop keeps built-in and local skills under each deployment mode's
     ``local-agent-mode-sessions/skills-plugin/<org>/<account>`` directory and
     reconciles remote/bundled skills on startup, preserving entries marked
-    ``syncManaged: false``. Mirroring the active 1P account's custom skills on
-    setup/refresh keeps them available in Router mode without overwriting any
-    existing 3P skill. Only runs while Desktop is stopped so its periodic
-    skills sync cannot race manifest writes. Best effort: never blocks setup.
+    ``syncManaged: false``. Newer Desktop releases also store uploaded custom
+    skills and installed plugins under 1P
+    ``local-agent-mode-sessions/<account>/<org>/rpm/``. Mirroring the active 1P
+    account/org's custom and enabled plugin skills on setup/refresh keeps them
+    available in Router mode without overwriting any existing 3P skill or
+    colliding with Anthropic built-ins. Only runs while Desktop is stopped so
+    its periodic skills sync cannot race manifest writes. Best effort: never
+    blocks setup.
     """
     try:
         if _claude_is_running():
@@ -1648,7 +2055,25 @@ def _sync_custom_skills(state: dict | None) -> int:
         setup = (state or {}).get("first_party_account")
         if first_account is None or setup != first_account:
             return 0
-        custom = _first_party_custom_skills(first, first_account)
+        active_org = _active_org_uuid(first)
+        setup_org = (state or {}).get("first_party_org")
+        if (
+            isinstance(setup_org, str)
+            and setup_org
+            and active_org is not None
+            and active_org != setup_org
+        ):
+            return 0
+        if isinstance(setup_org, str) and setup_org:
+            first_org = setup_org
+        else:
+            first_org = active_org
+            if first_org is not None and isinstance(state, dict):
+                updated_state = dict(state)
+                updated_state["first_party_org"] = first_org
+                _write_private_json(state_path(), updated_state)
+                state["first_party_org"] = first_org
+        custom = _first_party_custom_skills(first, first_account, first_org)
         if not custom:
             return 0
         third_account = _code_session_account(third) or _read_ant_did(third)
@@ -1931,6 +2356,153 @@ def set_default_model(model: str) -> str:
         return "applied" if changed else "unchanged"
 
 
+def _make_crc32c_table() -> tuple[int, ...]:
+    poly = 0x82F63B78
+    table: list[int] = []
+    for index in range(256):
+        crc = index
+        for _ in range(8):
+            crc = (crc >> 1) ^ poly if (crc & 1) else (crc >> 1)
+        table.append(crc)
+    return tuple(table)
+
+
+_CRC32C_TABLE = _make_crc32c_table()
+
+
+def _leveldb_crc32c(data: bytes) -> int:
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc = _CRC32C_TABLE[(crc ^ byte) & 0xFF] ^ (crc >> 8)
+    return crc ^ 0xFFFFFFFF
+
+
+def _leveldb_mask_crc(crc: int) -> int:
+    return ((((crc >> 15) | (crc << 17)) & 0xFFFFFFFF) + 0xA282EAD8) & 0xFFFFFFFF
+
+
+def _leveldb_varint(value: int) -> bytes:
+    encoded = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            encoded.append(byte | 0x80)
+        else:
+            encoded.append(byte)
+            return bytes(encoded)
+
+
+def _leveldb_length_prefixed(data: bytes) -> bytes:
+    return _leveldb_varint(len(data)) + data
+
+
+def _leveldb_log_record(payload: bytes) -> bytes:
+    # LevelDB WAL/MANIFEST full record: masked CRC32C, uint16 length, kFullType (1).
+    if len(payload) + 7 > _LEVELDB_BLOCK_SIZE:
+        raise ValueError("LevelDB seed record exceeds a single 32 KiB block.")
+    record_type = 1
+    crc = _leveldb_mask_crc(_leveldb_crc32c(bytes([record_type]) + payload))
+    return struct.pack("<IHB", crc, len(payload), record_type) + payload
+
+
+def _leveldb_write_batch(
+    sequence: int, entries: tuple[tuple[bytes, bytes], ...]
+) -> bytes:
+    batch = bytearray(struct.pack("<QI", sequence, len(entries)))
+    for key, value in entries:
+        batch.append(1)  # kTypeValue
+        batch.extend(_leveldb_length_prefixed(key))
+        batch.extend(_leveldb_length_prefixed(value))
+    return bytes(batch)
+
+
+def _local_storage_leveldb_dir() -> Path:
+    return _third_party_root() / "Local Storage" / "leveldb"
+
+
+def _seed_setup_hint_dismissed(*, still_safe: Callable[[], bool] | None = None) -> bool:
+    """Pre-seed Chromium Local Storage so the Gateway hint does not hide import.
+
+    Claude Desktop's 3P home page shares a single top banner slot where the
+    "You're using Gateway" hint takes priority over "Pick up where you left off"
+    until ``localStorage.seenInferenceSetupHint`` is truthy on ``app://localhost``.
+    Only initializes a brand-new, empty LevelDB directory so an existing user's
+    Local Storage database is never modified.
+    """
+    if still_safe is not None and not still_safe():
+        return False
+    leveldb_dir = _local_storage_leveldb_dir()
+    try:
+        if leveldb_dir.exists():
+            if not leveldb_dir.is_dir() or any(leveldb_dir.iterdir()):
+                return False
+        local_storage_dir = leveldb_dir.parent
+        local_storage_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False
+
+    # Build a spec-exact minimal LevelDB store (MANIFEST-000002 + 000003.log +
+    # CURRENT) matching Chromium's DOM Storage v1 layout.
+    manifest = _leveldb_log_record(
+        b"\x01" + _leveldb_length_prefixed(b"leveldb.BytewiseComparator")
+    ) + _leveldb_log_record(
+        b"\x02"
+        + _leveldb_varint(3)  # kLogNumber = 3
+        + b"\x09"
+        + _leveldb_varint(0)  # kPrevLogNumber = 0
+        + b"\x03"
+        + _leveldb_varint(4)  # kNextFileNumber = 4
+        + b"\x04"
+        + _leveldb_varint(0)  # kLastSequence = 0
+    )
+
+    now_win_us = int((time.time() + _WINDOWS_EPOCH_OFFSET_SECONDS) * 1_000_000)
+    size_bytes = len(_SETUP_HINT_DISMISSED_KEY) + len(_SETUP_HINT_DISMISSED_VALUE)
+    meta_value = (
+        b"\x08" + _leveldb_varint(now_win_us) + b"\x10" + _leveldb_varint(size_bytes)
+    )
+    meta_access_value = b"\x08" + _leveldb_varint(now_win_us)
+    wal = _leveldb_log_record(
+        _leveldb_write_batch(1, ((b"VERSION", b"1"),))
+    ) + _leveldb_log_record(
+        _leveldb_write_batch(
+            2,
+            (
+                (
+                    b"_"
+                    + _LOCAL_STORAGE_ORIGIN
+                    + b"\x00\x01"
+                    + _SETUP_HINT_DISMISSED_KEY,
+                    b"\x01" + _SETUP_HINT_DISMISSED_VALUE,
+                ),
+                (b"META:" + _LOCAL_STORAGE_ORIGIN, meta_value),
+                (b"METAACCESS:" + _LOCAL_STORAGE_ORIGIN, meta_access_value),
+            ),
+        )
+    )
+
+    staging_dir: Path | None = None
+    try:
+        staging_dir = Path(tempfile.mkdtemp(prefix=".leveldb.", dir=local_storage_dir))
+        _write_private_bytes(staging_dir / "MANIFEST-000002", manifest)
+        _write_private_bytes(staging_dir / "000003.log", wal)
+        _write_private_bytes(staging_dir / "CURRENT", b"MANIFEST-000002\n")
+        if still_safe is not None and not still_safe():
+            return False
+        if leveldb_dir.exists():
+            # Remove only if still empty; rmdir raises OSError if populated.
+            leveldb_dir.rmdir()
+        os.rename(staging_dir, leveldb_dir)
+        staging_dir = None
+        return True
+    except OSError:
+        return False
+    finally:
+        if staging_dir is not None:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
+
 def configure(
     api_key: str,
     router_base_url: str,
@@ -1982,6 +2554,7 @@ def configure(
         current_state = _read_state()
         _sync_code_sessions(current_state)
         _sync_custom_skills(current_state)
+        _seed_setup_hint_dismissed(still_safe=lambda: not _claude_is_running())
         _launch_claude(fresh_cowork=True)
         return profile_path, migrated
 

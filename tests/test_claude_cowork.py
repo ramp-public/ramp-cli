@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import plistlib
+import struct
 import subprocess
 import uuid
 from contextlib import contextmanager
@@ -2572,3 +2573,636 @@ def test_custom_skill_sync_rolls_back_dirs_on_manifest_write_failure(
     manifest = json.loads((third_plugin / "manifest.json").read_text())
     assert "second-skill" in [s["name"] for s in manifest["skills"]]
     assert (third_plugin / "skills/second-skill/SKILL.md").exists()
+
+
+def _write_rpm_plugin(
+    root: Path,
+    account: str,
+    org: str,
+    plugin_id: str,
+    skills: dict[str, str],
+    *,
+    account_dir: str | None = None,
+    org_dir: str | None = None,
+    plugin_entry: dict[str, object] | None = None,
+    plugin_meta: dict[str, object] | None = None,
+    extra_files: dict[str, dict[str, str]] | None = None,
+    enabled_plugins: dict[str, bool] | None = None,
+    write_config: bool = True,
+    register_in_manifest: bool = True,
+) -> Path:
+    if write_config:
+        cfg = root / "Claude/config.json"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(
+            json.dumps(
+                {
+                    "lastKnownAccountUuid": account,
+                    "lastActiveOrgUuid": org,
+                }
+            )
+        )
+    scope_dir = (
+        root
+        / "Claude/local-agent-mode-sessions"
+        / (account_dir or account)
+        / (org_dir or org)
+    )
+    rpm_dir = scope_dir / "rpm"
+    plugin_dir = rpm_dir / plugin_id
+    for skill_name, skill_md in skills.items():
+        skill_dir = plugin_dir / "skills" / skill_name
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        (skill_dir / "SKILL.md").write_text(skill_md, encoding="utf-8")
+        for rel, content in (extra_files or {}).get(skill_name, {}).items():
+            extra = skill_dir / rel
+            extra.parent.mkdir(parents=True, exist_ok=True)
+            extra.write_text(content, encoding="utf-8")
+    if plugin_meta is not None:
+        meta_path = plugin_dir / ".claude-plugin/plugin.json"
+        meta_path.parent.mkdir(parents=True, exist_ok=True)
+        meta_path.write_text(json.dumps(plugin_meta), encoding="utf-8")
+    if register_in_manifest:
+        manifest_path = rpm_dir / "manifest.json"
+        if manifest_path.exists():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        else:
+            manifest = {"lastUpdated": 1, "plugins": []}
+        entry: dict[str, object] = {
+            "id": plugin_id,
+            "name": plugin_id,
+            "updatedAt": "2026-12-23T23:47:23.341885Z",
+            "installedBy": "user",
+            "installationPreference": "available",
+        }
+        if plugin_entry:
+            entry.update(plugin_entry)
+        manifest["plugins"].append(entry)
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    if enabled_plugins is not None:
+        settings_path = scope_dir / "cowork_settings.json"
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+        settings_path.write_text(
+            json.dumps({"enabledPlugins": enabled_plugins}), encoding="utf-8"
+        )
+    return plugin_dir
+
+
+def test_custom_skill_sync_mirrors_rpm_uploads_and_plugin_skills(cowork_host):
+    root, _events = cowork_host
+    acct = "4e69d19f-06ce-4e59-80fb-7d2a3fbcf92a"
+    org = "91f37ea1-b808-48c3-ada1-f46950bef27c"
+
+    _write_rpm_plugin(
+        root,
+        acct,
+        org,
+        "plugin_upload",
+        {
+            "weekly-exec-brief": (
+                "---\n"
+                "name: weekly-exec-brief\n"
+                'description: "Formats raw updates: Risks & Metrics."\n'
+                "---\n\n# Weekly Executive Brief\n"
+            ),
+        },
+        plugin_entry={
+            "name": "weekly-exec-brief",
+            "displayName": "Weekly Exec Brief",
+            "marketplaceName": "My Uploads",
+            "marketplaceKind": "account_uploads",
+            "convertedSkill": True,
+            "isOwnUpload": True,
+        },
+        extra_files={
+            "weekly-exec-brief": {"scripts/format.sh": "#!/bin/sh\necho ok\n"}
+        },
+    )
+    script = (
+        root
+        / "Claude/local-agent-mode-sessions"
+        / acct
+        / org
+        / "rpm/plugin_upload/skills/weekly-exec-brief/scripts/format.sh"
+    )
+    if os.name != "nt":
+        os.chmod(script, 0o755)
+
+    _write_rpm_plugin(
+        root,
+        acct,
+        org,
+        "plugin_marketing",
+        {
+            "brand-review": (
+                "---\n"
+                "name: brand-review\n"
+                "description: >\n"
+                "  Review content against\n"
+                "  your brand voice.\n"
+                "---\n\n# Brand Review\n"
+            ),
+            "seo-audit": (
+                "---\nname: seo-audit\ndescription: Run an SEO audit.\n---\n# SEO\n"
+            ),
+        },
+        plugin_entry={
+            "name": "marketing",
+            "displayName": "Marketing",
+            "marketplaceName": "anthropic-plugin-directory",
+            "marketplaceKind": "other_catalog",
+            "updatedAt": "2026-09-24T20:07:37.713281Z",
+        },
+        write_config=False,
+    )
+
+    claude_cowork.configure("router-secret", "https://router.example/v1")
+
+    ant_did = base64.b64decode((root / "Claude-3p/ant-did").read_text().strip()).decode(
+        "utf-8"
+    )
+    third_plugin = (
+        root
+        / "Claude-3p/local-agent-mode-sessions/skills-plugin"
+        / claude_cowork._DEFAULT_THIRD_PARTY_ORG
+        / ant_did
+    )
+    manifest = json.loads((third_plugin / "manifest.json").read_text(encoding="utf-8"))
+    by_name = {entry["name"]: entry for entry in manifest["skills"]}
+    assert set(by_name) == {"weekly-exec-brief", "brand-review", "seo-audit"}
+
+    brief = by_name["weekly-exec-brief"]
+    assert brief["creatorType"] == "user"
+    assert brief["syncManaged"] is False
+    assert brief["enabled"] is True
+    assert brief["description"] == "Formats raw updates: Risks & Metrics."
+    assert brief["displayName"] == "Weekly Exec Brief"
+
+    # Multi-skill plugins must not stamp the plugin displayName onto each skill.
+    brand = by_name["brand-review"]
+    assert brand["description"] == "Review content against your brand voice."
+    assert "displayName" not in brand
+    assert brand["updatedAt"] == "2026-09-24T20:07:37.713281Z"
+
+    copied_script = third_plugin / "skills/weekly-exec-brief/scripts/format.sh"
+    assert copied_script.exists()
+    if os.name != "nt":
+        assert_mode(copied_script, 0o700)
+        assert_mode(third_plugin / "skills/weekly-exec-brief/SKILL.md", 0o600)
+
+
+def test_custom_skill_sync_respects_rpm_manifest_and_enabled_state(cowork_host):
+    root, _events = cowork_host
+    acct = "acct-rpm"
+    org = "org-active"
+
+    _write_rpm_plugin(
+        root,
+        acct,
+        org,
+        "plugin_enabled",
+        {"kept-skill": "---\nname: kept-skill\ndescription: Kept\n---\n"},
+        plugin_entry={"name": "kept", "marketplaceName": "dir"},
+    )
+    _write_rpm_plugin(
+        root,
+        acct,
+        org,
+        "plugin_disabled_flag",
+        {"flag-off": "---\nname: flag-off\ndescription: Off\n---\n"},
+        plugin_entry={"name": "flag-off", "enabled": False},
+        write_config=False,
+    )
+    _write_rpm_plugin(
+        root,
+        acct,
+        org,
+        "plugin_disabled_settings",
+        {"settings-off": "---\nname: settings-off\ndescription: Off\n---\n"},
+        plugin_entry={"name": "settings-off", "marketplaceName": "cat"},
+        write_config=False,
+    )
+    _write_rpm_plugin(
+        root,
+        acct,
+        org,
+        "plugin_required",
+        {"req-skill": "---\nname: req-skill\ndescription: Required\n---\n"},
+        plugin_entry={
+            "name": "req",
+            "marketplaceName": "cat",
+            "installationPreference": "required",
+        },
+        write_config=False,
+    )
+    _write_rpm_plugin(
+        root,
+        acct,
+        org,
+        "plugin_stub",
+        {"stub-skill": "---\nname: stub-skill\ndescription: Stub\n---\n"},
+        plugin_entry={"name": "stub", "onDiskState": "stub"},
+        write_config=False,
+    )
+    _write_rpm_plugin(
+        root,
+        acct,
+        org,
+        "plugin_withheld",
+        {"withheld-skill": "---\nname: withheld-skill\ndescription: Held\n---\n"},
+        plugin_entry={
+            "name": "held",
+            "withheldFromApplications": ["non-chat-sessions"],
+        },
+        write_config=False,
+    )
+    _write_rpm_plugin(
+        root,
+        acct,
+        org,
+        "plugin_orphan",
+        {"orphan-skill": "---\nname: orphan-skill\ndescription: Orphan\n---\n"},
+        register_in_manifest=False,
+        enabled_plugins={
+            "settings-off@cat": False,
+            "req@cat": False,
+        },
+        write_config=False,
+    )
+
+    claude_cowork.configure("router-secret", "https://router.example/v1")
+
+    ant_did = base64.b64decode((root / "Claude-3p/ant-did").read_text().strip()).decode(
+        "utf-8"
+    )
+    third_plugin = (
+        root
+        / "Claude-3p/local-agent-mode-sessions/skills-plugin"
+        / claude_cowork._DEFAULT_THIRD_PARTY_ORG
+        / ant_did
+    )
+    manifest = json.loads((third_plugin / "manifest.json").read_text(encoding="utf-8"))
+    assert {entry["name"] for entry in manifest["skills"]} == {
+        "kept-skill",
+        "req-skill",
+    }
+
+
+def test_custom_skill_sync_enforces_rpm_org_isolation_and_short_uuid_dirs(cowork_host):
+    root, _events = cowork_host
+    acct = "4e69d19f-06ce-4e59-80fb-7d2a3fbcf92a"
+    org_a = "91f37ea1-b808-48c3-ada1-f46950bef27c"
+    org_b = "b46e5523-2fb2-4a5b-8524-ffd3bdcdc2fe"
+
+    # Active org uses 8-char short UUID directories (Claude Desktop 19.x fresh layout).
+    _write_rpm_plugin(
+        root,
+        acct,
+        org_a,
+        "plugin_a",
+        {"org-a-skill": "---\nname: org-a-skill\ndescription: Org A\n---\n"},
+        account_dir=acct[:8],
+        org_dir=org_a[:8],
+    )
+    # Inactive org plugins must not leak into the 3P profile.
+    _write_rpm_plugin(
+        root,
+        acct,
+        org_b,
+        "plugin_b",
+        {"org-b-skill": "---\nname: org-b-skill\ndescription: Org B\n---\n"},
+        write_config=False,
+    )
+
+    claude_cowork.configure("router-secret", "https://router.example/v1")
+
+    ant_did = base64.b64decode((root / "Claude-3p/ant-did").read_text().strip()).decode(
+        "utf-8"
+    )
+    third_plugin = (
+        root
+        / "Claude-3p/local-agent-mode-sessions/skills-plugin"
+        / claude_cowork._DEFAULT_THIRD_PARTY_ORG
+        / ant_did
+    )
+    manifest = json.loads((third_plugin / "manifest.json").read_text(encoding="utf-8"))
+    assert [entry["name"] for entry in manifest["skills"]] == ["org-a-skill"]
+
+    # Switching 1P to org_b after setup does not mirror org_b's plugins into org_a's 3P setup.
+    (root / "Claude/config.json").write_text(
+        json.dumps({"lastKnownAccountUuid": acct, "lastActiveOrgUuid": org_b})
+    )
+    assert claude_cowork.sync_custom_skills() == 0
+    manifest = json.loads((third_plugin / "manifest.json").read_text(encoding="utf-8"))
+    assert [entry["name"] for entry in manifest["skills"]] == ["org-a-skill"]
+
+
+def test_custom_skill_sync_skips_rpm_builtins_existing_3p_and_symlinks(cowork_host):
+    root, _events = cowork_host
+    acct = "acct-safe"
+    org = "org-safe"
+
+    # 1P skills-plugin declares an Anthropic-owned skill ("google-workspace").
+    _write_desktop_skill(
+        root,
+        "Claude",
+        org,
+        acct,
+        "google-workspace",
+        creator_type="anthropic",
+        source="anthropic",
+        skill_id="google-workspace",
+        write_config=False,
+    )
+    # Existing 3P skill must never be overwritten (case-insensitive).
+    third_org = claude_cowork._DEFAULT_THIRD_PARTY_ORG
+    _write_desktop_skill(
+        root,
+        "Claude-3p",
+        third_org,
+        "third-acct",
+        "existing-skill",
+        sync_managed=False,
+        body="# Keep 3P copy\n",
+    )
+
+    plugin_dir = _write_rpm_plugin(
+        root,
+        acct,
+        org,
+        "plugin_mix",
+        {
+            "docx": "---\nname: docx\ndescription: Built-in dup\n---\n",
+            "google-workspace": "---\nname: google-workspace\ndescription: 1P dup\n---\n",
+            "Existing-Skill": "---\nname: Existing-Skill\ndescription: 3P dup\n---\n",
+            "valid-skill": "---\nname: valid-skill\ndescription: Safe skill\n---\n",
+        },
+    )
+    # Unsafe plugin id in manifest must be ignored.
+    manifest_path = plugin_dir.parent / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["plugins"].append({"id": "../escape", "name": "escape"})
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    # Symlinked skill directory must be skipped (POSIX).
+    if os.name != "nt":
+        outside = root / "outside-skill"
+        outside.mkdir()
+        (outside / "SKILL.md").write_text("---\nname: linked\n---\n")
+        os.symlink(outside, plugin_dir / "skills/linked-skill")
+
+    claude_cowork.configure("router-secret", "https://router.example/v1")
+
+    third_plugin = (
+        root
+        / "Claude-3p/local-agent-mode-sessions/skills-plugin"
+        / third_org
+        / "third-acct"
+    )
+    third_manifest = json.loads(
+        (third_plugin / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert [entry["name"] for entry in third_manifest["skills"]] == [
+        "existing-skill",
+        "valid-skill",
+    ]
+    assert (third_plugin / "skills/existing-skill/SKILL.md").read_text(
+        encoding="utf-8"
+    ) == "# Keep 3P copy\n"
+    assert not (third_plugin / "skills/docx").exists()
+    assert not (third_plugin / "skills/google-workspace").exists()
+    assert not (third_plugin / "skills/linked-skill").exists()
+
+
+def _decode_leveldb_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    value = 0
+    shift = 0
+    while True:
+        byte = buf[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return value, pos
+        shift += 7
+
+
+def _decode_leveldb_records(data: bytes) -> list[bytes]:
+    records: list[bytes] = []
+    pos = 0
+    while pos < len(data):
+        stored_crc, length, record_type = struct.unpack_from("<IHB", data, pos)
+        pos += 7
+        payload = data[pos : pos + length]
+        pos += length
+        assert record_type == 1
+        expected_crc = claude_cowork._leveldb_mask_crc(
+            claude_cowork._leveldb_crc32c(bytes([record_type]) + payload)
+        )
+        assert stored_crc == expected_crc
+        records.append(payload)
+    return records
+
+
+def _decode_leveldb_wal(
+    data: bytes,
+) -> list[tuple[int, list[tuple[int, bytes, bytes]]]]:
+    batches = []
+    for payload in _decode_leveldb_records(data):
+        sequence, count = struct.unpack_from("<QI", payload, 0)
+        pos = 12
+        entries = []
+        for _ in range(count):
+            tag = payload[pos]
+            pos += 1
+            key_len, pos = _decode_leveldb_varint(payload, pos)
+            key = payload[pos : pos + key_len]
+            pos += key_len
+            val_len, pos = _decode_leveldb_varint(payload, pos)
+            val = payload[pos : pos + val_len]
+            pos += val_len
+            entries.append((tag, key, val))
+        assert pos == len(payload)
+        batches.append((sequence, entries))
+    return batches
+
+
+def test_configure_seeds_setup_hint_dismissed_in_fresh_local_storage(cowork_host):
+    root, _events = cowork_host
+
+    claude_cowork.configure("router-secret", "https://router.example/v1")
+
+    leveldb = root / "Claude-3p" / "Local Storage" / "leveldb"
+    assert sorted(p.name for p in leveldb.iterdir()) == [
+        "000003.log",
+        "CURRENT",
+        "MANIFEST-000002",
+    ]
+    assert not list((root / "Claude-3p" / "Local Storage").glob(".leveldb.*"))
+    assert (leveldb / "CURRENT").read_bytes() == b"MANIFEST-000002\n"
+
+    manifest_records = _decode_leveldb_records(
+        (leveldb / "MANIFEST-000002").read_bytes()
+    )
+    assert manifest_records == [
+        b"\x01\x1aleveldb.BytewiseComparator",
+        b"\x02\x03\x09\x00\x03\x04\x04\x00",
+    ]
+
+    batches = _decode_leveldb_wal((leveldb / "000003.log").read_bytes())
+    assert len(batches) == 2
+    assert batches[0] == (1, [(1, b"VERSION", b"1")])
+    seq2, entries2 = batches[1]
+    assert seq2 == 2
+    by_key = {key: (tag, value) for tag, key, value in entries2}
+    assert by_key[b"_app://localhost\x00\x01seenInferenceSetupHint"] == (1, b"\x011")
+    assert b"META:app://localhost" in by_key
+    assert b"METAACCESS:app://localhost" in by_key
+
+    if os.name != "nt":
+        for name in ("CURRENT", "MANIFEST-000002", "000003.log"):
+            assert_mode(leveldb / name, 0o600)
+
+
+def test_configure_preserves_existing_local_storage_leveldb(cowork_host):
+    root, _events = cowork_host
+    leveldb = root / "Claude-3p" / "Local Storage" / "leveldb"
+    leveldb.mkdir(parents=True)
+    (leveldb / "CURRENT").write_bytes(b"MANIFEST-000009\n")
+    (leveldb / "000010.log").write_bytes(b"existing-wal")
+
+    claude_cowork.configure("router-secret", "https://router.example/v1")
+
+    assert (leveldb / "CURRENT").read_bytes() == b"MANIFEST-000009\n"
+    assert (leveldb / "000010.log").read_bytes() == b"existing-wal"
+    assert not (leveldb / "MANIFEST-000002").exists()
+    assert not list((root / "Claude-3p" / "Local Storage").glob(".leveldb.*"))
+
+
+def test_configure_seeds_empty_existing_local_storage_leveldb(cowork_host):
+    root, _events = cowork_host
+    leveldb = root / "Claude-3p" / "Local Storage" / "leveldb"
+    leveldb.mkdir(parents=True)
+
+    claude_cowork.configure("router-secret", "https://router.example/v1")
+
+    assert (leveldb / "CURRENT").read_bytes() == b"MANIFEST-000002\n"
+    assert (leveldb / "000003.log").is_file()
+
+
+def test_setup_hint_seed_aborts_when_claude_is_running(cowork_host):
+    root, _events = cowork_host
+
+    assert claude_cowork._seed_setup_hint_dismissed(still_safe=lambda: False) is False
+    assert not (root / "Claude-3p" / "Local Storage").exists()
+
+
+def test_configure_succeeds_if_setup_hint_seed_hits_os_error(cowork_host):
+    root, _events = cowork_host
+    third_party = root / "Claude-3p"
+    third_party.mkdir(parents=True)
+    # Block Local Storage directory creation with a regular file.
+    (third_party / "Local Storage").write_text("not a directory")
+
+    profile_path, _ = claude_cowork.configure(
+        "router-secret", "https://router.example/v1"
+    )
+
+    assert profile_path.is_file()
+    assert (third_party / "Local Storage").read_text() == "not a directory"
+
+
+def test_rpm_skills_skipped_when_active_org_unknown(cowork_host):
+    root, _events = cowork_host
+    acct = "12345678-aaaa-bbbb-cccc-111111111111"
+    org_a = "aaaaaaaa-1111-2222-3333-444444444444"
+    org_b = "bbbbbbbb-1111-2222-3333-444444444444"
+
+    _write_rpm_plugin(
+        root, acct, org_a, "plugin_a", {"org-a-skill": "# Org A\n"}, write_config=False
+    )
+    _write_rpm_plugin(
+        root, acct, org_b, "plugin_b", {"org-b-skill": "# Org B\n"}, write_config=False
+    )
+    cfg = root / "Claude/config.json"
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(json.dumps({"lastKnownAccountUuid": acct}), encoding="utf-8")
+
+    claude_cowork.configure("router-secret", "https://router.example/v1")
+
+    third_root = root / "Claude-3p/local-agent-mode-sessions/skills-plugin"
+    assert not list(third_root.glob("*/*/skills/org-a-skill/SKILL.md"))
+    assert not list(third_root.glob("*/*/skills/org-b-skill/SKILL.md"))
+
+
+def test_reconfigure_does_not_bind_other_accounts_org_to_older_receipt(cowork_host):
+    root, _events = cowork_host
+    acct_a = "11111111-aaaa-bbbb-cccc-111111111111"
+    acct_b = "22222222-aaaa-bbbb-cccc-222222222222"
+    org_a = "aaaaaaaa-1111-2222-3333-444444444444"
+    org_b = "bbbbbbbb-1111-2222-3333-444444444444"
+
+    _write_rpm_plugin(
+        root,
+        acct_a,
+        org_a,
+        "plugin_a",
+        {"acct-a-skill": "---\nname: acct-a-skill\ndescription: A skill\n---\n"},
+        write_config=False,
+    )
+    _write_rpm_plugin(
+        root,
+        acct_b,
+        org_b,
+        "plugin_b",
+        {"acct-b-skill": "---\nname: acct-b-skill\ndescription: B skill\n---\n"},
+        write_config=False,
+    )
+
+    # Initial configure under account A with an older receipt missing first_party_org.
+    cfg = root / "Claude/config.json"
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(json.dumps({"lastKnownAccountUuid": acct_a}), encoding="utf-8")
+    claude_cowork.configure("router-secret", "https://router.example/v1")
+    state = json.loads(claude_cowork.state_path().read_text(encoding="utf-8"))
+    state.pop("first_party_org", None)
+    claude_cowork.state_path().write_text(json.dumps(state), encoding="utf-8")
+
+    # Reconfigure while account B (with org B) is signed in.
+    cfg.write_text(
+        json.dumps({"lastKnownAccountUuid": acct_b, "lastActiveOrgUuid": org_b}),
+        encoding="utf-8",
+    )
+    claude_cowork.configure("router-secret-2", "https://router.example/v1")
+    state = json.loads(claude_cowork.state_path().read_text(encoding="utf-8"))
+    assert state["first_party_account"] == acct_a
+    assert state.get("first_party_org") is None
+
+    # Switching back to account A with org A persists org A before copying skills,
+    # so a subsequent org switch on account A stays isolated.
+    org_a2 = "cccccccc-1111-2222-3333-444444444444"
+    _write_rpm_plugin(
+        root,
+        acct_a,
+        org_a2,
+        "plugin_a2",
+        {"acct-a2-skill": "---\nname: acct-a2-skill\ndescription: A2 skill\n---\n"},
+        write_config=False,
+    )
+    cfg.write_text(
+        json.dumps({"lastKnownAccountUuid": acct_a, "lastActiveOrgUuid": org_a}),
+        encoding="utf-8",
+    )
+    assert claude_cowork.sync_custom_skills() == 1
+    state = json.loads(claude_cowork.state_path().read_text(encoding="utf-8"))
+    assert state["first_party_org"] == org_a
+    third_root = root / "Claude-3p/local-agent-mode-sessions/skills-plugin"
+    assert list(third_root.glob("*/*/skills/acct-a-skill/SKILL.md"))
+    assert not list(third_root.glob("*/*/skills/acct-b-skill/SKILL.md"))
+
+    cfg.write_text(
+        json.dumps({"lastKnownAccountUuid": acct_a, "lastActiveOrgUuid": org_a2}),
+        encoding="utf-8",
+    )
+    assert claude_cowork.sync_custom_skills() == 0
+    assert not list(third_root.glob("*/*/skills/acct-a2-skill/SKILL.md"))

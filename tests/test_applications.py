@@ -133,6 +133,14 @@ _FAKE_SPEC = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _skip_proof_of_work(monkeypatch):
+    """Tests here fake only the create POST; see test_applications_proof_of_work."""
+    monkeypatch.setattr(
+        "ramp_cli.commands.applications._add_proof_of_work", lambda *args: None
+    )
+
+
 class _FakePkceCallback:
     redirect_uri = "http://localhost:19817/callback"
     state = "state-123"

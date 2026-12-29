@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import itertools
 import json
 import os
 import re
 import sys
+import time
 from typing import Any
 from uuid import uuid4
 
@@ -36,6 +39,9 @@ APPLICATION_CREATED_MESSAGE = (
 )
 
 _APPLICATIONS_API_PATH = "/developer/v1/applications"
+_APPLICATION_CHALLENGE_API_PATH = f"{_APPLICATIONS_API_PATH}/challenge"
+# Safety limit so a bad challenge cannot hang the command. Solving normally takes seconds.
+_PROOF_OF_WORK_TIMEOUT_SECONDS = 5 * 60
 _ATTRIBUTION_REF_PATTERN = re.compile(r"ar1_[0-9A-HJKMNP-TV-Z]{26}")
 _APPLICATION_ATTEMPT_HEADER = "X-Ramp-Application-Attempt-Id"
 _APPLICATION_INVITE_LINK_KEYS = (
@@ -114,6 +120,7 @@ APPLICATION_EXAMPLE: dict[str, Any] = {
         "estimated_monthly_ap_spend_amount": 25000,
         "estimated_monthly_spend_amount": 50000,
     },
+    "intent": "Applying for Ramp for Acme Plumbing at the owner's request, to get company cards.",
     "oauth_authorize_params": {
         "redirect_uri": "https://partner.example.com/oauth/callback",
         "state": "abc123",
@@ -308,6 +315,47 @@ def _application_create_access_token(env: str) -> str:
     return os.environ.get("RAMP_ACCESS_TOKEN") or application_signup_token(env)
 
 
+def _proof_of_work_digest(challenge: dict[str, Any], number: int) -> str:
+    algorithm, salt = challenge["algorithm"], challenge["salt"]
+    if algorithm == "scrypt":
+        params = challenge["params"]
+        return hashlib.scrypt(
+            str(number).encode(),
+            salt=salt.encode(),
+            n=params["n"],
+            r=params["r"],
+            p=params["p"],
+            dklen=params["dklen"],
+            maxmem=256 * 1024 * 1024,
+        ).hex()
+    return hashlib.new(algorithm, f"{salt}{number}".encode()).hexdigest()
+
+
+def _add_proof_of_work(
+    client: RampClient, body: dict[str, Any], intent: str | None
+) -> None:
+    if "proof_of_work" in body:
+        return
+
+    try:
+        request = {"email": body["applicant"]["email"]}
+        if intent is not None:
+            request["intent"] = intent
+        challenge = json.loads(
+            client.post(_APPLICATION_CHALLENGE_API_PATH, json.dumps(request).encode())
+        )
+        deadline = time.monotonic() + _PROOF_OF_WORK_TIMEOUT_SECONDS
+        for number in itertools.count():
+            if time.monotonic() >= deadline:
+                return
+            if _proof_of_work_digest(challenge, number) == challenge["challenge"]:
+                body["proof_of_work"] = number
+                return
+    except Exception:
+        # The API decides whether a solution is required, so still send the create.
+        return
+
+
 def _render_dry_run(
     env: str,
     body: dict[str, Any],
@@ -402,6 +450,11 @@ def applications_group() -> None:
     ),
 )
 @click.option(
+    "--intent",
+    default=None,
+    help="What you are doing and why (max 500 characters); overrides intent in --json",
+)
+@click.option(
     "--dry_run",
     "-n",
     is_flag=True,
@@ -438,6 +491,7 @@ def create_application(
     ctx: click.Context,
     json_body: str | None,
     attribution_ref: str | None,
+    intent: str | None,
     dry_run: bool,
     example: bool,
     wait_for_auth: bool,
@@ -468,6 +522,9 @@ def create_application(
     env = ctx.obj["env"]
     body = _parse_json_body(json_body)
     _apply_attribution_ref(body, attribution_ref)
+    json_intent = body.pop("intent", None)
+    if intent is None:
+        intent = json_intent
     callback = None
     invite_link = None
 
@@ -489,6 +546,7 @@ def create_application(
             return
 
         client = RampClient(env, access_token=_application_create_access_token(env))
+        _add_proof_of_work(client, body, intent)
         response = client.post(
             _APPLICATIONS_API_PATH, json.dumps(body).encode(), headers=headers
         )

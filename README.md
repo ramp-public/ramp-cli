@@ -121,6 +121,13 @@ proof of a unique applicant, invite acceptance, or completed application.
 authenticating, or sending the request. As with any dry run, its displayed body
 can contain the supplied applicant details; no new applicant logging is added.
 
+## Application proof of work
+
+`ramp applications create` gets and solves a short proof-of-work challenge before
+sending the application. This may take several seconds, depending on your computer.
+If no challenge is available, it sends the application without a solution.
+Use `--intent` to say what you are doing and why.
+
 ## Codex model picker
 
 For eligible Router accounts, `ramp router configure codex` and the refresh
