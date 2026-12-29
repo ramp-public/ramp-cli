@@ -57,6 +57,8 @@ class ToolParam:
     enum_values: list[str] | None = None
     is_complex: bool = False  # True when the param needs --json rather than a flag
     location: str = "body"  # path, query, body, or form
+    # OpenAPI form-style query arrays default to repeated keys.
+    query_explode: bool = True
 
 
 @dataclass(slots=True)
@@ -494,6 +496,8 @@ def _parse_operation_params(parameters: list[dict], schemas: dict) -> list[ToolP
         param.flag = _param_flag_name(name, location)
         param.required = p.get("required", False)
         param.location = location
+        if location == "query" and p.get("style", "form") == "form":
+            param.query_explode = p.get("explode", True)
         param.description = p.get("description", "") or param.description
         params.append(param)
     return _sort_params(params)
