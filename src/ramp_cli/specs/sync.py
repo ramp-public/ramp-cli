@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import httpx
 
 from ramp_cli.auth.environment import extra_auth_headers
 from ramp_cli.config.constants import environment_cache_key
 from ramp_cli.specs import AGENT_TOOL_DEFINITION, GeneratedToolSpec
-from ramp_cli.tools.registry import reload
+from ramp_cli.tools.parser import parse_spec_dict
+from ramp_cli.tools.registry import has_cached_tools, reload
 
 log = logging.getLogger(__name__)
 
@@ -31,7 +35,7 @@ def fetch_spec(env: str, *, known_hash: str | None = None) -> int:
         for method, operation in path_item.items()
         if method in {"get", "post", "put", "patch", "delete"}
         and isinstance(operation, dict)
-        and "cli" in operation.get("x-platforms", ["cli"])
+        and (operation.get("x-platforms") is None or "cli" in operation["x-platforms"])
     )
 
 
@@ -56,9 +60,34 @@ def _fetch_spec(
             hash_resp.raise_for_status()
             known_hash = hash_resp.json().get("content_hash", "")
 
+    # A 200 response can still be an error envelope or an unusable schema.
+    try:
+        tools = parse_spec_dict(
+            spec,
+            source=definition.source,
+            path_prefix=definition.path_prefix,
+            synthesize_cli_tools=definition.synthesize_cli_tools,
+        )
+    except (TypeError, AttributeError, KeyError, ValueError) as exc:
+        raise ValueError("Invalid agent-tool spec") from exc
+    if not tools:
+        raise ValueError("Agent-tool spec contains no CLI tools")
+
+    from ramp_cli.commands.claude_code import advisory_lock  # noqa: PLC0415
+
+    document = json.dumps(spec, separators=(",", ":")) + "\n"
     spec_path.parent.mkdir(parents=True, exist_ok=True)
-    spec_path.write_text(json.dumps(spec, indent=2) + "\n")
-    hash_path.write_text(known_hash)
+    with TemporaryDirectory(dir=spec_path.parent) as stage:
+        staged_spec = Path(stage) / spec_path.name
+        staged_hash = Path(stage) / hash_path.name
+        staged_spec.write_text(document)
+        staged_hash.write_text(known_hash)
+        # Serialize only publication. Remove the old marker first so an
+        # interruption between replacements leaves a retryable cache miss.
+        with advisory_lock(spec_path.with_suffix(".lock")):
+            hash_path.unlink(missing_ok=True)
+            staged_spec.replace(spec_path)
+            staged_hash.replace(hash_path)
 
     return spec
 
@@ -75,7 +104,7 @@ def maybe_sync(env: str, *, force: bool = False) -> None:
     try:
         if not force and hash_path.exists():
             age = time.time() - hash_path.stat().st_mtime
-            if age < _COOLDOWN_SECONDS:
+            if age < _COOLDOWN_SECONDS and has_cached_tools(env):
                 return
     except Exception:
         log.debug("spec sync: failed to check cooldown", exc_info=True)
@@ -96,9 +125,9 @@ def maybe_sync(env: str, *, force: bool = False) -> None:
     except Exception:
         local_hash = ""
 
-    if remote_hash and remote_hash == local_hash:
+    if remote_hash and remote_hash == local_hash and has_cached_tools(env):
         try:
-            hash_path.touch()
+            os.utime(hash_path, None)
         except Exception:
             log.debug("spec sync: failed to touch hash file", exc_info=True)
         return

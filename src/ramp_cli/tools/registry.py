@@ -60,20 +60,33 @@ class _Registry:
         self._tools: list[ToolDef] | None = None
         self._index: dict[str, ToolDef] | None = None
         self._loaded_env: str | None = None
+        self._cached_spec: tuple | None = None
 
     def _ensure_loaded(self, env: str | None = None) -> None:
         if env is None:
             env = _default_env()
         if self._tools is not None and self._loaded_env == env:
             return
-        self._tools = _load_tools(env)
-        self._index = {t.name: t for t in self._tools}
-        self._loaded_env = env
+        self.reload(env)
+
+    def has_cached_tools(self, env: str) -> bool:
+        """Validate the disk cache without parsing it again for command routing."""
+        path = AGENT_TOOL_DEFINITION.local_spec(environment_cache_key(env))
+        try:
+            stat = path.stat()
+            signature = (path, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+            if self._loaded_env != env or self._cached_spec != signature:
+                self.reload(env)
+                self._cached_spec = signature
+            return bool(self._tools)
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            return False
 
     def reload(self, env: str | None = None) -> None:
         """Force reload from disk (after refresh)."""
         if env is None:
             env = _default_env()
+        self._cached_spec = None
         self._tools = _load_tools(env)
         self._index = {t.name: t for t in self._tools}
         self._loaded_env = env
@@ -109,6 +122,10 @@ def _load_tools(env: str) -> list[ToolDef]:
             )
         )
     return sorted(tools, key=lambda tool: (tool.category, tool.name))
+
+
+def has_cached_tools(env: str) -> bool:
+    return _registry.has_cached_tools(env)
 
 
 def list_tools(env: str | None = None) -> list[str]:

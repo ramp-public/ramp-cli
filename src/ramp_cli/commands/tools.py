@@ -37,7 +37,7 @@ def tools_refresh(ctx: click.Context) -> None:
         raise click.ClickException(
             f"Failed to fetch spec: server returned {e.response.status_code}"
         )
-    except httpx.HTTPError as e:
+    except (httpx.HTTPError, ValueError, OSError) as e:
         raise click.ClickException(f"Failed to fetch spec: {e}")
     fmt = resolve_format(ctx.obj["format"], ctx.obj["config_format"])
     if fmt == "json":

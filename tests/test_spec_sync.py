@@ -3,12 +3,15 @@
 import json
 import os
 import time
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
 
 from ramp_cli.specs.sync import _COOLDOWN_SECONDS, fetch_spec, maybe_sync
+from ramp_cli.tools import registry
+from ramp_cli.tools.registry import list_tools
 
 FAKE_SPEC = {
     "paths": {
@@ -206,6 +209,7 @@ class TestMaybeSync:
         }
 
     def test_fresh_hash_file_skips_network(self, sync_paths):
+        (sync_paths / "agent-tool-production.json").write_text(json.dumps(FAKE_SPEC))
         hash_file = sync_paths / "agent-tool-production-hash.txt"
         hash_file.write_text("somehash")
 
@@ -238,6 +242,7 @@ class TestMaybeSync:
     ):
         hash_file = sync_paths / "agent-tool-production-hash.txt"
         hash_file.write_text("samehash")
+        (sync_paths / "agent-tool-production.json").write_text(json.dumps(FAKE_SPEC))
         old_time = time.time() - _COOLDOWN_SECONDS - 100
         os.utime(hash_file, (old_time, old_time))
 
@@ -310,3 +315,134 @@ class TestMaybeSync:
             with patch("ramp_cli.specs.sync.fetch_spec") as mock_fetch:
                 maybe_sync("sandbox")
                 mock_fetch.assert_called_once_with("sandbox", known_hash="sandbox_hash")
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("damaged", [None, "", '{"paths":', "{}", '{"paths": []}'])
+@pytest.mark.parametrize(
+    "_mock_httpx",
+    [
+        [
+            _mock_response(json_body={"content_hash": "same"}),
+            _mock_response(json_body=FAKE_SPEC),
+        ]
+    ],
+    indirect=True,
+)
+def test_matching_hash_repairs_unusable_spec(sync_paths, _mock_httpx, damaged, force):
+    spec = sync_paths / "agent-tool-production.json"
+    if damaged is not None:
+        spec.write_text(damaged)
+    (sync_paths / "agent-tool-production-hash.txt").write_text("same")
+
+    maybe_sync("production", force=force)
+
+    assert _mock_httpx.get.call_count == 2
+    assert json.loads(spec.read_text()) == FAKE_SPEC
+    assert list_tools("production") == ["a", "applications"]
+
+
+@pytest.mark.parametrize(
+    "_mock_httpx",
+    [
+        [_mock_response(json_body=body)]
+        for body in (
+            {"error": "unavailable"},
+            {"paths": {}},
+            {"paths": {"/bad": None}},
+            {"paths": {"/bad": {"get": {"x-platforms": ["mcp"]}}}},
+        )
+    ],
+    indirect=True,
+)
+def test_bad_response_preserves_previous_cache(sync_paths, _mock_httpx):
+    spec = sync_paths / "agent-tool-production.json"
+    marker = sync_paths / "agent-tool-production-hash.txt"
+    spec.write_text(json.dumps(FAKE_SPEC))
+    marker.write_text("old")
+
+    with pytest.raises(ValueError):
+        fetch_spec("production", known_hash="new")
+
+    assert json.loads(spec.read_text()) == FAKE_SPEC
+    assert marker.read_text() == "old"
+
+
+@pytest.mark.parametrize(
+    "_mock_httpx", [[_mock_response(json_body=FAKE_SPEC)]], indirect=True
+)
+def test_interrupted_publication_is_retried(sync_paths, _mock_httpx, monkeypatch):
+    marker = sync_paths / "agent-tool-production-hash.txt"
+    marker.write_text("old")
+    replace = Path.replace
+
+    def interrupt(path, target):
+        if target == marker:
+            raise OSError("interrupted")
+        return replace(path, target)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "replace", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            fetch_spec("production", known_hash="new")
+
+    assert not marker.exists()
+    assert (
+        json.loads((sync_paths / "agent-tool-production.json").read_text()) == FAKE_SPEC
+    )
+    assert not any(path.is_dir() for path in sync_paths.iterdir())
+    _mock_httpx.get.side_effect = [
+        _mock_response(json_body={"content_hash": "old"}),
+        _mock_response(json_body=FAKE_SPEC),
+    ]
+    maybe_sync("production")
+    assert marker.read_text() == "old"
+
+
+def test_warm_cache_reuses_parse_and_detects_replacement(sync_paths, monkeypatch):
+    monkeypatch.setattr(registry, "_registry", registry._Registry())
+    spec = sync_paths / "agent-tool-production.json"
+    spec.write_text(json.dumps(FAKE_SPEC))
+    (sync_paths / "agent-tool-production-hash.txt").write_text("same")
+    with (
+        patch.object(registry, "parse_spec", wraps=registry.parse_spec) as parse,
+        patch("ramp_cli.specs.sync.httpx.Client") as client,
+    ):
+        for _ in range(2):
+            maybe_sync("production")
+            assert list_tools("production") == ["a", "applications"]
+        assert parse.call_count == 1
+        client.assert_not_called()
+        spec.write_text("bad")
+        client.return_value.__enter__.return_value.get.side_effect = [
+            _mock_response(json_body={"content_hash": "same"}),
+            _mock_response(json_body=FAKE_SPEC),
+        ]
+        maybe_sync("production")
+        assert json.loads(spec.read_text()) == FAKE_SPEC
+
+
+@pytest.mark.parametrize(
+    "_mock_httpx", [[_mock_response(json_body=FAKE_SPEC)]], indirect=True
+)
+def test_staging_failure_leaves_live_files_untouched(
+    sync_paths, _mock_httpx, monkeypatch
+):
+    spec = sync_paths / "agent-tool-production.json"
+    marker = sync_paths / "agent-tool-production-hash.txt"
+    original = json.dumps(FAKE_SPEC)
+    spec.write_text(original)
+    marker.write_text("old")
+    write = Path.write_text
+
+    def partial_write(path, data):
+        write(path, data[:5])
+        assert spec.read_text() == original
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, "write_text", partial_write)
+    with pytest.raises(OSError, match="disk full"):
+        fetch_spec("production", known_hash="new")
+    assert spec.read_text() == original
+    assert marker.read_text() == "old"
+    assert not any(path.is_dir() for path in sync_paths.iterdir())
