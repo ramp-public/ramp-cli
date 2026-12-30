@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from ramp_cli.config.environment_types import (
@@ -133,14 +134,21 @@ def _env_definition(env: str) -> EnvironmentDefinition:
     return ENVIRONMENTS[normalize_env(env)]
 
 
-def append_query_params(url: str, params: dict[str, str]) -> str:
+QueryParams = Mapping[str, str | list[str]]
+
+
+def append_query_params(url: str, params: QueryParams) -> str:
     filtered = {key: value for key, value in params.items() if value}
     if not filtered:
         return url
 
     parts = urlsplit(url)
     query = parse_qsl(parts.query, keep_blank_values=True)
-    query.extend(filtered.items())
+    for key, value in filtered.items():
+        if isinstance(value, list):
+            query.extend((key, item) for item in value)
+        else:
+            query.append((key, value))
     return urlunsplit(
         (parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment)
     )
@@ -167,7 +175,7 @@ def environment_cache_key(env: str) -> str:
     return normalize_env(env)
 
 
-def api_url(env: str, path: str, params: dict[str, str] | None = None) -> str:
+def api_url(env: str, path: str, params: QueryParams | None = None) -> str:
     return append_query_params(base_url(env) + path, dict(params or {}))
 
 

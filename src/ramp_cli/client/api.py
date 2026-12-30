@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 
 from ramp_cli.client.agent import infer_client_name
 from ramp_cli.client.transport import AuthenticatedRampTransport, user_agent_string
-from ramp_cli.config.constants import api_url, base_url
+from ramp_cli.config.constants import QueryParams, api_url, base_url
 from ramp_cli.errors import UnsafeRequestUrlError
 
 
@@ -25,7 +25,7 @@ class RampClient:
     def get(
         self,
         path: str,
-        params: dict[str, str] | None = None,
+        params: QueryParams | None = None,
         headers: dict[str, str] | None = None,
     ) -> bytes:
         return self._transport.request(

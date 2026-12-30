@@ -121,7 +121,7 @@ class PreparedRequest:
 
     method: str
     path: str
-    query: dict[str, Any]
+    query: dict[str, str | list[str]]
     body: dict[str, Any]
     form: dict[str, Any]
     files: dict[str, Path]
@@ -648,7 +648,7 @@ def _execute_tool(ctx: click.Context, tool: ToolDef, kwargs: dict[str, Any]) -> 
         body,
         mode="agent" if is_agent_mode else "human",
     )
-    query = {name: str(value) for name, value in request.query.items()}
+    query = request.query
     request_path = append_query_params(request.path, query)
     proxy_url: str | None = None
     proxy_headers: dict[str, str] = {}
@@ -927,6 +927,45 @@ def _summarize_required_action(action: dict[str, Any]) -> str:
     )
 
 
+def _query_params(tool: ToolDef, values: dict[str, Any]) -> dict[str, str | list[str]]:
+    """Serialize OpenAPI form arrays before preview, dispatch and pagination."""
+    query: dict[str, str | list[str]] = {}
+    for param in tool.params:
+        if param.location != "query" or param.name not in values:
+            continue
+        value = values[param.name]
+        if value is None and not param.required:
+            continue
+        if param.type not in (ParamType.ARRAY, ParamType.ENUM_ARRAY):
+            query[param.name] = str(value)
+            continue
+
+        hint = f"'--{param.flag}'"
+        if not isinstance(value, list) or any(
+            not isinstance(item, (str, int, float)) or item == "" for item in value
+        ):
+            raise click.BadParameter(
+                "expected an array of non-empty scalar values", param_hint=hint
+            )
+        if not value:
+            if param.required:
+                raise click.BadParameter("expected a non-empty array", param_hint=hint)
+            continue
+        items = [
+            str(item).lower() if isinstance(item, bool) else str(item) for item in value
+        ]
+        if param.query_explode:
+            query[param.name] = items
+        else:
+            if any("," in item for item in items):
+                raise click.BadParameter(
+                    "items in a comma-separated filter cannot contain commas",
+                    param_hint=hint,
+                )
+            query[param.name] = ",".join(items)
+    return query
+
+
 def _prepare_request(
     tool: ToolDef,
     values: dict[str, Any],
@@ -935,11 +974,7 @@ def _prepare_request(
     mode: str,
 ) -> PreparedRequest:
     path_values = _values_for_location(tool, values, "path")
-    query_values = {
-        name: value
-        for name, value in _values_for_location(tool, values, "query").items()
-        if value is not None
-    }
+    query_values = _query_params(tool, values)
     form_values = {
         param.name: values[param.name]
         for param in tool.params
@@ -1024,7 +1059,7 @@ def _execute_prepared_request(
     post_url: str | None = None,
     extra_headers: dict[str, str] | None = None,
 ) -> bytes:
-    params = {name: str(value) for name, value in request.query.items()}
+    params = request.query
     path = append_query_params(request.path, params)
     headers = {**request.headers, **(extra_headers or {})}
     headers_kw = {"headers": headers} if headers else {}
