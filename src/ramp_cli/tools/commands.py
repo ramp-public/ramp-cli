@@ -1325,14 +1325,15 @@ def _print_summary(tool_name: str, data: Any, elapsed: float) -> None:
     parts = [f"  \u2713 {tool_name}"]
 
     if isinstance(data, dict):
-        for v in data.values():
-            if isinstance(v, list):
-                parts.append(f"{len(v)} results")
-                break
+        sections = _list_sections(data)
+        count = None
+        if len(sections) > 1:
+            parts.append(f"{len(sections)} sections")
+        elif sections or any(isinstance(v, list) for v in data.values()):
+            count = len(next(iter(sections.values()), []))
+            parts.append(f"{count} results")
         total = data.get("total_count")
-        if total is not None and total != len(
-            next((v for v in data.values() if isinstance(v, list)), [])
-        ):
+        if total is not None and total != count:
             parts.append(f"{total} total")
 
     parts.append(f"{elapsed:.1f}s")
@@ -1349,14 +1350,23 @@ def _try_interactive_table(
 ) -> bool:
     """Try to launch the interactive paginated table for list results.
 
-    Returns True if the interactive table was shown, False if the data
-    doesn't contain a list (caller should fall through to _render_human).
+    Return False to use the static renderer for details and multi-section
+    responses without a next page.
     """
-    _key, list_items = _extract_list_field(data)
-    if not list_items:
+    key, list_items = _extract_list_field(data)
+    if key is None or not list_items:
         return False
 
     next_cursor = _pagination_next(data)
+    sections = _list_sections(data)
+    # A single selectable grid cannot represent multiple independent tables.
+    if not next_cursor and _needs_sections(sections):
+        return False
+
+    # The paginator redraws the screen. Keep companion sections for display
+    # after it exits, including those returned on subsequent pages.
+    sections.pop(key)
+    companions = [sections]
     cursor_param = _detect_cursor_param(tool)
     headers = extract_headers(list_items[0], wide=wide, category=tool.category)
 
@@ -1367,7 +1377,9 @@ def _try_interactive_table(
             next_request = _with_request_value(tool, request, cursor_param, cursor)
             resp = _execute_prepared_request(client, next_request)
         page_data = json.loads(resp)
-        _k, items = _extract_list_field(page_data)
+        page_sections = _list_sections(page_data)
+        items = page_sections.pop(key, [])
+        companions.append(page_sections)
         return _format_rows(items, headers, wide=wide), _pagination_next(page_data)
 
     selected = ToolPaginator(
@@ -1377,6 +1389,10 @@ def _try_interactive_table(
         next_cursor=next_cursor,
         fetch_next_page=fetch_next,
     ).run()
+    for index, other in enumerate(companions, 1):
+        if other:
+            click.echo(f"Page {index}")
+            _render_sections(other, wide=wide, category=tool.category)
     if selected:
         show_detail_card("Selected", selected)
     return True
@@ -1468,6 +1484,24 @@ def _pagination_next(data: Any) -> str | None:
     return str(value) if value else None
 
 
+_DETAIL_SECTIONS = {"required_actions", "optional_actions", "validation_errors"}
+_MESSAGE_SECTIONS = {"policy_violations", "approval_steps"}
+
+
+def _needs_sections(sections: dict[str, list]) -> bool:
+    # Even when only one action list has items, users need to know whether
+    # those actions are required or optional.
+    return len(sections) > 1 or any(
+        key in _DETAIL_SECTIONS or key in _MESSAGE_SECTIONS for key in sections
+    )
+
+
+def _list_sections(data: Any) -> dict[str, list]:
+    if not isinstance(data, dict):
+        return {}
+    return {k: v for k, v in data.items() if isinstance(v, list) and v}
+
+
 def _extract_list_field(data: Any) -> tuple[str | None, list[dict]]:
     """Extract the primary list field name and items from a tool response.
 
@@ -1476,6 +1510,14 @@ def _extract_list_field(data: Any) -> tuple[str | None, list[dict]]:
     """
     if not isinstance(data, dict):
         return None, []
+    # Flight recommendations describe offers, but only offers are paginated.
+    if (
+        "recommendation_cards" in data
+        and data.get("offers")
+        and isinstance(data["offers"], list)
+        and isinstance(data["offers"][0], dict)
+    ):
+        return "offers", data["offers"]
     for k, v in data.items():
         if isinstance(v, list) and v and isinstance(v[0], dict):
             return k, v
@@ -1491,6 +1533,36 @@ def _format_rows(
     ]
 
 
+def _render_sections(
+    sections: dict[str, list], *, wide: bool, category: str | None
+) -> None:
+    """Label sibling collections and give each its own columns."""
+    for key, items in sections.items():
+        title = f"{key} [{len(items)}]"
+        if not all(isinstance(item, dict) for item in items):
+            click.echo(title)
+            for item in items:
+                click.echo(f"  - {item}")
+        elif key in _DETAIL_SECTIONS:
+            # Guidance and error messages can exceed both table width and
+            # the eight-column default. Keep the whole action together.
+            click.echo(title)
+            for i, item in enumerate(items, 1):
+                click.echo(f"  {i}.")
+                for name, value in item.items():
+                    if value is not None:
+                        click.echo(f"    {name}: {value}")
+        else:
+            headers = extract_headers(items[0], wide=wide, category=category)
+            rows = _format_rows(items, headers, wide=wide)
+            if sys.stdout.isatty():
+                show_table_card(title, headers, rows)
+            else:
+                click.echo(title)
+                print_table(headers, rows)
+        click.echo()
+
+
 def _render_human(data: Any, wide: bool = False, category: str | None = None) -> None:
     """Render a tool response for terminal display.
 
@@ -1498,19 +1570,21 @@ def _render_human(data: Any, wide: bool = False, category: str | None = None) ->
     "cards", "bills") alongside metadata like "total_count". When we detect
     this pattern, render the list as a table and show metadata separately.
     """
+    sections = _list_sections(data)
     list_key, list_items = _extract_list_field(data)
-
-    if list_key and list_items:
-        # Show metadata fields (total_count, summary, etc.) above the table
-        meta = {
-            k: v for k, v in data.items() if k != list_key and not isinstance(v, list)
-        }
+    if _needs_sections(sections) or list_items:
+        meta = {k: v for k, v in data.items() if not isinstance(v, list)}
         if meta:
             for k, v in meta.items():
                 if v is not None:
                     click.echo(f"{k}: {format_value(v, wide=wide)}")
             click.echo()
 
+        if _needs_sections(sections):
+            _render_sections(sections, wide=wide, category=category)
+            return
+
+        assert list_key is not None
         headers = extract_headers(list_items[0], wide=wide, category=category)
         rows = _format_rows(list_items, headers, wide=wide)
 
