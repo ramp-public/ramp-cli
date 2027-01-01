@@ -195,6 +195,44 @@ def test_interactive_pagination_preserves_headers_for_absolute_url(monkeypatch):
     )
 
 
+def test_interactive_table_can_continue_after_an_empty_page(monkeypatch):
+    tool = ToolDef(
+        name="list-things",
+        path="/developer/v1/groups/things",
+        http_method="get",
+        summary="List things",
+        description="List things",
+    )
+    request = _prepare_request(tool, {}, {}, mode="human")
+    client = MagicMock()
+    client.get_url.side_effect = [
+        b'{"data":[],"page":{"next":"https://api.ramp.com/things?cursor=3"}}',
+        b'{"data":[{"id":"last"}],"page":{"next":null}}',
+    ]
+    keys = iter(["right", "right", "enter"])
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("ramp_cli.output.paginator._raw_input_supported", lambda: True)
+    monkeypatch.setattr("ramp_cli.output.paginator._read_key", lambda: next(keys))
+    selected = MagicMock()
+    monkeypatch.setattr("ramp_cli.tools.commands.show_detail_card", selected)
+
+    assert _try_interactive_table(
+        tool,
+        {
+            "data": [{"id": "first"}],
+            "page": {"next": "https://api.ramp.com/things?cursor=2"},
+        },
+        request,
+        client,
+    )
+
+    assert [call.args[0] for call in client.get_url.call_args_list] == [
+        "https://api.ramp.com/things?cursor=2",
+        "https://api.ramp.com/things?cursor=3",
+    ]
+    assert selected.call_args.args[1] == {"id": "last"}
+
+
 class TestPaginatorPageCaching:
     def test_pages_are_cached(self):
         """Navigating back should use cached pages, not re-fetch."""
